@@ -506,6 +506,10 @@ def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
     # apply_patch headers carry an explicit operation.
     for verb, raw in _PATCH_HDR.findall(text):
         path = normalize_path(raw)
+        # This regex is greedy to end of line, so it picks up trailing command
+        # text as readily as a filename. Gate it like any other mine.
+        if path and not mined_path_is_credible(path):
+            continue
         if path and path_key(path) not in seen:
             seen.add(path_key(path))
             yield path, {"Add": "write", "Update": "edit", "Delete": "delete"}[verb]
@@ -536,11 +540,15 @@ def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
         path = normalize_path(raw)
         if not path:
             continue
-        # Absolute paths are trustworthy; relative tokens must look like code.
+        # Absolute shape is necessary but nowhere near sufficient. This rule
+        # used to call absolute paths "trustworthy", and that is how prose
+        # like "E:/Projects/$w" and "C:/a/b.ts" became graph nodes.
         is_abs = bool(_WIN_DRIVE.match(path) or path.startswith("/"))
         if not is_abs and not looks_like_path(path):
             continue
         if is_abs and "/" not in path.lstrip("/"):
+            continue
+        if not mined_path_is_credible(path):
             continue
         key = path_key(path)
         if key in seen:
