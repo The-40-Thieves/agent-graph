@@ -153,6 +153,38 @@ Two further inferences worth knowing about:
 - **Antigravity's `project` is itself inferred**, by majority vote over the
   absolute paths the session touched, because its transcripts carry no cwd.
 
+### How good is `inferred`?
+
+Measured on the 2026-10-31 corpus: 27% of sampled `inferred` paths exist on disk,
+against 69% of `exact` ones. Do not read that as "73% are fabricated", which is a
+mistake this project already made once and had to correct:
+
+- **29.3% of `inferred` touches sit under ephemeral roots** — Codex sandbox
+  worktrees under `Documents/Codex/<date>-<hash>/`, Claude Code temp directories,
+  `.claude/worktrees/`, `/tmp`. These are accurate records of real work in
+  directories that have since been cleaned up.
+- Among the durable remainder, the missing paths are overwhelmingly well formed:
+  files deleted or renamed in live repos, and paths an agent discussed rather than
+  touched. Only about 1 in 365 is even malformed.
+
+Existence on disk cannot separate *fabricated* from *no longer there*, so it is a
+floor on precision rather than a measure of it. Treat it accordingly.
+
+`mined_path_is_credible` in `agentgraph/core.py` rejects strings that cannot name
+a file at all: elisions, unexpanded `$VAR` and `%VAR%`, characters Windows forbids
+in a filename, drive letters never mounted here, single-character directories, and
+sed fragments. Landing it moved `inferred` from 22% to 27% and dropped 716
+touches while leaving `exact` unchanged, which is by construction: the gate runs
+on mined text only and never on the structured path fields. Syntax filtering is
+now spent. The open question is what ephemeral roots are for.
+
+### Tests
+
+```
+python test_mined_paths.py                        # the credibility gate
+uv run --with duckdb python test_incremental.py   # incremental == full rebuild
+```
+
 ### Known limits
 
 - One operation per shell command. `sed -i a.py && cat b.ts` tags both as `edit`.
