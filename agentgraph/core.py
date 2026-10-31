@@ -319,7 +319,37 @@ _ABS_ANY = re.compile(r"^(?:[A-Za-z]:[\\/]|/)")
 # ("C:/Program Files/Amazon/AWSCLIV2/aws.exe"), but kept out of CODE_EXT so the
 # bare-relative-filename regex does not start matching them.
 _TRIM_EXT_SET = _CODE_EXT_SET | frozenset(
-    ["exe", "dll", "bat", "cmd", "msi", "zip", "gz", "tar", "log", "pdf", "png", "jpg", "jpeg", "svg", "gif", "ico", "ttf", "woff", "woff2", "db", "sqlite", "parquet", "duckdb", "wav", "mp3", "mp4", "bin", "so", "dylib"]
+    [
+        "exe",
+        "dll",
+        "bat",
+        "cmd",
+        "msi",
+        "zip",
+        "gz",
+        "tar",
+        "log",
+        "pdf",
+        "png",
+        "jpg",
+        "jpeg",
+        "svg",
+        "gif",
+        "ico",
+        "ttf",
+        "woff",
+        "woff2",
+        "db",
+        "sqlite",
+        "parquet",
+        "duckdb",
+        "wav",
+        "mp3",
+        "mp4",
+        "bin",
+        "so",
+        "dylib",
+    ]
 )
 
 
@@ -367,6 +397,96 @@ def _shell_op(command: str) -> str:
         if pattern.search(command):
             return op
     return "unknown"
+
+
+# --------------------------------------------------------------------------
+# credibility of a mined path
+# --------------------------------------------------------------------------
+#
+# These rules apply ONLY to paths mined out of prose, shell commands and JS
+# snippets. Structured path fields an agent hands us go through normalize_path
+# and nothing else, so tightening here cannot move an "exact" row and a
+# measured change is attributable to this gate alone.
+#
+# Measured on the 2026-10-31 corpus: 24% of sampled inferred paths existed on
+# disk against 69% of exact ones. Deletion and renames explain a third of a
+# corpus spanning months; they do not explain three quarters. The rest was
+# prose: unexpanded shell variables, elided paths from narration, code
+# examples, and command fragments read as filenames.
+
+# Three or more dots is never a real segment. It is how prose elides a path.
+_ELISION = re.compile(r"\.{3}")
+# Windows forbids these in a filename outright (the colon only separates the
+# drive), so a mined string carrying one names no file on any machine.
+_ILLEGAL_WIN = frozenset('<>"|?*')
+# An unexpanded variable: ${VAR}, $(cmd), %VAR%, {{tpl}}, or a segment that is
+# just $name. A bare "$" is legal in a Windows filename ($Recycle.Bin), so
+# only these shapes are rejected rather than every occurrence of it.
+_UNEXPANDED = re.compile(r"\$\{|\$\(|\{\{|%[A-Za-z_][A-Za-z0-9_]*%")
+_VAR_SEGMENT = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*$")
+_DRIVE_ONLY = re.compile(r"^([A-Za-z]):/")
+_DRIVE_CACHE: dict[str, frozenset[str]] = {}
+
+
+def _live_drives() -> frozenset[str]:
+    """Drive letters actually mounted here, resolved once.
+
+    A mined path on a drive this machine has never had is not a file this
+    machine touched: it came from a quoted CI log, another host, or an
+    invented example. The tradeoff is explicit. If a removable drive is
+    unmounted at extraction time, mined paths on it are dropped; structured
+    paths are not subject to this, and a later full rebuild recovers them.
+    """
+    cached = _DRIVE_CACHE.get("drives")
+    if cached is None:
+        cached = frozenset(
+            letter
+            for letter in "abcdefghijklmnopqrstuvwxyz"
+            if Path(f"{letter}:/").exists()
+        )
+        _DRIVE_CACHE["drives"] = cached
+    return cached
+
+
+def mined_path_is_credible(path: str) -> bool:
+    """Reject mined strings that cannot be naming a real file.
+
+    Cheapest rules first. Returns True for anything it cannot rule out: this
+    is a filter against nonsense, not proof the file ever existed.
+    """
+    if _ELISION.search(path):
+        return False
+    if any(ch in path for ch in _ILLEGAL_WIN):
+        return False
+    if _UNEXPANDED.search(path):
+        return False
+
+    segments = path.split("/")
+    if any(_VAR_SEGMENT.match(seg) for seg in segments):
+        return False
+
+    drive = _DRIVE_ONLY.match(path)
+    if drive and drive.group(1).lower() not in _live_drives():
+        return False
+
+    # The filesystem check is last, and only reached once the cheap rules have
+    # left real doubt. An existing path is credible whatever its shape.
+    if _looks_absolute(path) and Path(path).exists():
+        return True
+
+    # A spaced path that neither ends in a known extension nor exists is
+    # almost always a command fragment: "E:/Projects/af-integ show origin".
+    # normalize_path only rejects at three spaces, which lets two through.
+    if " " in path:
+        ext = _HAS_EXT.search(path)
+        if not ext or ext.group(1).lower() not in _TRIM_EXT_SET:
+            return False
+
+    # Placeholder shape: "C:/a/b.ts" out of a code example. Two or more
+    # single-character segments in a path that does not exist. A heuristic,
+    # and the cost of being wrong is one dropped inferred row.
+    body = segments[1:] if drive else segments
+    return sum(1 for seg in body if len(seg) == 1) < 2
 
 
 def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
