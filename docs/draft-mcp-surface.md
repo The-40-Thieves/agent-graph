@@ -11,6 +11,9 @@ project root**, not a vault. obsidian-tc gets no new code: the vault is one
 registered root among others, so "what has any agent ever done to this note" is
 answered by pointing this surface at the vault, not by bridging two servers.
 
+Breadth of runtime coverage is not the differentiator and should not be chased.
+See "Prior art" below for what already exists and what is actually left.
+
 ## Why not inside obsidian-tc
 
 Measured, not assumed. Of 23,687 file touches, 379 land inside the vault:
@@ -97,6 +100,104 @@ remaining work is not more syntax rules.
   touched once inside a worktree that no longer exists has nothing to corroborate
   against, and that is a large share of what is left.
 
+## Prior art: what already exists
+
+Researched 2026-10-31. Source read rather than README read for the one real
+overlap, because its README understates it badly. The category is crowded and
+the differentiator is narrower than the rest of this draft assumed.
+
+### Beacon is the real overlap
+
+[agent-beacon](https://github.com/Asymptote-Labs/agent-beacon) (Asymptote Labs,
+MIT, $5.5M raised) does more of this than its README reveals:
+
+- **It backfills history.** `cli/beacon/cmd/endpoint_backfill.go` sweeps the
+  session store of 17 runtimes (Claude Code, Codex, Cursor, Cline, Copilot,
+  Devin, Factory, Grok, Hermes, OpenClaw, OpenCode, Pi, Prime, fx and others).
+  Bounded at install by a 30-day window and a 24 MiB budget, 12 MiB per runtime,
+  so years of history cannot rotate out live telemetry. That is not a ceiling on
+  what is reachable: the cursors advance only past what was written, and
+  `beacon endpoint <runtime> sync` reads the rest.
+- **`file` is a first-class entity**: `path`, `operation`, `language`,
+  `diff_hash`, `diff_bytes`.
+- **It parses `apply_patch`.** `harness2session/codex.go` emits one file event
+  per path an envelope touched, and `gitlink/shell.go` handles Add, Update and
+  Delete. The patch-header path is not this project's alone, so the Codex
+  structured-tool gap is not ours to claim.
+- **It links commits**, carrying `vcs.attribution.changed_files` and
+  `matched_files`, which is the provenance cluster's job as well.
+- **It has observed/inferred**, factored better than `confidence` is here. See
+  the last subsection.
+
+What it does not do, and the reason is design rather than omission. `history.db`
+(SQLite, opt-in, 90-day default retention, 1 GiB cap) holds `meta`, `sources`,
+`files`, `events`, `traces`, `trace_checkpoints`. That `files` table is
+log-rotation bookkeeping (`dev`, `ino`, `head`), not file touches. The indexes
+are by trace, by updated time, by retention, plus a trigram FTS index over
+text. `history_query.go` states the limit outright:
+
+> traceStoreSupportsQuery reports whether the store can answer a query. The
+> store indexes free text, sharing state and visibility; any other event filter
+> is answered by the JSONL scan.
+
+A file filter sits in that disqualifying list, and `events.go` implements it as
+a `containsFold` substring walk over event paths. The Files Changed lens builds
+its file map in client-side JavaScript, one trace at a time. Beacon's unit is
+the trace. "Every agent that ever touched this file" is the query it is
+architected not to answer.
+
+### The other two clusters
+
+- **Per-agent transcript parsers.**
+  [claude-stats](https://github.com/cnu/claude-stats) (Go, SQLite: `sessions`,
+  `messages`, `tool_uses`, `daily_stats`),
+  [analyze-claude-sessions](https://github.com/neiro-data/analyze-claude-sessions)
+  (Postgres plus Grafana),
+  [agent-session-analytics](https://github.com/evansenter/agent-session-analytics),
+  [claude-code-analytics](https://github.com/sujankapadia/claude-code-analytics).
+  Closest mechanism, wrong schema: every one is keyed on tokens and cost, none
+  has a file dimension, all are Claude Code only.
+- **AI code provenance.**
+  [agentdiff](https://github.com/codeprakhar25/agentdiff) (git-native,
+  ed25519-signed, `refs/agentdiff/*`, line ranges),
+  [Agentblame](https://www.mesa.dev/blog/agentblame-deep-dive) (git notes),
+  Origin, git-ai, Crash Override. They ask exactly our question and answer it at
+  line granularity, but capture at edit time through per-repo hooks. They cannot
+  see backwards, and agentdiff records nothing in a repo where `agentdiff init`
+  was never run.
+
+### What is actually left
+
+Not cross-agent capture: Beacon owns breadth, 25+ runtimes with funding behind
+it. Not file paths in the schema. Not observed-versus-inferred. Two things:
+
+1. **A file-keyed analytical store over unbounded history**, where
+   `file_touches` is a dimension to join against rather than a scan to wait for.
+2. **Path mining from prose**, which nobody else does because nobody else needs
+   to. Every other project's file events come from a source that already
+   reported a path.
+
+This revises the measurements above rather than contradicting them. 65.1% inside
+a git repo root is also the slice Beacon's gitlink already attributes to commits,
+so the addressable-but-unserved share is smaller than that number alone suggests.
+
+### Beacon's two-axis provenance, which this project should copy
+
+`pkg/asymptoteobserve/provenance.go` splits what `confidence` conflates:
+
+- `harness.collection_method` (`hook`, `otlp`, `plugin`, `poll`) is the pipe.
+  Stable for the lifetime of an install, and answers "what is my coverage".
+- `event.fidelity` (`observed`, `inferred`) is the individual claim. It varies
+  event to event within one collection method, because a single stream carries
+  both records that declare an event name and records that carry only prose.
+
+The axis differs from ours, which is the part worth keeping straight. Beacon's
+`inferred` grades **the action**: it substring-matched free text to decide what
+happened. Ours grades **the path**. Beacon never mines a path out of narrative
+text, so its `file` events have no counterpart to our inferred tier, and our
+inferred tier has no counterpart there. Both halves of that matter: the tier is
+genuinely ours, and so is the risk it carries.
+
 ## Governance: registered roots
 
 A root is registered explicitly, the way obsidian-tc registers a vault. A query
@@ -149,6 +250,11 @@ Named so they are not mistaken for decided:
    time**, and what it costs on 7,918 inferred paths.
 4. **Multi-root queries.** Whether one call may span registered roots, and what
    that does to the isolation claim.
+5. **Whether `confidence` should become two columns**, the way Beacon splits
+   `collection_method` from `fidelity`. A path lifted from a patch header and a
+   path mined out of prose are both `inferred` today, and they are not the same
+   claim. Splitting them would also let a caller ask for the mechanism it trusts
+   rather than the confidence tier it hopes for.
 
 ## Measurements
 
