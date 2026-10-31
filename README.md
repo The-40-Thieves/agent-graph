@@ -143,11 +143,16 @@ a prose blob (`'prose'`). This is unavoidable, not laziness:
 
 - **Codex has no structured file tools at all.** It works through
   `exec_command`, `apply_patch` and a JS sandbox, so no Codex touch is ever
-  `tool_arg`. Its `apply_patch` envelopes (`*** Update File: x`) ought to be
-  `header` and `observed`, because an envelope names its own file. In this
-  corpus not one of them is, and the reason is a bug rather than a design
-  limit: see the last of the known limits below. Every Codex touch today is
-  mined from text.
+  `tool_arg`. Its `apply_patch` envelopes (`*** Update File: x`) do name their
+  own file, so those land as `header`, and they are the only thing Codex ever
+  states outright. Reading them took a fix, because Codex writes each envelope
+  inside a JS string literal where a line break is the two characters `\` and
+  `n`, and the greedy header rule used to swallow the whole patch body. That
+  recovered 127 touches over 68 files and took Codex `edit` ops from 4 to 65.
+  It did not transform Codex: the unknown-op share moved 25.1% to 24.1%,
+  because almost all of it comes from prose mining and not from headers. Most
+  envelopes in this corpus name no file to recover at all, since the path is a
+  JS expression or an unexpanded template variable.
 - **Antigravity's `content` is a prose blob**, with paths as percent-encoded
   `file:///` URIs.
 - Shell commands in any agent (`sed -i`, `cat`, `>`), where the operation is
@@ -156,28 +161,30 @@ a prose blob (`'prose'`). This is unavoidable, not laziness:
 Query 10 in `queries.sql` prints the per-agent split on both axes. Filter on
 `fidelity = 'observed'` to work with only the paths an agent actually named.
 
-Measured over the 771-session corpus after the split, 23,106 touches:
+Measured over the 771-session corpus, 23,273 touches:
 
 | agent | fidelity | collection_method | touches | files |
 | --- | --- | --- | --- | --- |
 | antigravity | inferred | prose | 2,391 | 1,551 |
 | antigravity | inferred | shell | 176 | 141 |
 | antigravity | observed | header | 823 | 620 |
-| claude_code | inferred | header | 2 | 2 |
-| claude_code | inferred | shell | 9,080 | 4,653 |
+| claude_code | inferred | header | 4 | 4 |
+| claude_code | inferred | shell | 9,126 | 4,673 |
 | claude_code | inferred | tool_arg | 15 | 13 |
-| claude_code | observed | tool_arg | 7,684 | 1,725 |
-| codex | inferred | prose | 2,935 | 1,201 |
+| claude_code | observed | tool_arg | 7,691 | 1,732 |
+| codex | inferred | header | 8 | 6 |
+| codex | inferred | prose | 2,920 | 1,196 |
+| codex | observed | header | 119 | 62 |
 
-Observed share: Claude Code 45.8%, Antigravity 24.3%, Codex 0%. Overall 8,507
-observed against 14,599 inferred.
+Observed share: Claude Code 45.7%, Antigravity 24.3%, Codex 3.9%. Overall 8,633
+observed against 14,640 inferred.
 
-Two rows in that table are the argument for two columns. `claude_code inferred
-tool_arg` is 15 touches the agent named in a dedicated field and we then
-rebuilt around an assumed cwd; `claude_code inferred header` is 2 more of the
-same from a patch header. A single column has to file those with paths scraped
-out of a sentence, and they are not the same claim. The counts are small, and
-they would have been invisible.
+Three rows there are the argument for two columns, and none of them could exist
+under one. `claude_code inferred tool_arg` (15) and `claude_code inferred
+header` (4) are paths an agent named and we then rebuilt around an assumed cwd.
+`codex inferred header` (8) is the same thing from a patch envelope whose path
+was relative. A single column has to file all of those with names scraped out
+of a sentence, and they are not the same claim.
 
 Two further inferences worth knowing about:
 
@@ -216,7 +223,10 @@ floor on precision rather than a measure of it. Treat it accordingly.
 `mined_path_is_credible` in `agentgraph/core.py` rejects strings that cannot name
 a file at all: elisions, unexpanded `$VAR` and `%VAR%`, characters Windows forbids
 in a filename, drive letters never mounted here, single-character directories, and
-sed fragments. Landing it moved `inferred` from 22% to 27% and dropped 716
+sed fragments, and JS string concatenation. That last rule only
+became reachable once patch headers stopped dragging the patch body along with
+them, which is a fair summary of how this gate grows: each fix makes the next
+shape visible. Landing it moved `inferred` from 22% to 27% and dropped 716
 touches while leaving the structured-field rows unchanged, which is by
 construction: the gate runs on mined text only and never on a `tool_arg` path. Syntax filtering is
 now spent. The open question is what ephemeral roots are for.
@@ -238,16 +248,17 @@ uv run --with duckdb python test_incremental.py   # incremental == full rebuild
   sub-trajectory links, but the payloads are protobuf with numeric enums, so v1
   uses the JSONL transcripts only.
 - Codex `ok` comes from a status field or error-string heuristics on output.
-- **`apply_patch` headers are lost whenever the transcript escapes its
-  newlines, which is exactly how Codex stores them.** `_PATCH_HDR` captures
-  greedily to end of line, so against a real newline it yields the filename and
-  an `edit`/`write`/`delete` op, but against a one-line string holding a
-  literal `\n` it captures the whole patch body, the credibility gate throws
-  that away, and the path survives only if a weaker pattern finds it. The cost
-  is visible: Codex has 4 `edit` touches out of 2,935 and 25.1% `unknown` ops,
-  against 3.3% and 6.5% unknown for the other two agents. Splitting the
-  provenance columns is what surfaced this, since the method a row reports is
-  now in the data.
+- **Extraction semantics are not covered by the schema fingerprint.** The
+  fingerprint is derived from the column layout, so a change to what the miner
+  reads rather than what it writes invalidates nothing. An `--incremental` pass
+  then re-reads only transcripts whose size or mtime moved, and the database
+  holds old and new extraction side by side until someone runs a full build.
+  Both the credibility gate and the `apply_patch` header fix needed exactly
+  that. A derivation version beside the fingerprint would close it; Beacon
+  carries one for this reason.
+- A Codex envelope whose path is a JS expression names no file and never will.
+  That is the dominant envelope shape in this corpus, and the only honest
+  handling is to reject it, which the gate does.
 
 ## Secrets
 

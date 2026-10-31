@@ -59,6 +59,11 @@ def reject_cases(mounted: str, unmounted: str) -> list[tuple[str, str, bool]]:
         (f'{mounted}:/Projects/say"what".ts', "quote is illegal in a filename", False),
         (f"{mounted}:/Projects/a<b>.ts", "angle brackets illegal in a filename", False),
         (f"{unmounted}:/n---/n", "drive letter never mounted here", False),
+        # Only reachable once the header rule trims at the escaped newline;
+        # before that the whole patch body came along and was rejected for
+        # being a patch body.
+        ('+base+"changes/indexing.md', "JS concatenation, not a filename", False),
+        ('work/repo/"+x.path+', "JS concatenation, not a filename", False),
         (f"{mounted}:/Projects/af-integ show origin", "spaced command fragment", True),
         (f"{mounted}:/Projects/obsidian-tc#g", "sed flag on a missing path", True),
         (f"{mounted}:/a/b.ts", "single-character directory, code example", True),
@@ -154,6 +159,65 @@ def check_wiring(tmp: Path) -> list[str]:
     return failures
 
 
+def check_patch_headers() -> list[str]:
+    """An apply_patch envelope must survive both ways a transcript writes it.
+
+    Codex composes patches inside its JS sandbox, so the envelope arrives as
+    JavaScript source: one string whose line breaks are the two characters \\
+    and n, never a real newline. The header rule captures greedily to end of
+    line, so until this was handled it swallowed the entire patch body, the
+    credibility gate threw that away, and the path came back only from a weaker
+    pattern carrying no operation. Codex had 4 `edit` touches out of 2,935 and
+    25.1% `unknown` ops against 3.3% and 6.5% for the other two agents.
+
+    Each case asserts only the header rule's own output, because the prose
+    patterns legitimately find other things in a patch body and that is not
+    what is under test here.
+    """
+    failures: list[str] = []
+    want = "work/repo/run_analysis_tests.py"
+
+    cases = [
+        (
+            "JS-literal envelope: the shape Codex actually writes",
+            "*** Update File: " + want + "\\n@@\\n+pass",
+            [(want, "edit")],
+        ),
+        (
+            "real newline envelope: what already worked",
+            "*** Update File: " + want + "\n@@\n+pass",
+            [(want, "edit")],
+        ),
+        (
+            "doubled backslashes are a Windows path, not a newline",
+            "*** Add File: C:\\\\Users\\\\misla\\\\new\\\\x.ts\\n+pass",
+            [("C:/Users/misla/new/x.ts", "write")],
+        ),
+        (
+            "each verb keeps its own op",
+            "*** Delete File: " + want + "\\n",
+            [(want, "delete")],
+        ),
+    ]
+    for label, text, expected in cases:
+        got = [(p, op) for p, op, method in mine_paths(text) if method == "header"]
+        if got != expected:
+            failures.append(f"{label}: header rule gave {got}, want {expected}")
+
+    # Codex writes these too: an unexpanded template variable and a path built
+    # by JS concatenation. Neither names a file, and the gate has to hold even
+    # though the header rule now hands it a clean-looking string.
+    for junk in (
+        "*** Add File: ${base}/scripts/dependency-cruiser.mjs\\n+pass",
+        '*** Add File: "+base+"changes/indexing.md\\n+pass',
+        '*** Add File: work/repo/"+x.path+"\\n+pass',
+    ):
+        got = [p for p, _op, method in mine_paths(junk) if method == "header"]
+        if got:
+            failures.append(f"header rule kept junk {junk!r} -> {got}")
+    return failures
+
+
 def main_test() -> int:
     mounted, unmounted = pick_drives()
     print(f"mounted drive {mounted}:, unmounted drive {unmounted}:")
@@ -173,8 +237,12 @@ def main_test() -> int:
             if not mined_path_is_credible(path):
                 failures.append(f"DROPPED real {path!r} ({why})")
         failures.extend(check_wiring(tmp))
+    failures.extend(check_patch_headers())
 
-    print(f"  {len(rejects)} junk shapes, {len(keeps)} keep cases, plus wiring")
+    print(
+        f"  {len(rejects)} junk shapes, {len(keeps)} keep cases, "
+        "plus wiring and patch headers"
+    )
     if failures:
         print("\nFAIL:")
         for line in failures:
