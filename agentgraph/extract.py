@@ -98,7 +98,8 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "path": "VARCHAR",
         "path_key": "VARCHAR",
         "op": "VARCHAR",
-        "confidence": "VARCHAR",
+        "collection_method": "VARCHAR",
+        "fidelity": "VARCHAR",
         "ts": "VARCHAR",
     },
 }
@@ -308,7 +309,7 @@ def load(out_dir: Path, db_path: Path) -> dict:
         # "who touched this file" is a single WHERE across every agent.
         con.execute("""
             CREATE VIEW file_history AS
-            SELECT f.path, f.path_key, f.op, f.confidence, f.agent,
+            SELECT f.path, f.path_key, f.op, f.collection_method, f.fidelity, f.agent,
                    f.ts, s.session_id, s.project, s.git_branch, s.model,
                    s.title, t.raw_tool, t.tool_class, t.ok
             FROM file_touches f
@@ -365,11 +366,11 @@ def report(db_path: Path) -> None:
                FROM sessions GROUP BY agent ORDER BY sessions DESC""",
         )
         show(
-            "File touches by agent and confidence",
-            """SELECT agent, confidence, count(*) AS touches,
+            "File touches by agent, fidelity and collection method",
+            """SELECT agent, fidelity, collection_method, count(*) AS touches,
                       count(DISTINCT path_key) AS distinct_files
-               FROM file_touches GROUP BY agent, confidence
-               ORDER BY agent, confidence""",
+               FROM file_touches GROUP BY agent, fidelity, collection_method
+               ORDER BY agent, fidelity, collection_method""",
         )
         show(
             "Files touched by more than one agent (the cross-agent payoff)",

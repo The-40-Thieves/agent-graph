@@ -111,12 +111,12 @@ def check_wiring(tmp: Path) -> list[str]:
     real.write_text("y = 2\n", encoding="utf-8")
 
     junk = "see E:/Projects/$w then C:/a/b.ts and E:/.../gone.mjs"
-    mined = [p for p, _ in mine_paths(junk)]
+    mined = [p for p, _, _m in mine_paths(junk)]
     if mined:
         failures.append(f"mine_paths kept junk: {mined}")
 
     prose = f"I edited {real.as_posix()} just now"
-    mined = [p for p, _ in mine_paths(prose)]
+    mined = [p for p, _, _m in mine_paths(prose)]
     if real.as_posix() not in mined:
         failures.append(f"mine_paths dropped a real file: {prose!r} -> {mined}")
 
@@ -124,9 +124,27 @@ def check_wiring(tmp: Path) -> list[str]:
     # tools, so these envelopes are the only reliable op it gives us, and
     # absence cannot be established for a relative path. Regression caught in
     # review of PR #1.
-    header = [p for p, _ in mine_paths("*** Update File: C#/Program.cs")]
+    header = [p for p, _, _m in mine_paths("*** Update File: C#/Program.cs")]
     if "C#/Program.cs" not in header:
         failures.append(f"mine_paths dropped a relative patch header: {header}")
+
+    # The reported method is what the two provenance columns are built from, so
+    # it is worth asserting and not just reading. A patch header is `header`
+    # whatever the caller passed, because the envelope names its own file; a
+    # pattern match is whatever the caller said the text was.
+    envelope = f"*** Update File: {real.as_posix()}"
+    methods = {m for _p, _o, m in mine_paths(envelope, source="shell")}
+    if methods != {"header"}:
+        failures.append(f"patch header reported {methods}, not {{'header'}}")
+
+    cmd = f"sed -i s/a/b/ {real.as_posix()}"
+    methods = {m for _p, _o, m in mine_paths(cmd, source="shell")}
+    if methods != {"shell"}:
+        failures.append(f"shell mine reported {methods}, not {{'shell'}}")
+
+    methods = {m for _p, _o, m in mine_paths(f"I edited {real.as_posix()}")}
+    if methods != {"prose"}:
+        failures.append(f"default mine reported {methods}, not {{'prose'}}")
 
     # The gate is for mined text only. normalize_path backs the structured
     # path fields that produce "exact" rows, and must be untouched by it.
