@@ -7,11 +7,13 @@ in exactly the state a full rebuild would, row for row.
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
 import duckdb
 
+from agentgraph.core import DERIVATION_VERSION
 from agentgraph.extract import TABLES, main
 
 HERE = Path(__file__).resolve().parent
@@ -131,6 +133,50 @@ def main_test() -> int:
         for line in problems:
             print("  " + line)
         return 1
+
+    print("\n=== build 5 (a derivation bump must force a rebuild) ===")
+    # Break the database, then tell the manifest a different extractor built it.
+    # Nothing on disk moved, so without the derivation check this run reports
+    # "Nothing changed" and leaves the damage sitting there. That is the bug
+    # this guards: the gate fix and the apply_patch fix both changed what a
+    # transcript yields without touching a single column, so the fingerprint
+    # matched and the stale rows survived until someone rebuilt by hand.
+    db_inc = out_inc / "agentgraph.duckdb"
+    con = duckdb.connect(str(db_inc))
+    con.execute("DELETE FROM file_touches")
+    con.close()
+
+    mpath = out_inc / "manifest.json"
+    recorded = json.loads(mpath.read_text(encoding="utf-8"))
+    if recorded.get("derivation_version") != DERIVATION_VERSION:
+        print(
+            "FAIL: manifest did not record the derivation version: "
+            f"{recorded.get('derivation_version')!r}"
+        )
+        return 1
+    # Prove the observable discriminates before relying on it. With the
+    # recorded version still matching, nothing on disk has moved, so this pass
+    # has to leave the damage alone. If it repairs the database anyway then the
+    # assertion below would pass for a reason that has nothing to do with the
+    # derivation check, and the test would be green and worthless.
+    run("--out", out_inc.as_posix(), *base, "--incremental")
+    if counts(db_inc) == reference:
+        print(
+            "FAIL: a no-op incremental pass repaired the database on its own, "
+            "so the derivation assertion below would prove nothing"
+        )
+        return 1
+    print("a matching derivation version left the damage in place, as it must")
+
+    recorded["derivation_version"] = DERIVATION_VERSION + 1000
+    mpath.write_text(json.dumps(recorded, indent=1), encoding="utf-8")
+
+    run("--out", out_inc.as_posix(), *base, "--incremental")
+    repaired = counts(db_inc)
+    if repaired != reference:
+        print(f"FAIL: derivation bump did not rebuild. {repaired} != {reference}")
+        return 1
+    print("a changed derivation version rebuilt from scratch")
 
     print("\nPASS: incremental database is row-for-row identical to a full rebuild")
     print(f"  grew one transcript, deleted one, added one: {before} -> {after}")

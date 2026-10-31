@@ -248,14 +248,6 @@ uv run --with duckdb python test_incremental.py   # incremental == full rebuild
   sub-trajectory links, but the payloads are protobuf with numeric enums, so v1
   uses the JSONL transcripts only.
 - Codex `ok` comes from a status field or error-string heuristics on output.
-- **Extraction semantics are not covered by the schema fingerprint.** The
-  fingerprint is derived from the column layout, so a change to what the miner
-  reads rather than what it writes invalidates nothing. An `--incremental` pass
-  then re-reads only transcripts whose size or mtime moved, and the database
-  holds old and new extraction side by side until someone runs a full build.
-  Both the credibility gate and the `apply_patch` header fix needed exactly
-  that. A derivation version beside the fingerprint would close it; Beacon
-  carries one for this reason.
 - A Codex envelope whose path is a JS expression names no file and never will.
   That is the dominant envelope shape in this corpus, and the only honest
   handling is to reject it, which the gate does.
@@ -338,8 +330,19 @@ which rows to delete before inserting the new ones.
   next pass, which is what completes the transcript.
 - **It falls back to a full rebuild** rather than produce a database it cannot
   vouch for: no existing database, no usable manifest, a changed `--text` mode
-  (which would leave two retention policies mixed in one table), or a changed
-  table schema. The run says which, in the first line it prints.
+  (which would leave two retention policies mixed in one table), a changed table
+  schema, or a changed `DERIVATION_VERSION`. The run says which, in the first
+  line it prints.
+- **`DERIVATION_VERSION` covers what the schema fingerprint cannot.** The
+  fingerprint hashes the column layout, so adding a column invalidates a
+  database and the next pass rebuilds. Changing what the miner *reads* moves no
+  column, so the fingerprint still matches and only transcripts whose mtime
+  moved get re-read, leaving one database holding two extractors' output with
+  nothing recording that it does. That happened twice, with the credibility gate
+  and the `apply_patch` header fix, and both were repaired by hand. The constant
+  lives in `agentgraph/core.py` next to the mining code it describes, and the
+  incremental test breaks a database, bumps the recorded version and asserts the
+  next pass rebuilds it.
 - `--agents` scopes pruning to those agents, so refreshing one agent never drops
   another's rows. `--limit` truncates the listing, so it never prunes at all.
 - The uniqueness assertion on `sessions.session_id` runs on the incremental path

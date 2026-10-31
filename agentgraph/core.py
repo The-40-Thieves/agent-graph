@@ -1,10 +1,13 @@
 """Shared primitives: path normalization, secret redaction, shell/code path mining.
 
 Every adapter emits the same four record kinds (sessions, steps, tool_calls,
-file_touches) so one schema absorbs all agents. Where an agent gives us
-structured fields we mark the derived edge ``exact``; where we had to mine it out
-of a shell command or a prose blob we mark it ``inferred`` and never pretend
-otherwise.
+file_touches) so one schema absorbs all agents. Each file touch carries where
+its path came from (``collection_method``) and whether the source named it
+(``fidelity``); see the provenance rules at the top of ``adapters.py``.
+
+Anything in here that changes what a transcript yields must bump
+``DERIVATION_VERSION`` below, or an incremental refresh will leave the old
+output in place.
 """
 
 from __future__ import annotations
@@ -14,6 +17,31 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote
+
+# --------------------------------------------------------------------------
+# derivation version
+# --------------------------------------------------------------------------
+
+# What the extractor derives from a transcript, versioned separately from the
+# column layout the schema fingerprint covers.
+#
+# The two answer different questions and only one of them was being asked. The
+# fingerprint hashes the table definitions, so adding a column invalidates a
+# database and an incremental pass rebuilds. But changing what the miner *reads*
+# leaves every column where it was, so the fingerprint matches, and
+# `--incremental` re-reads only transcripts whose size or mtime moved. The
+# result is one database holding two different extractors' output, with nothing
+# recording that it does. Twice now that has had to be repaired by hand.
+#
+# Bump this for any change to what a transcript yields: the path miner, the
+# credibility gate, path normalization, tool classification, op mapping,
+# provenance labelling, secret redaction, or an adapter's reading of its own
+# format. Do not bump it for a change that only moves columns around; that is
+# the fingerprint's job.
+#
+#   1  first version. Covers the mined-path credibility gate, the
+#      collection_method/fidelity split, and the apply_patch header trim.
+DERIVATION_VERSION = 1
 
 # --------------------------------------------------------------------------
 # timestamps

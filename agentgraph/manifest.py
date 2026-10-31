@@ -86,6 +86,7 @@ def write_manifest(
     files: dict[str, dict],
     text_mode: str,
     fingerprint: str,
+    derivation: int,
     built_at: str,
 ) -> None:
     path.write_text(
@@ -94,6 +95,7 @@ def write_manifest(
                 "version": MANIFEST_VERSION,
                 "text_mode": text_mode,
                 "schema_fingerprint": fingerprint,
+                "derivation_version": derivation,
                 "built_at": built_at,
                 "files": files,
             },
@@ -121,13 +123,18 @@ def build_plan(
     manifest: dict,
     text_mode: str,
     fingerprint: str,
+    derivation: int,
     limit: int | None,
 ) -> Plan:
     """Decide which files to parse and which session rows to invalidate.
 
     Falls back to a full rebuild whenever an incremental pass could not be
     trusted: no database, no usable manifest, a different text-retention mode
-    (which would leave two policies mixed in one table), or a schema change.
+    (which would leave two policies mixed in one table), a schema change, or a
+    different derivation version, meaning the extractor reads transcripts
+    differently than the one that built this database. The last of those is the
+    only reason that depends on nothing visible in the database itself, which is
+    why it has to be recorded rather than detected.
     """
     listed: dict[str, list[Path]] = {}
     for agent in agents:
@@ -148,6 +155,11 @@ def build_plan(
         reason = f"text mode changed {manifest.get('text_mode')} -> {text_mode}"
     elif manifest.get("schema_fingerprint") != fingerprint:
         reason = "table schema changed"
+    elif manifest.get("derivation_version") != derivation:
+        reason = (
+            f"extraction logic changed {manifest.get('derivation_version')!r} "
+            f"-> {derivation}"
+        )
 
     if reason:
         return Plan(agent_files=listed, roots=roots, full=True, reason=reason)
