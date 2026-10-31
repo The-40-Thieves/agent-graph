@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .adapters import AGENTS
+from .core import DERIVATION_VERSION
 from .manifest import (
     Plan,
     build_plan,
@@ -483,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest=manifest,
         text_mode=args.text,
         fingerprint=fingerprint,
+        derivation=DERIVATION_VERSION,
         limit=args.limit,
     )
 
@@ -497,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             files=manifest.get("files", {}),
             text_mode=args.text,
             fingerprint=fingerprint,
+            derivation=DERIVATION_VERSION,
             built_at=now,
         )
         print(
@@ -524,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         files=files,
         text_mode=args.text,
         fingerprint=fingerprint,
+        derivation=DERIVATION_VERSION,
         built_at=now,
     )
 

@@ -244,8 +244,11 @@ Named so they are not mistaken for decided:
    `file_agent_history(path)` is a gesture, not a definition.
 2. **Staleness and schema version.** The surface reads a file built by a separate
    scheduler. Behaviour is undefined when that file is absent, mid-write, built by a
-   different schema fingerprint, or weeks old. The manifest already records a
-   fingerprint, so the surface should report freshness and refuse on mismatch.
+   different schema fingerprint, or weeks old. The manifest records a schema
+   fingerprint and, since the provenance split, a `derivation_version` covering
+   what the extractor reads rather than what it writes; the surface should report
+   freshness and refuse on a mismatch of either. What a *caller* should be told
+   when the graph is merely old, rather than wrong, is still open.
 3. **Whether the corroboration rule above is computed at extraction time or read
    time**, and what it costs on 7,918 inferred paths.
 4. **Multi-root queries.** Whether one call may span registered roots, and what
