@@ -1,0 +1,156 @@
+"""Lock the mined-path credibility gate against the junk it was built to reject.
+
+Every rejected case below is a real string the extractor turned into a graph
+node before the gate existed, found in the 2026-10-31 corpus. Every kept case
+is either a file that exists or a well-formed path that merely no longer does,
+because "no longer there" and "never existed" must not be treated alike.
+
+Drive letters are taken from the machine rather than hard-coded, so the test
+asserts the rule and not this laptop's layout.
+
+    python test_mined_paths.py
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+from agentgraph.core import (
+    _live_drives,
+    mine_paths,
+    mined_path_is_credible,
+    normalize_path,
+)
+
+
+def pick_drives() -> tuple[str, str]:
+    """A mounted drive letter and an unmounted one, both uppercase."""
+    live = sorted(_live_drives())
+    if not live:
+        raise SystemExit("no mounted drive letters; this test assumes Windows")
+    unmounted = next((c for c in "zyxwvu" if c not in live), None)
+    if unmounted is None:
+        raise SystemExit("every drive letter is mounted; cannot test that rule")
+    return live[0].upper(), unmounted.upper()
+
+
+def reject_cases(mounted: str, unmounted: str) -> list[tuple[str, str, bool]]:
+    """(path, why it must be rejected, whether the rule needs it to be absent).
+
+    Rules divide in two. The shape rules fire before the gate ever touches the
+    filesystem, so they hold whether or not the path exists. The rest only
+    mean anything on a path already known to be missing, and for those the
+    test has to prove the fixture really is missing or it proves nothing.
+
+    That split is load-bearing, not bookkeeping. Windows strips trailing dots,
+    so Path("C:/Users/misla...").exists() is True: it resolves to C:/Users,
+    which is there. Had the gate consulted the filesystem first it would call
+    that elided path real and keep it. Ordering is correctness here.
+    """
+    return [
+        (f"{mounted}:/Projects/$w", "unexpanded shell variable as a segment", False),
+        (f"{mounted}:/Users/$u", "unexpanded shell variable as a segment", False),
+        (f"{mounted}:/Projects/${{VAR}}/x.ts", "unexpanded ${VAR}", False),
+        (f"{mounted}:/Projects/%TEMP%/x.ts", "unexpanded %VAR%", False),
+        (f"{mounted}:/.../audit-gate.mjs", "elision in place of a path", False),
+        (f"{mounted}:/Users/misla...", "trailing elision Windows would resolve", False),
+        (f"{mounted}:/Projects/...", "elision in place of a path", False),
+        (f'{mounted}:/Projects/say"what".ts', "quote is illegal in a filename", False),
+        (f"{mounted}:/Projects/a<b>.ts", "angle brackets illegal in a filename", False),
+        (f"{unmounted}:/n---/n", "drive letter never mounted here", False),
+        (f"{mounted}:/Projects/af-integ show origin", "spaced command fragment", True),
+        (f"{mounted}:/Projects/obsidian-tc#g", "sed flag on a missing path", True),
+        (f"{mounted}:/a/b.ts", "single-character directory, code example", True),
+        (f"{mounted}:/a/_temp", "single-character directory, CI log", True),
+    ]
+
+
+def keep_cases(mounted: str, tmp: Path) -> list[tuple[str, str]]:
+    """(path, why it must survive)."""
+    plain = tmp / "real_file.py"
+    plain.write_text("x = 1\n", encoding="utf-8")
+
+    # A space and no known extension: rejected on shape, saved by existing.
+    spaced = tmp / "a real directory" / "LICENSE"
+    spaced.parent.mkdir(parents=True, exist_ok=True)
+    spaced.write_text("text\n", encoding="utf-8")
+
+    # "#" is legal in a Windows filename, so it must only matter when absent.
+    hashed = tmp / "C#" / "Program.cs"
+    hashed.parent.mkdir(parents=True, exist_ok=True)
+    hashed.write_text("// c#\n", encoding="utf-8")
+
+    return [
+        (plain.as_posix(), "a file that exists"),
+        (spaced.as_posix(), "spaced and extensionless, but it exists"),
+        (hashed.as_posix(), "contains '#' and exists, so '#' proves nothing"),
+        (
+            f"{mounted}:/Projects/some-repo/src/deleted_file.py",
+            "well-formed and merely deleted, which is real history",
+        ),
+        ("/home/u/x.py", "POSIX single-char dir: the rule is drive-rooted only"),
+        (
+            f"{mounted}:/Program Files/Thing/app.exe",
+            "spaced but ends in a known extension",
+        ),
+    ]
+
+
+def check_wiring(tmp: Path) -> list[str]:
+    """mine_paths must apply the gate, not merely have it available."""
+    failures: list[str] = []
+    real = tmp / "wired.py"
+    real.write_text("y = 2\n", encoding="utf-8")
+
+    junk = "see E:/Projects/$w then C:/a/b.ts and E:/.../gone.mjs"
+    mined = [p for p, _ in mine_paths(junk)]
+    if mined:
+        failures.append(f"mine_paths kept junk: {mined}")
+
+    prose = f"I edited {real.as_posix()} just now"
+    mined = [p for p, _ in mine_paths(prose)]
+    if real.as_posix() not in mined:
+        failures.append(f"mine_paths dropped a real file: {prose!r} -> {mined}")
+
+    # The gate is for mined text only. normalize_path backs the structured
+    # path fields that produce "exact" rows, and must be untouched by it.
+    for raw in ("C:/a/b.ts", "C:/Users/$u/x.py"):
+        if normalize_path(raw) is None:
+            failures.append(f"normalize_path now rejects {raw!r}; exact rows at risk")
+    return failures
+
+
+def main_test() -> int:
+    mounted, unmounted = pick_drives()
+    print(f"mounted drive {mounted}:, unmounted drive {unmounted}:")
+    failures: list[str] = []
+
+    rejects = reject_cases(mounted, unmounted)
+    for path, why, needs_absent in rejects:
+        if needs_absent and Path(path).exists():
+            failures.append(f"fixture {path!r} exists, so the case proves nothing")
+        elif mined_path_is_credible(path):
+            failures.append(f"KEPT junk {path!r} ({why})")
+
+    with tempfile.TemporaryDirectory(prefix="agentgraph-paths-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        keeps = keep_cases(mounted, tmp)
+        for path, why in keeps:
+            if not mined_path_is_credible(path):
+                failures.append(f"DROPPED real {path!r} ({why})")
+        failures.extend(check_wiring(tmp))
+
+    print(f"  {len(rejects)} junk shapes, {len(keeps)} keep cases, plus wiring")
+    if failures:
+        print("\nFAIL:")
+        for line in failures:
+            print("  " + line)
+        return 1
+
+    print("\nPASS: the gate rejects every shape it was built for and keeps the rest")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main_test())
