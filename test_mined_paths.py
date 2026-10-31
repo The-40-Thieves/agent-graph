@@ -94,6 +94,13 @@ def keep_cases(mounted: str, tmp: Path) -> list[tuple[str, str]]:
             f"{mounted}:/Program Files/Thing/app.exe",
             "spaced but ends in a known extension",
         ),
+        # Review of PR #1 caught the first two, and the third fails the same
+        # way. The gate applied rules outside the domain where they carry
+        # information, and dropped real touches for it.
+        ("C#/Program.cs", "relative: absence unknowable, so '#' cannot judge it"),
+        ("/tmp/why?.py", "'?' is illegal on Windows, ordinary on POSIX"),
+        ("my dir/LICENSE", "relative, spaced, extensionless: same as the first"),
+        ('/home/u/say"what".py', "double quote: illegal on Windows, fine on POSIX"),
     ]
 
 
@@ -112,6 +119,14 @@ def check_wiring(tmp: Path) -> list[str]:
     mined = [p for p, _ in mine_paths(prose)]
     if real.as_posix() not in mined:
         failures.append(f"mine_paths dropped a real file: {prose!r} -> {mined}")
+
+    # A relative apply_patch header must survive. Codex has no structured file
+    # tools, so these envelopes are the only reliable op it gives us, and
+    # absence cannot be established for a relative path. Regression caught in
+    # review of PR #1.
+    header = [p for p, _ in mine_paths("*** Update File: C#/Program.cs")]
+    if "C#/Program.cs" not in header:
+        failures.append(f"mine_paths dropped a relative patch header: {header}")
 
     # The gate is for mined text only. normalize_path backs the structured
     # path fields that produce "exact" rows, and must be untouched by it.
