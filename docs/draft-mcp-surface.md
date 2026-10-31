@@ -28,55 +28,74 @@ step tree, no path column, no external id, and no prompt text by policy), and th
 workload wants a column store. Those were reasons not to merge. They are now
 simply reasons the two things are separate programs.
 
-## The blocker: the inferred tier is mostly noise
+## The inferred tier: what it actually is
 
-This is the thing to fix before any surface ships, and it is more important than
-the governance design.
+An earlier revision of this draft called the inferred tier "mostly noise" on the
+strength of a 24% on-disk rate. That was wrong, and the way it was wrong is worth
+recording, because the same mistake is easy to repeat.
+
+The starting measurement, before any fix:
 
 | tier | touches | distinct paths | sampled paths that exist on disk |
 | --- | --- | --- | --- |
-| `inferred` | 15,193 (64.1%) | 7,918 | 96/400 (**24.0%**) |
-| `exact` | 8,494 (35.9%) | 2,292 | 277/400 (69.2%) |
+| `inferred` | 15,235 (64.2%) | 7,943 | 132/600 (**22.0%**) |
+| `exact` | 8,499 (35.8%) | 2,297 | 414/600 (69.0%) |
 
-Read the right thing into that. A path missing from disk does not prove the touch
-never happened: files get deleted, renamed and moved, worktrees are torn down, and
-this corpus spans months. For `exact` at 69% the missing third is plausibly just
-churn. For `inferred` at 24% it is not: three quarters missing cannot be explained
-by deletion, and the long tail of roots shows what it actually is.
+The junk was real. The miner's candidate loop carried the comment "absolute paths
+are trustworthy" and did nothing but check for a single slash, so any `X:/a/b`
+substring anywhere in a transcript became a file touch. That produced
+`E:/Projects/$w` and `C:/Users/$u` (unexpanded shell variables), `C:/a/b.ts` (a
+code example), `E:/Projects/af-integ show origin` (a git command fragment),
+`E:/.../audit-gate.mjs` (an elided path from prose), `E:/Projects/obsidian-tc#g`
+(a sed fragment) and `N:/n---/n` on a drive this machine has never had.
 
-Real examples pulled from the root distribution, one touch each:
+`mined_path_is_credible` now rejects those shapes, gating mined paths only so an
+`exact` row cannot move. Measured over a full rebuild of the same corpus:
 
-- `e:/projects/$w` and `c:/users/$u`, unexpanded shell variables
-- `c:/a/b.ts`, a path from a code example
-- `e:/projects/af-integ show origin`, a git command fragment read as a path
-- `e:/.../audit-gate.mjs` and `c:/users/misla...`, elided paths from prose
-- `e:/projects/obsidian-tc#g`, a sed fragment
-- `d:/a/_temp`, a CI runner path quoted from a log
+| | before | after |
+| --- | --- | --- |
+| inferred touches | 15,235 | 14,548 (-687) |
+| inferred distinct paths | 7,943 | 7,349 (-594) |
+| inferred on disk | 22.0% | **27.0%** |
+| exact touches | 8,499 | **8,499 (unchanged)** |
 
-The signature is single occurrence: 5,632 inferred paths appear exactly once
-against 1,415 exact. And the noise is not confined to junk roots. Under
-`e:/projects` alone, inferred touches (8,433) still outnumber exact (6,924), so
-the useful slice is diluted at the same rate as the rest.
+**But +5 points is the whole available win from syntax, and that is the finding.**
+Sampling what still goes missing shows the error in the original diagnosis. The
+junk shapes were drawn from the long tail of roots, where every entry has exactly
+one touch; generalizing from the tail to the tier was the mistake. What the bulk
+actually is:
 
-A capability whose headline is "every agent that ever touched this file", built on
-a corpus that is 64% inferred and whose inferred tier is mostly wrong, is a
-capability that lies confidently. The `confidence` column was the right instinct
-and it is not sufficient on its own, because nothing downstream is obliged to
-respect it.
+- **29.3% of inferred touches (4,264) sit under ephemeral roots**: Codex sandbox
+  worktrees under `Documents/Codex/<date>-<hash>/`, Claude Code temp directories
+  under `AppData/Local/Temp/claude/`, `.claude/worktrees/`, `/tmp`. These are
+  accurate records of real work in directories that have since been cleaned up.
+  Counting them as extraction error was simply wrong.
+- **Among the durable remainder, 73% of sampled paths are still missing, and only
+  1 in 365 is even malformed.** They are well-formed, plausible paths: files
+  deleted or renamed in live repos, and paths an agent discussed rather than
+  touched.
 
-### The rule that follows
+So **"exists on disk" is the wrong precision metric.** It cannot separate
+*fabricated* from *no longer there*, and those need opposite treatment. The
+remaining work is not more syntax rules.
+
+### What follows from this
 
 - **`exact` is the default.** The surface serves `exact` rows unless a caller
-  explicitly asks for more.
+  explicitly asks for more. Unchanged by the above.
 - **`inferred` is opt-in and labelled in the payload**, never silently blended.
-- **Corroboration promotes.** An inferred path that also appears as an `exact`
-  touch anywhere in the corpus is credible. One seen exactly once, never
-  corroborated, and absent from disk is almost certainly extraction error. This is
-  the same shape as obsidian-tc's eligibility model, where rows are born `pending`
-  and promoted on evidence, and it is worth stealing.
-- **Fix the extractor, do not only filter at read time.** The filter makes the
-  surface honest; it does not stop the store growing noise. The path miner needs to
-  stop reading prose, shell fragments and code examples as touches.
+- **Decide what ephemeral roots are for.** A torn-down sandbox worktree is real
+  history but it is agent plumbing, not user work, and `normalize_path` already
+  has a `_NOISE` list excluding `node_modules`, `.git` and friends on exactly that
+  reasoning. Either extend it or label the rows; 29.3% of the tier is waiting on
+  that one decision.
+- **Find a metric that separates never-existed from no-longer-exists.** Candidates:
+  whether the containing repo root still exists, and whether the same path ever
+  appears as an `exact` touch. Until there is such a measure, any further
+  precision claim is unfalsifiable.
+- **Corroboration is still worth building but will not rescue this.** A path
+  touched once inside a worktree that no longer exists has nothing to corroborate
+  against, and that is a large share of what is left.
 
 ## Governance: registered roots
 
