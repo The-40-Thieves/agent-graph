@@ -482,11 +482,22 @@ def mined_path_is_credible(path: str) -> bool:
         if not ext or ext.group(1).lower() not in _TRIM_EXT_SET:
             return False
 
-    # Placeholder shape: "C:/a/b.ts" out of a code example. Two or more
-    # single-character segments in a path that does not exist. A heuristic,
-    # and the cost of being wrong is one dropped inferred row.
+    # The last two shapes are only suspicious once the path is known not to
+    # exist, which is why they sit below the filesystem check.
+    #
+    # A single-character directory: "C:/a/b.ts" out of a code example,
+    # "D:/a/_temp" out of a quoted CI log. The final segment is exempt,
+    # because a real file may well be called "x.py" while a real directory is
+    # almost never called "a". Restricted to drive-rooted paths so a POSIX
+    # path like "/home/u/x.py" is not caught by its single-letter user.
     body = segments[1:] if drive else segments
-    return sum(1 for seg in body if len(seg) == 1) < 2
+    if drive and any(len(seg) == 1 for seg in body[:-1]):
+        return False
+
+    # "#" is legal in a Windows filename and "E:/Projects/C#/foo.cs" is a real
+    # shape, so it only tells us something on a path that does not exist:
+    # there it is a sed flag, as in "E:/Projects/obsidian-tc#g".
+    return "#" not in path
 
 
 def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
