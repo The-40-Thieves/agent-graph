@@ -441,16 +441,25 @@ def _shell_op(command: str) -> str:
 # credibility of a mined path
 # --------------------------------------------------------------------------
 #
-# These rules apply ONLY to paths mined out of prose, shell commands and JS
-# snippets. Structured path fields an agent hands us go through normalize_path
-# and nothing else, so tightening here cannot move an "exact" row and a
-# measured change is attributable to this gate alone.
+# These rules apply ONLY to paths mine_paths pulls out of prose, shell commands
+# and JS snippets. A structured path field an agent hands us never reaches here:
+# it goes through normalize_path and nothing else. That exempts every `tool_arg`
+# row, and the `header` rows Antigravity labels outright in a "File Path:"
+# field, so tightening the gate cannot move either and a measured change is
+# attributable to this gate alone.
 #
-# Measured on the 2026-10-31 corpus: 24% of sampled inferred paths existed on
-# disk against 69% of exact ones. Deletion and renames explain a third of a
-# corpus spanning months; they do not explain three quarters. The rest was
-# prose: unexpanded shell variables, elided paths from narration, code
-# examples, and command fragments read as filenames.
+# `header` straddles the gate, which is worth knowing before reading a change
+# into it. Codex names a path just as plainly in an apply_patch envelope, but we
+# parse that out of a JS string literal, so those rows are mined and gated like
+# any other.
+#
+# Measured on the 2026-10-31 corpus, before the collection_method/fidelity
+# split and so in the labels it replaced: 24% of sampled `inferred` paths
+# existed on disk against 69% of `exact` ones, the tier now named `observed`.
+# Deletion and renames explain a third of a corpus spanning months; they do not
+# explain three quarters. The rest was prose: unexpanded shell variables,
+# elided paths from narration, code examples, and command fragments read as
+# filenames.
 
 # Three or more dots is never a real segment. It is how prose elides a path.
 _ELISION = re.compile(r"\.{3}")
