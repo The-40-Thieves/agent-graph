@@ -390,6 +390,16 @@ _REL_FILE = re.compile(
 _FILE_URI_IN_TEXT = re.compile(r"file:/{2,3}[^\s`'\"<>\n)]+", re.IGNORECASE)
 # apply_patch envelopes: "*** Update File: path"
 _PATCH_HDR = re.compile(r"\*\*\*\s+(Add|Update|Delete)\s+File:\s*(.+)")
+# A newline written as source-level escape syntax rather than a newline.
+# Codex composes its patches inside the JS sandbox, so an envelope reaches us as
+# JavaScript source: one unbroken string whose line breaks are the two
+# characters \ and n. The header regex above is greedy to end of line and there
+# is no line to end, so without this it swallows the whole patch body.
+#
+# The lookbehind is the whole trick. In that same JS literal a Windows path is
+# written with its backslashes doubled, so an escaped newline is an *odd*
+# backslash run before n or r, and "C:\\new\\x.ts" must not be cut at "C:".
+_ESCAPED_NL = re.compile(r"(?<!\\)\\[nr]")
 
 
 def _shell_op(command: str) -> str:
@@ -424,6 +434,13 @@ _ILLEGAL_WIN = frozenset('<>"|?*')
 # only these shapes are rejected rather than every occurrence of it.
 _UNEXPANDED = re.compile(r"\$\{|\$\(|\{\{|%[A-Za-z_][A-Za-z0-9_]*%")
 _VAR_SEGMENT = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*$")
+# JS string concatenation. Codex builds its apply_patch headers inside the
+# sandbox, so once the header rule stops at the escaped newline the corpus
+# hands us `" + base + "changes/x.md` and `work/repo/" + x.path + "` as readily
+# as a real path. Matching the quote-and-plus pair rather than a bare quote is
+# deliberate: a double quote is legal in a POSIX filename and
+# `/home/u/say"what".py` has to survive (PR #1 review). No filename has `"+`.
+_JS_CONCAT = re.compile(r"""["']\s*\+|\+\s*["']""")
 _DRIVE_ONLY = re.compile(r"^([A-Za-z]):/")
 _DRIVE_CACHE: dict[str, frozenset[str]] = {}
 
@@ -467,6 +484,8 @@ def mined_path_is_credible(path: str) -> bool:
     if _ELISION.search(path):
         return False
     if _UNEXPANDED.search(path):
+        return False
+    if _JS_CONCAT.search(path):
         return False
     if any(_VAR_SEGMENT.match(seg) for seg in path.split("/")):
         return False
@@ -538,11 +557,15 @@ def mine_paths(
     seen: set[str] = set()
     op_default = default_op if default_op != "unknown" else _shell_op(text)
 
-    # apply_patch headers carry an explicit operation.
+    # apply_patch headers carry an explicit operation, which makes them the
+    # only thing Codex ever states outright about a file.
     for verb, raw in _PATCH_HDR.findall(text):
-        path = normalize_path(raw)
-        # This regex is greedy to end of line, so it picks up trailing command
-        # text as readily as a filename. Gate it like any other mine.
+        # Cut at the first escaped newline before anything else. A real newline
+        # already ended the match; an escaped one did not, and everything after
+        # it is patch body.
+        path = normalize_path(_ESCAPED_NL.split(raw, maxsplit=1)[0])
+        # Still greedy within the line, so it picks up trailing command text as
+        # readily as a filename. Gate it like any other mine.
         if path and not mined_path_is_credible(path):
             continue
         if path and path_key(path) not in seen:
