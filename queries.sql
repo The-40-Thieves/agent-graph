@@ -8,7 +8,7 @@
 
 -- 1. THE PAYOFF. Everything any agent ever did to one file, in order.
 --    This is the question no single vendor's history can answer.
-SELECT agent, op, confidence, ts, raw_tool, git_branch, session_id
+SELECT agent, op, fidelity, collection_method, ts, raw_tool, git_branch, session_id
 FROM file_history
 WHERE path_key = lower('E:/Projects/obsidian-tc/packages/server/src/mcp/registry.ts')
 ORDER BY ts;
@@ -113,12 +113,16 @@ ORDER BY day DESC, agent
 LIMIT 40;
 
 
--- 10. Trust check. How much of the graph is mined rather than given to us?
-SELECT agent, confidence, count(*) AS touches,
+-- 10. Trust check, on both axes. `fidelity` answers how much of the graph was
+--     reported rather than derived; `collection_method` answers by what route,
+--     which is the part that says whether a better extractor could fix it.
+--     A tool_arg row that reads inferred was reported and then reconstructed:
+--     we anchored a relative path to a cwd we only assume.
+SELECT agent, fidelity, collection_method, count(*) AS touches,
        round(100.0 * count(*) / sum(count(*)) OVER (PARTITION BY agent), 1) AS pct
 FROM file_touches
-GROUP BY 1, 2
-ORDER BY agent, confidence;
+GROUP BY 1, 2, 3
+ORDER BY agent, fidelity, collection_method;
 
 -- 11. Identity invariants. Every join in this schema hangs off these ids, so
 --     all four columns must read zero. The loader asserts the first three.

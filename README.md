@@ -44,7 +44,7 @@ Four tables, one shared shape across all agents, plus two views.
 ```
 sessions ──< steps ──< tool_calls ──< file_touches
    │                                       │
-   └── parent_session_id (subagents)       └── path / op / confidence
+   └── parent_session_id (subagents)       └── path / op / provenance
 ```
 
 - **sessions** — one row per transcript file. `agent`, `project`, `git_branch`,
@@ -53,7 +53,13 @@ sessions ──< steps ──< tool_calls ──< file_touches
   `seq` is the order within the transcript.
 - **tool_calls** — `tool_class` (a normalized verb: `read`/`edit`/`write`/
   `shell`/`search`/`mcp`/`subagent`/…), `raw_tool` (the agent's own name), `ok`.
-- **file_touches** — `path`, `op`, and a `confidence` of `exact` or `inferred`.
+- **file_touches** — `path`, `op`, and two provenance columns:
+  `collection_method` (`tool_arg` / `header` / `shell` / `prose`) for where the
+  path came from, and `fidelity` (`observed` / `inferred`) for whether the
+  stored path is the one the source named. They are separate because they
+  diverge: anchoring a relative `Edit` path to an assumed cwd leaves a row that
+  is `tool_arg` and `inferred` at once, and a single column has to lie about
+  one of those.
 - **file_history** / **session_summary** — views that pre-join the context you
   almost always want.
 
@@ -121,43 +127,80 @@ one conversational root (query 11 checks the invariants).
 Only Claude Code records a real message tree. Codex (`ordinal`) and Antigravity
 (`step_index`) are linear sequences; `prev_step_id` carries both.
 
-## Honesty: exact vs inferred
+## Honesty: observed vs inferred
 
 Every file touch is labelled, because the three agents differ enormously in how
 much they tell you.
 
-**`exact`** — the agent handed us a dedicated path field: Claude Code's
-`Read`/`Edit`/`Write` `file_path`, or Antigravity's labelled `File Path:` line.
+**`observed`** — the source named this file. Two routes get here:
+`collection_method = 'tool_arg'` for a dedicated path field, which is Claude
+Code's `Read`/`Edit`/`Write` `file_path`; and `'header'` for a labelled field
+inside text the agent wrote, which is an `apply_patch` envelope or
+Antigravity's `File Path:` line.
 
-**`inferred`** — we mined the path out of free text. This is unavoidable, not
-laziness:
+**`inferred`** — we found the path ourselves, in a command line (`'shell'`) or
+a prose blob (`'prose'`). This is unavoidable, not laziness:
 
 - **Codex has no structured file tools at all.** It works through
-  `exec_command`, `apply_patch` and a JS sandbox, so *every* Codex file touch is
-  mined from command text. Its `apply_patch` envelopes (`*** Update File: x`) do
-  give a reliable op.
+  `exec_command`, `apply_patch` and a JS sandbox, so no Codex touch is ever
+  `tool_arg`. Its `apply_patch` envelopes (`*** Update File: x`) ought to be
+  `header` and `observed`, because an envelope names its own file. In this
+  corpus not one of them is, and the reason is a bug rather than a design
+  limit: see the last of the known limits below. Every Codex touch today is
+  mined from text.
 - **Antigravity's `content` is a prose blob**, with paths as percent-encoded
   `file:///` URIs.
 - Shell commands in any agent (`sed -i`, `cat`, `>`), where the operation is
   guessed from the leading verb.
 
-Current split: Claude Code 44.8% exact, Antigravity 24.0% exact, Codex 0%. Query
-`confidence` to work with only the ground truth.
+Query 10 in `queries.sql` prints the per-agent split on both axes. Filter on
+`fidelity = 'observed'` to work with only the paths an agent actually named.
+
+Measured over the 771-session corpus after the split, 23,106 touches:
+
+| agent | fidelity | collection_method | touches | files |
+| --- | --- | --- | --- | --- |
+| antigravity | inferred | prose | 2,391 | 1,551 |
+| antigravity | inferred | shell | 176 | 141 |
+| antigravity | observed | header | 823 | 620 |
+| claude_code | inferred | header | 2 | 2 |
+| claude_code | inferred | shell | 9,080 | 4,653 |
+| claude_code | inferred | tool_arg | 15 | 13 |
+| claude_code | observed | tool_arg | 7,684 | 1,725 |
+| codex | inferred | prose | 2,935 | 1,201 |
+
+Observed share: Claude Code 45.8%, Antigravity 24.3%, Codex 0%. Overall 8,507
+observed against 14,599 inferred.
+
+Two rows in that table are the argument for two columns. `claude_code inferred
+tool_arg` is 15 touches the agent named in a dedicated field and we then
+rebuilt around an assumed cwd; `claude_code inferred header` is 2 more of the
+same from a patch header. A single column has to file those with paths scraped
+out of a sentence, and they are not the same claim. The counts are small, and
+they would have been invisible.
 
 Two further inferences worth knowing about:
 
 - **Relative paths are anchored to the session's cwd.** A touch logged as
   `package.json` is useless on its own — there are dozens across these projects,
   and collapsing them into one node makes the headline query actively wrong. So
-  we prefix the session's project root and mark the result `inferred`.
+  we prefix the session's project root and drop the row to `inferred`. Its
+  `collection_method` is untouched, which is the one case where the two columns
+  disagree on purpose: the agent did name this path, and we then rebuilt it
+  around a cwd we are only assuming.
 - **Antigravity's `project` is itself inferred**, by majority vote over the
   absolute paths the session touched, because its transcripts carry no cwd.
 
 ### How good is `inferred`?
 
-Measured on the 2026-10-31 corpus: 27% of sampled `inferred` paths exist on disk,
-against 69% of `exact` ones. Do not read that as "73% are fabricated", which is a
-mistake this project already made once and had to correct:
+Measured on the 2026-10-31 corpus, before the provenance columns were split:
+27% of sampled mined paths exist on disk, against 69% of paths the agent handed
+over in a dedicated field. Read those as the old single column, not as today's
+`inferred` and `observed`; the two partitions happen to coincide in this corpus,
+because nothing moved across the boundary when the columns split.
+
+Do not read 27% as "73% are fabricated" either, which is a mistake this project
+already made once and had to correct:
 
 - **29.3% of `inferred` touches sit under ephemeral roots** — Codex sandbox
   worktrees under `Documents/Codex/<date>-<hash>/`, Claude Code temp directories,
@@ -174,8 +217,8 @@ floor on precision rather than a measure of it. Treat it accordingly.
 a file at all: elisions, unexpanded `$VAR` and `%VAR%`, characters Windows forbids
 in a filename, drive letters never mounted here, single-character directories, and
 sed fragments. Landing it moved `inferred` from 22% to 27% and dropped 716
-touches while leaving `exact` unchanged, which is by construction: the gate runs
-on mined text only and never on the structured path fields. Syntax filtering is
+touches while leaving the structured-field rows unchanged, which is by
+construction: the gate runs on mined text only and never on a `tool_arg` path. Syntax filtering is
 now spent. The open question is what ephemeral roots are for.
 
 ### Tests
@@ -195,6 +238,16 @@ uv run --with duckdb python test_incremental.py   # incremental == full rebuild
   sub-trajectory links, but the payloads are protobuf with numeric enums, so v1
   uses the JSONL transcripts only.
 - Codex `ok` comes from a status field or error-string heuristics on output.
+- **`apply_patch` headers are lost whenever the transcript escapes its
+  newlines, which is exactly how Codex stores them.** `_PATCH_HDR` captures
+  greedily to end of line, so against a real newline it yields the filename and
+  an `edit`/`write`/`delete` op, but against a one-line string holding a
+  literal `\n` it captures the whole patch body, the credibility gate throws
+  that away, and the path survives only if a weaker pattern finds it. The cost
+  is visible: Codex has 4 `edit` touches out of 2,935 and 25.1% `unknown` ops,
+  against 3.3% and 6.5% unknown for the other two agents. Splitting the
+  provenance columns is what surfaced this, since the method a row reports is
+  now in the data.
 
 ## Secrets
 

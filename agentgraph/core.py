@@ -512,11 +512,23 @@ def mined_path_is_credible(path: str) -> bool:
     return "#" not in path
 
 
-def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
-    """Yield (path, op) pairs found in a shell command, JS snippet, or prose blob.
+def mine_paths(
+    text: str | None,
+    default_op: str = "unknown",
+    limit: int = 40,
+    source: str = "prose",
+):
+    """Yield (path, op, method) triples found in text.
 
-    Always ``inferred``. Callers that have a structured path field should not
-    use this.
+    ``method`` says where the string came from, which is not the same question
+    as how much of it to believe. An apply_patch envelope names its file
+    outright, so it yields ``header`` whatever the caller passed; everything
+    else is pattern-matched out of the surrounding text and yields ``source``,
+    which the caller sets to ``shell`` for a command line and leaves at
+    ``prose`` for a narrative blob.
+
+    Callers holding a structured path field should not use this at all; they
+    record ``tool_arg`` themselves.
     """
     if not text or not isinstance(text, str):
         return
@@ -535,7 +547,7 @@ def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
             continue
         if path and path_key(path) not in seen:
             seen.add(path_key(path))
-            yield path, {"Add": "write", "Update": "edit", "Delete": "delete"}[verb]
+            yield path, {"Add": "write", "Update": "edit", "Delete": "delete"}[verb], "header"
             if len(seen) >= limit:
                 return
 
@@ -577,7 +589,7 @@ def mine_paths(text: str | None, default_op: str = "unknown", limit: int = 40):
         if key in seen:
             continue
         seen.add(key)
-        yield path, op_default
+        yield path, op_default, source
         if len(seen) >= limit:
             return
 

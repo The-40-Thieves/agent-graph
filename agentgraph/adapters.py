@@ -4,10 +4,28 @@ Each ``parse_*`` takes a single session file and returns an :class:`Emit`, so th
 driver can stream one session at a time and keep memory flat regardless of corpus
 size. Session files top out around 20 MB, which fits comfortably.
 
-Provenance rules every adapter follows:
-  * ``confidence="exact"``    the agent gave us a dedicated path field.
-  * ``confidence="inferred"`` we mined the path out of a shell command, a JS
-    snippet, or a prose blob. Useful, but never presented as ground truth.
+Provenance rules every adapter follows, on two axes rather than one, because
+they come apart. ``collection_method`` is where the path string came from:
+
+  * ``tool_arg`` a dedicated path field in the call's arguments.
+  * ``header``   a labelled field inside text the agent wrote: an apply_patch
+                 envelope, or Antigravity's ``File Path:``.
+  * ``shell``    mined out of a command line.
+  * ``prose``    mined out of a narrative blob.
+
+``fidelity`` is whether the path we stored is the one the source named:
+
+  * ``observed`` the source named this file. ``tool_arg`` and ``header`` start
+                 here.
+  * ``inferred`` we derived it. ``shell`` and ``prose`` start here, and a
+                 reported path drops to it when we rewrite the path itself,
+                 which is what anchoring a relative name to an assumed cwd
+                 does. The method stays as it was: where a path was reported
+                 does not change because we later had to guess at its root.
+
+Keeping them apart is the whole point. One column cannot distinguish a
+cwd-anchored ``Edit`` from a filename glimpsed in a sentence, and those are not
+the same claim.
 """
 
 from __future__ import annotations
@@ -86,12 +104,19 @@ def _blocks_text(content) -> str:
     return "\n".join(p for p in parts if p)
 
 
+# A method's starting fidelity. Only a method that means "the source named this
+# file" maps to observed; anything absent from this table was pattern-matched
+# out of text and starts inferred. A row's fidelity can be downgraded after
+# this, never upgraded.
+_OBSERVED_METHODS = {"tool_arg": "observed", "header": "observed"}
+
+
 def _add_touch(
     emit: Emit,
     *,
     path: str | None,
     op: str,
-    confidence: str,
+    method: str,
     call_id: str | None,
     step_id: str | None,
     session_id: str,
@@ -116,7 +141,8 @@ def _add_touch(
             "path": norm,
             "path_key": key,
             "op": op,
-            "confidence": confidence,
+            "collection_method": method,
+            "fidelity": _OBSERVED_METHODS.get(method, "inferred"),
             "ts": ts,
         }
     )
@@ -132,8 +158,10 @@ def _resolve_relative(emit: Emit, project: str | None) -> None:
     relative so queries can still exclude it.
 
     Resolution is an assumption about the cwd at that moment, so anything we
-    rewrite here is downgraded to ``inferred`` even if the agent handed us the
-    path in a dedicated field.
+    rewrite here drops to ``inferred`` even if the agent handed us the path in a
+    dedicated field. ``collection_method`` is left alone: the agent did report
+    this path, and a caller that wants reported-but-reconstructed rows can ask
+    for exactly that.
     """
     if not project:
         return
@@ -144,7 +172,7 @@ def _resolve_relative(emit: Emit, project: str | None) -> None:
             continue
         record["path"] = f"{root}/{candidate.removeprefix('./')}"
         record["path_key"] = path_key(record["path"])
-        record["confidence"] = "inferred"
+        record["fidelity"] = "inferred"
 
     # Rewriting can collide with a path we already recorded absolutely.
     deduped: list[dict] = []
@@ -378,14 +406,14 @@ def parse_claude_code(path: Path, text_mode: str = "redacted") -> Emit:
                     seen=touch_seen,
                 )
 
-                # Exact: a named path field.
-                exact_op = CLASS_OP.get(tool_class, "unknown")
-                found_exact = False
+                # A named path field: the tool's own argument.
+                class_op = CLASS_OP.get(tool_class, "unknown")
+                found_tool_arg = False
                 for key in _CC_PATH_FIELDS:
                     value = args.get(key)
                     if isinstance(value, str):
-                        touch(path=value, op=exact_op, confidence="exact")
-                        found_exact = True
+                        touch(path=value, op=class_op, method="tool_arg")
+                        found_tool_arg = True
 
                 # Grep/Glob "path" is the directory searched, not a file touched.
                 search_root = args.get("path")
@@ -393,21 +421,23 @@ def parse_claude_code(path: Path, text_mode: str = "redacted") -> Emit:
                     touch(
                         path=search_root,
                         op="search" if tool_class == "search" else "list",
-                        confidence="exact",
+                        method="tool_arg",
                     )
-                    found_exact = True
+                    found_tool_arg = True
 
-                # Inferred: dig through shell commands.
+                # Nothing named a path, so dig through the text we were given.
+                # mine_paths reports its own method, which is how an apply_patch
+                # header inside a shell heredoc still lands as `header`.
                 if tool_class == "shell":
                     command = args.get("command")
                     if isinstance(command, str):
-                        for found, op in mine_paths(command):
-                            touch(path=found, op=op, confidence="inferred")
-                elif not found_exact and tool_class in ("edit", "write", "read"):
+                        for found, op, how in mine_paths(command, source="shell"):
+                            touch(path=found, op=op, method=how)
+                elif not found_tool_arg and tool_class in ("edit", "write", "read"):
                     for value in args.values():
                         if isinstance(value, str) and len(value) < 400:
-                            for found, op in mine_paths(value, default_op=exact_op):
-                                touch(path=found, op=op, confidence="inferred")
+                            for found, op, how in mine_paths(value, default_op=class_op):
+                                touch(path=found, op=op, method=how)
 
     # Forward references: a parentUuid naming a record that appears later in
     # the file. Resolve them now the whole index is known, rather than leaving
@@ -615,8 +645,12 @@ def parse_codex(path: Path, text_mode: str = "redacted") -> Emit:
                 ts=ts,
                 seen=touch_seen,
             )
-            for found, op in mine_paths(tool_input):
-                touch(path=found, op=op, confidence="inferred")
+            # Codex has no structured file tools, so apply_patch envelopes in
+            # here are the only thing it ever says outright about a file.
+            # mine_paths marks those `header`, which is why Codex has observed
+            # rows at all.
+            for found, op, how in mine_paths(tool_input):
+                touch(path=found, op=op, method=how)
 
             # Codex drives MCP servers from inside its JS sandbox, so the real
             # tool vocabulary is only visible as `tools.NAME(...)` in the source.
@@ -862,10 +896,11 @@ def parse_antigravity(path: Path, text_mode: str = "redacted") -> Emit:
             if kind == "CODE_ACTION":
                 default_op = "write"
 
-            # "File Path:" is a labelled field, so treat it as exact.
+            # "File Path:" is a labelled field: written as prose, but named by
+            # the source rather than found by us.
             labelled = headers.get("File Path")
             if labelled:
-                touch(path=labelled, op=default_op, confidence="exact")
+                touch(path=labelled, op=default_op, method="header")
 
             # Everything else has to be mined out of the blob -- but not for
             # result-bearing types. A LIST_DIRECTORY blob contains the listing,
@@ -873,8 +908,11 @@ def parse_antigravity(path: Path, text_mode: str = "redacted") -> Emit:
             # when the agent only ever read the directory itself.
             if kind not in _AG_RESULT_TYPES:
                 scan = command if kind == "RUN_COMMAND" else content[:20000]
-                for found, op in mine_paths(scan, default_op=default_op):
-                    touch(path=found, op=op, confidence="inferred")
+                source = "shell" if kind == "RUN_COMMAND" else "prose"
+                for found, op, how in mine_paths(
+                    scan, default_op=default_op, source=source
+                ):
+                    touch(path=found, op=op, method=how)
 
     # Antigravity transcripts carry no cwd, so infer the project from the most
     # frequently touched root. Only absolute paths get a vote: a relative name
