@@ -453,45 +453,57 @@ def mined_path_is_credible(path: str) -> bool:
 
     Cheapest rules first. Returns True for anything it cannot rule out: this
     is a filter against nonsense, not proof the file ever existed.
+
+    Two axes decide which rules may fire, and conflating them drops real
+    touches. A Windows filename restriction only restricts a Windows path:
+    "/tmp/why?.py" is an ordinary POSIX name. And "this does not exist" can
+    only be established for an absolute path, because a relative candidate is
+    meaningless without the session cwd that produced it, so a relative patch
+    header like "C#/Program.cs" must not be judged by rules that assume
+    absence. The first version of this gate did both and lost those edges.
     """
+    # Universal. Nothing names a file through an elision or an unexpanded
+    # variable, on any platform, relative or absolute.
     if _ELISION.search(path):
-        return False
-    if any(ch in path for ch in _ILLEGAL_WIN):
         return False
     if _UNEXPANDED.search(path):
         return False
-
-    segments = path.split("/")
-    if any(_VAR_SEGMENT.match(seg) for seg in segments):
+    if any(_VAR_SEGMENT.match(seg) for seg in path.split("/")):
         return False
 
     drive = _DRIVE_ONLY.match(path)
-    if drive and drive.group(1).lower() not in _live_drives():
-        return False
+    if drive:
+        # Windows-only, both of them: these characters are legal on POSIX,
+        # and a drive letter means nothing there.
+        if any(ch in path for ch in _ILLEGAL_WIN):
+            return False
+        if drive.group(1).lower() not in _live_drives():
+            return False
 
-    # The filesystem check is last, and only reached once the cheap rules have
-    # left real doubt. An existing path is credible whatever its shape.
-    if _looks_absolute(path) and Path(path).exists():
+    # A relative candidate has now passed every rule that does not depend on
+    # absence, and absence is exactly what cannot be established for it.
+    if not _looks_absolute(path):
+        return True
+    if Path(path).exists():
         return True
 
-    # A spaced path that neither ends in a known extension nor exists is
-    # almost always a command fragment: "E:/Projects/af-integ show origin".
-    # normalize_path only rejects at three spaces, which lets two through.
+    # Past here the path is absolute AND absent, the only state in which the
+    # remaining three shapes carry information.
+    #
+    # A spaced path that does not end in a known extension is almost always a
+    # command fragment: "E:/Projects/af-integ show origin". normalize_path
+    # only rejects at three spaces, which lets two through.
     if " " in path:
         ext = _HAS_EXT.search(path)
         if not ext or ext.group(1).lower() not in _TRIM_EXT_SET:
             return False
 
-    # The last two shapes are only suspicious once the path is known not to
-    # exist, which is why they sit below the filesystem check.
-    #
     # A single-character directory: "C:/a/b.ts" out of a code example,
     # "D:/a/_temp" out of a quoted CI log. The final segment is exempt,
     # because a real file may well be called "x.py" while a real directory is
-    # almost never called "a". Restricted to drive-rooted paths so a POSIX
-    # path like "/home/u/x.py" is not caught by its single-letter user.
-    body = segments[1:] if drive else segments
-    if drive and any(len(seg) == 1 for seg in body[:-1]):
+    # almost never called "a". Drive-rooted only, so a POSIX path like
+    # "/home/u/x.py" is not caught by its single-letter user.
+    if drive and any(len(seg) == 1 for seg in path.split("/")[1:-1]):
         return False
 
     # "#" is legal in a Windows filename and "E:/Projects/C#/foo.cs" is a real
