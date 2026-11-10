@@ -5,6 +5,11 @@ manifest records ``(size, mtime_ns)`` plus the session ids each transcript
 produced, which is enough to answer both questions an incremental pass needs:
 which files changed, and which rows to delete before inserting the new ones.
 
+The graph is the kept record (THE-1827). A transcript that disappears from disk
+does NOT take its rows with it: agents prune their own history, and once the
+source is gone these rows are the only copy. The manifest keeps the entry and
+marks it ``pruned`` instead of dropping it.
+
 Size and mtime are deliberately the whole test. Agents append to transcripts,
 but nothing stops one from rewriting a file in place, and a rewrite moves at
 least the mtime. Either case re-parses the file whole, so the distinction never
@@ -29,16 +34,23 @@ class Plan:
     agent_files: dict[str, list[Path]]
     roots: dict[str, Path]
     # Sessions whose rows must go before the new ones land: everything from a
-    # changed, new (an id can be reused across a move) or vanished transcript.
+    # changed transcript. A vanished transcript is never in here; its rows are
+    # kept. A new file that re-produces an archived session id (a move or a
+    # restore) is handled at load time, keyed on what it actually produced.
     stale_sessions: set[str] = field(default_factory=set)
-    # Manifest entries to drop, by source path.
-    dropped_paths: set[str] = field(default_factory=set)
+    # Manifest entries whose source vanished since the last run, by source path.
+    # They are marked pruned, never dropped.
+    pruned_paths: set[str] = field(default_factory=set)
+    # Every source path present on disk this run, so a restored file loses its
+    # pruned mark.
+    seen_paths: set[str] = field(default_factory=set)
     full: bool = True
     reason: str = ""
     unchanged: int = 0
     changed: int = 0
     added: int = 0
-    removed: int = 0
+    pruned: int = 0
+    already_pruned: int = 0
 
     @property
     def n_files(self) -> int:
@@ -49,7 +61,8 @@ class Plan:
             return f"full rebuild ({self.reason}): {self.n_files} files"
         return (
             f"incremental: {self.added} new, {self.changed} changed, "
-            f"{self.removed} removed, {self.unchanged} unchanged"
+            f"{self.pruned} newly source-pruned (rows kept), "
+            f"{self.unchanged} unchanged, {self.already_pruned} archived"
         )
 
 
@@ -172,11 +185,12 @@ def build_plan(
         todo: list[Path] = []
         for path in files:
             key = _key(path)
-            seen.add(key)
             fresh = stat_entry(path)
             if fresh is None:
-                # Vanished between listing and stat. Treat as removed.
+                # Vanished between listing and stat. Not seen, so it is handled
+                # as pruned below: rows kept.
                 continue
+            seen.add(key)
             prior = known.get(key)
             if (
                 prior
@@ -193,14 +207,70 @@ def build_plan(
             todo.append(path)
         plan.agent_files[agent] = todo
 
-    # Transcripts the manifest knows about that are no longer on disk. Only the
-    # agents in this run are considered, so --agents codex never prunes Claude
-    # Code rows; --limit truncates the listing, so it cannot prune at all.
+    plan.seen_paths = seen
+
+    # Transcripts the manifest knows about that are no longer on disk. Their
+    # rows stay: the source pruned itself, the graph keeps the record. Only the
+    # agents in this run are considered; --limit truncates the listing, so it
+    # cannot mark anything pruned.
     if limit is None:
         for key, entry in known.items():
             if entry.get("agent") in agents and key not in seen:
-                plan.removed += 1
-                plan.dropped_paths.add(key)
-                plan.stale_sessions.update(entry.get("sessions", []))
+                if entry.get("pruned"):
+                    plan.already_pruned += 1
+                else:
+                    plan.pruned += 1
+                    plan.pruned_paths.add(key)
 
     return plan
+
+
+def merge_files(
+    prior: dict[str, dict], parsed: dict[str, dict], plan: Plan, now: str
+) -> dict[str, dict]:
+    """The manifest's file table after an incremental run.
+
+    Carries forward every entry this run did not parse (so a run scoped to one
+    agent leaves the others alone), marks newly vanished sources pruned instead
+    of dropping them, and clears the mark from any source that is back on disk.
+    """
+    files = {k: dict(v) for k, v in prior.items()}
+    for key in plan.pruned_paths:
+        if key in files:
+            files[key]["pruned"] = True
+            files[key]["pruned_at"] = now
+    for key in plan.seen_paths:
+        if key in files:
+            files[key].pop("pruned", None)
+            files[key].pop("pruned_at", None)
+    files.update(parsed)
+    return files
+
+
+def history_at_risk(db_path: Path, plan: Plan) -> list[tuple[str, str]]:
+    """Sessions a full rebuild would erase: rows whose source is not on disk.
+
+    A full rebuild recreates the database from the transcripts present now.
+    Since sources prune themselves, that silently throws away every session
+    whose transcript is gone. Returns (agent, source_path) for each one.
+    """
+    import duckdb
+
+    on_disk = {
+        str(p.resolve()).casefold()
+        for files in plan.agent_files.values()
+        for p in files
+    }
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT DISTINCT agent, source_path FROM sessions "
+            "WHERE source_path IS NOT NULL"
+        ).fetchall()
+    finally:
+        con.close()
+    at_risk = []
+    for agent, source in rows:
+        if str(Path(source).resolve()).casefold() not in on_disk:
+            at_risk.append((agent, source))
+    return at_risk

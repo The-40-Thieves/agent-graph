@@ -1,8 +1,11 @@
-"""Prove incremental == full rebuild on a fixture that changes every way it can.
+"""Prove incremental == full rebuild, and that pruned sources keep their rows.
 
 Builds a small Codex corpus, extracts it, then grows one transcript, deletes
-another and adds a third. An incremental pass over that must land the database
-in exactly the state a full rebuild would, row for row.
+another and adds a third. The graph is the kept record (THE-1827), so the
+deleted transcript's rows must survive: the incremental database must equal a
+full rebuild of every transcript the graph has ever seen, row for row. It then
+checks that a moved transcript supersedes its archived copy instead of
+colliding with it, and that a full rebuild refuses to erase pruned history.
 """
 
 from __future__ import annotations
@@ -19,6 +22,10 @@ from agentgraph.extract import TABLES, main
 HERE = Path(__file__).resolve().parent
 WORK = HERE / ".itest"
 SRC = Path.home() / ".codex" / "sessions"
+# Codex prunes its own sessions, so the live store can fall below the seven
+# transcripts this test needs (it held one on 2026-11-10). Real transcripts are
+# kept here, outside the repo, as a stable fixture source.
+POOL = Path.home() / ".agent-graph" / "test-pool"
 
 
 def run(*args: str) -> int:
@@ -26,6 +33,12 @@ def run(*args: str) -> int:
     if code != 0:
         raise SystemExit(f"extract failed: {args} -> {code}")
     return code
+
+
+def run_expect(code: int, *args: str) -> None:
+    got = main(list(args))
+    if got != code:
+        raise SystemExit(f"expected exit {code}, got {got}: {args}")
 
 
 def counts(db: Path) -> dict[str, int]:
@@ -69,9 +82,17 @@ def main_test() -> int:
     fixture = WORK / "fixture" / "sessions"
     fixture.mkdir(parents=True)
 
-    pool = sorted(SRC.rglob("rollout-*.jsonl"))[:7]
+    candidates = sorted(SRC.rglob("rollout-*.jsonl")) + sorted(
+        POOL.glob("rollout-*.jsonl")
+    )
+    pool, names_seen = [], set()
+    for path in candidates:
+        if path.name not in names_seen:
+            names_seen.add(path.name)
+            pool.append(path)
+    pool = pool[:7]
     if len(pool) < 7:
-        print(f"need 7 codex transcripts, found {len(pool)}")
+        print(f"need 7 codex transcripts in {SRC} or {POOL}, found {len(pool)}")
         return 1
 
     # grow_me starts truncated, held_back is added later, delete_me goes away.
@@ -109,6 +130,7 @@ def main_test() -> int:
 
     # Now change the corpus three ways at once.
     paths["grow_me"].write_text(full_text, encoding="utf-8")
+    deleted = paths["delete_me"].read_bytes()
     paths["delete_me"].unlink()
     paths["held_back"].write_bytes(held)
 
@@ -117,9 +139,22 @@ def main_test() -> int:
     after = counts(out_inc / "agentgraph.duckdb")
     print("after incremental:", after)
 
-    print("\n=== build 4 (full rebuild of the same corpus, for comparison) ===")
+    mpath = out_inc / "manifest.json"
+    entries = json.loads(mpath.read_text(encoding="utf-8"))["files"]
+    gone = [v for k, v in entries.items() if "delete_me" in k]
+    if len(gone) != 1 or not gone[0].get("pruned"):
+        print(f"FAIL: the deleted transcript is not marked pruned: {gone}")
+        return 1
+    print("deleted transcript kept in the manifest, marked pruned")
+
+    # The reference is a full rebuild of everything the graph has ever seen,
+    # which includes the deleted transcript. Restore it at the same path for
+    # the reference build only, then remove it again.
+    print("\n=== build 4 (full rebuild of every transcript ever seen) ===")
+    paths["delete_me"].write_bytes(deleted)
     out_full = WORK / "out-full"
     run("--out", out_full.as_posix(), *base)
+    paths["delete_me"].unlink()
     reference = counts(out_full / "agentgraph.duckdb")
     print("after full rebuild:", reference)
 
@@ -132,6 +167,25 @@ def main_test() -> int:
         print("FAIL: row-level differences:")
         for line in problems:
             print("  " + line)
+        return 1
+
+    print("\n=== build 4b (a pruned transcript reappears at a new path) ===")
+    # Same file name, so the same session id. It must supersede the archived
+    # rows, not collide with them (the loader asserts unique ids).
+    moved = fixture / "moved" / paths["delete_me"].name
+    moved.parent.mkdir()
+    moved.write_bytes(deleted)
+    run("--out", out_inc.as_posix(), *base, "--incremental")
+    if counts(out_inc / "agentgraph.duckdb") != reference:
+        print("FAIL: a moved transcript did not cleanly replace its archived copy")
+        return 1
+    print("moved transcript replaced its archived copy; counts match the reference")
+
+    # Prune it again so a source is missing for the rebuild checks below.
+    moved.unlink()
+    run("--out", out_inc.as_posix(), *base, "--incremental")
+    if counts(out_inc / "agentgraph.duckdb") != reference:
+        print("FAIL: pruning the moved transcript dropped rows")
         return 1
 
     print("\n=== build 5 (a derivation bump must force a rebuild) ===")
@@ -171,6 +225,17 @@ def main_test() -> int:
     recorded["derivation_version"] = DERIVATION_VERSION + 1000
     mpath.write_text(json.dumps(recorded, indent=1), encoding="utf-8")
 
+    # A source is missing, so this rebuild would erase its sessions. It must
+    # refuse and leave the database exactly as it was.
+    damaged = counts(db_inc)
+    run_expect(3, "--out", out_inc.as_posix(), *base, "--incremental")
+    if counts(db_inc) != damaged:
+        print("FAIL: a refused rebuild still touched the database")
+        return 1
+    print("a rebuild that would erase pruned history refused and changed nothing")
+
+    # With the source back on disk nothing would be lost, so it proceeds.
+    moved.write_bytes(deleted)
     run("--out", out_inc.as_posix(), *base, "--incremental")
     repaired = counts(db_inc)
     if repaired != reference:
@@ -178,7 +243,18 @@ def main_test() -> int:
         return 1
     print("a changed derivation version rebuilt from scratch")
 
-    print("\nPASS: incremental database is row-for-row identical to a full rebuild")
+    print("\n=== build 6 (--allow-history-loss is the only way to drop it) ===")
+    moved.unlink()
+    recorded = json.loads(mpath.read_text(encoding="utf-8"))
+    recorded["derivation_version"] = DERIVATION_VERSION + 2000
+    mpath.write_text(json.dumps(recorded, indent=1), encoding="utf-8")
+    run("--out", out_inc.as_posix(), *base, "--incremental", "--allow-history-loss")
+    if counts(db_inc)["sessions"] >= reference["sessions"]:
+        print("FAIL: --allow-history-loss did not rebuild without the pruned source")
+        return 1
+    print("--allow-history-loss rebuilt and dropped the pruned session, as asked")
+
+    print("\nPASS: incremental keeps pruned history and matches a full rebuild of it")
     print(f"  grew one transcript, deleted one, added one: {before} -> {after}")
     return 0
 

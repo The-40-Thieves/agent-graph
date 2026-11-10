@@ -26,7 +26,9 @@ from .core import DERIVATION_VERSION
 from .manifest import (
     Plan,
     build_plan,
+    history_at_risk,
     load_manifest,
+    merge_files,
     schema_fingerprint,
     stat_entry,
     write_manifest,
@@ -428,6 +430,13 @@ def main(argv: list[str] | None = None) -> int:
         "run and replace just those sessions' rows. Falls back to a full rebuild "
         "when that cannot be trusted (no database, no manifest, changed --text).",
     )
+    parser.add_argument(
+        "--allow-history-loss",
+        action="store_true",
+        help="let a full rebuild proceed even though it would erase sessions whose "
+        "transcripts are no longer on disk. Without this, such a rebuild refuses: "
+        "those rows are the only remaining copy.",
+    )
     parser.add_argument("--keep-staging", action="store_true")
     parser.add_argument(
         "--quiet",
@@ -492,11 +501,33 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(UTC).isoformat(timespec="seconds")
     print(f"{plan.summary()} -> {out_dir} (text={args.text})", file=sys.stderr)
 
+    if plan.full and db_path.exists() and not args.allow_history_loss:
+        # A full rebuild recreates the database from what is on disk now. Agents
+        # prune their own transcripts, so that would erase every session whose
+        # source is gone, and the graph is the only copy left (THE-1827).
+        at_risk = history_at_risk(db_path, plan)
+        if at_risk:
+            by_agent: dict[str, int] = {}
+            for agent, _ in at_risk:
+                by_agent[agent] = by_agent.get(agent, 0) + 1
+            print(
+                f"REFUSING full rebuild ({plan.reason}): it would erase "
+                f"{len(at_risk)} sessions whose transcripts are no longer on disk "
+                f"{by_agent}. The database is untouched.\n"
+                "Build into a different --out to compare, or pass "
+                "--allow-history-loss to accept losing them.",
+                file=sys.stderr,
+            )
+            for agent, source in at_risk[:5]:
+                print(f"  {agent}: {source}", file=sys.stderr)
+            return 3
+
     if not plan.full and not plan.n_files and not plan.stale_sessions:
-        # Nothing moved. Refresh built_at so the manifest records the check.
+        # Nothing to parse. Still record sources that vanished (marked pruned,
+        # rows kept) and refresh built_at so the manifest records the check.
         write_manifest(
             manifest_path,
-            files=manifest.get("files", {}),
+            files=merge_files(manifest.get("files", {}), {}, plan, now),
             text_mode=args.text,
             fingerprint=fingerprint,
             derivation=DERIVATION_VERSION,
@@ -514,13 +545,18 @@ def main(argv: list[str] | None = None) -> int:
         counts = load(out_dir, db_path)
         files = stats["files"]
     else:
-        counts = load_incremental(out_dir, db_path, plan.stale_sessions)
+        # Replace the sessions of changed transcripts, plus any session id this
+        # run produced that already exists: a transcript that moved, or came
+        # back after being pruned, supersedes its archived copy instead of
+        # colliding with it.
+        produced = {
+            sid for entry in stats["files"].values() for sid in entry["sessions"]
+        }
+        counts = load_incremental(out_dir, db_path, plan.stale_sessions | produced)
         # Carry forward every entry this run did not touch, so a run scoped to
-        # one agent leaves the other agents' tracking intact.
-        files = dict(manifest.get("files", {}))
-        for key in plan.dropped_paths:
-            files.pop(key, None)
-        files.update(stats["files"])
+        # one agent leaves the other agents' tracking intact, and mark vanished
+        # sources pruned rather than dropping them.
+        files = merge_files(manifest.get("files", {}), stats["files"], plan, now)
 
     write_manifest(
         manifest_path,
