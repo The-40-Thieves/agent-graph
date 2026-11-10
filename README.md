@@ -343,16 +343,29 @@ which rows to delete before inserting the new ones.
   lives in `agentgraph/core.py` next to the mining code it describes, and the
   incremental test breaks a database, bumps the recorded version and asserts the
   next pass rebuilds it.
-- `--agents` scopes pruning to those agents, so refreshing one agent never drops
-  another's rows. `--limit` truncates the listing, so it never prunes at all.
+- **A vanished transcript keeps its rows.** Agents prune their own history, so
+  once a source is gone the graph is the only copy (THE-1827). The manifest
+  keeps the entry and marks it `pruned`; the rows stay. A transcript that
+  reappears, moved or restored, replaces its archived copy by session id.
+- **A full rebuild refuses to erase pruned history.** If any session in the
+  database has no transcript on disk, the rebuild exits 3 and leaves the
+  database untouched. `--allow-history-loss` overrides it; building into a
+  different `--out` is the safe way to compare.
+- `--agents` scopes pruned-marking to those agents, and a full rebuild scoped to
+  some agents counts the others' sessions as at risk. `--limit` truncates the
+  listing, so it never marks anything pruned.
 - The uniqueness assertion on `sessions.session_id` runs on the incremental path
   too, which is what catches an insert whose delete did not land.
 
 The incremental path is tested against the thing it has to match: a fixture
 corpus is extracted, then one transcript is grown, one deleted and one added,
 and the resulting database is compared row for row against a full rebuild of
-the same final state (`EXCEPT` in both directions, all four tables). They are
-identical.
+every transcript it has ever seen, the deleted one included (`EXCEPT` in both
+directions, all four tables). They are identical. The test also moves a pruned
+transcript to a new path, and checks that a rebuild refuses to erase pruned
+history and that `--allow-history-loss` overrides it. Fixtures come from
+`~/.codex/sessions` topped up from `~/.agent-graph/test-pool`, because the live
+Codex store prunes itself below the seven transcripts the test needs.
 
 One operational note: deletes free blocks that DuckDB reuses rather than
 returns, so the file grew from 58 MB to 75 MB over the first few incremental
