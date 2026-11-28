@@ -86,8 +86,11 @@ function Invoke-Refresh {
 }
 
 function Register-Refresh {
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`"" `
+    # powershell.exe is a console app, so under an Interactive principal Windows
+    # creates its window before -WindowStyle Hidden can take effect, and it
+    # flashes on every run. conhost --headless never creates the window at all.
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
+        -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`"" `
         -WorkingDirectory $RepoDir
 
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
