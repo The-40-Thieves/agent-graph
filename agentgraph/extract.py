@@ -400,6 +400,31 @@ def report(db_path: Path) -> None:
         con.close()
 
 
+def refuse_rebuild(
+    at_risk: list[tuple[str, str | None]], reason: str, where: str
+) -> bool:
+    """Print why a full rebuild is refused. False when nothing is at risk."""
+    if not at_risk:
+        return False
+    by_agent: dict[str, int] = {}
+    for agent, _ in at_risk:
+        by_agent[agent] = by_agent.get(agent, 0) + 1
+    print(
+        f"REFUSING full rebuild ({reason}): it would erase "
+        f"{len(at_risk)} sessions whose transcripts are no longer {where} "
+        f"{by_agent}. The database is untouched.\n"
+        "Build into a different --out to compare, or pass "
+        "--allow-history-loss to accept losing them.",
+        file=sys.stderr,
+    )
+    for agent, source in at_risk[:5]:
+        print(
+            f"  {agent}: {source or '(database records no source path)'}",
+            file=sys.stderr,
+        )
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentgraph.extract")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -501,25 +526,13 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(UTC).isoformat(timespec="seconds")
     print(f"{plan.summary()} -> {out_dir} (text={args.text})", file=sys.stderr)
 
-    if plan.full and db_path.exists() and not args.allow_history_loss:
+    guard = plan.full and db_path.exists() and not args.allow_history_loss
+    if guard:
         # A full rebuild recreates the database from what is on disk now. Agents
         # prune their own transcripts, so that would erase every session whose
         # source is gone, and the graph is the only copy left (THE-1827).
-        at_risk = history_at_risk(db_path, plan)
-        if at_risk:
-            by_agent: dict[str, int] = {}
-            for agent, _ in at_risk:
-                by_agent[agent] = by_agent.get(agent, 0) + 1
-            print(
-                f"REFUSING full rebuild ({plan.reason}): it would erase "
-                f"{len(at_risk)} sessions whose transcripts are no longer on disk "
-                f"{by_agent}. The database is untouched.\n"
-                "Build into a different --out to compare, or pass "
-                "--allow-history-loss to accept losing them.",
-                file=sys.stderr,
-            )
-            for agent, source in at_risk[:5]:
-                print(f"  {agent}: {source}", file=sys.stderr)
+        planned = [p for files in plan.agent_files.values() for p in files]
+        if refuse_rebuild(history_at_risk(db_path, planned), plan.reason, "on disk"):
             return 3
 
     if not plan.full and not plan.n_files and not plan.stale_sessions:
@@ -540,6 +553,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     stats = stage(out_dir, plan, args.text)
+    if guard and refuse_rebuild(
+        history_at_risk(db_path, stats["files"]), plan.reason, "readable"
+    ):
+        # A listed transcript that failed to parse, or vanished mid-run, stages
+        # nothing, and load() would replace the database without its rows.
+        if not args.keep_staging:
+            shutil.rmtree(out_dir / "staging", ignore_errors=True)
+        return 3
     print("Loading into DuckDB...", file=sys.stderr)
     if plan.full:
         counts = load(out_dir, db_path)

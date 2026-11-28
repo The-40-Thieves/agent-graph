@@ -227,10 +227,13 @@ def main_test() -> int:
 
     # A source is missing, so this rebuild would erase its sessions. It must
     # refuse and leave the database exactly as it was.
-    damaged = counts(db_inc)
+    snapshot = db_inc.with_name("before-refusal.duckdb")
+    shutil.copyfile(db_inc, snapshot)
     run_expect(3, "--out", out_inc.as_posix(), *base, "--incremental")
-    if counts(db_inc) != damaged:
-        print("FAIL: a refused rebuild still touched the database")
+    touched = identical(db_inc, snapshot)
+    snapshot.unlink()
+    if touched:
+        print(f"FAIL: a refused rebuild still touched the database: {touched}")
         return 1
     print("a rebuild that would erase pruned history refused and changed nothing")
 

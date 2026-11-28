@@ -349,11 +349,16 @@ which rows to delete before inserting the new ones.
   reappears, moved or restored, replaces its archived copy by session id.
 - **A full rebuild refuses to erase pruned history.** If any session in the
   database has no transcript on disk, the rebuild exits 3 and leaves the
-  database untouched. `--allow-history-loss` overrides it; building into a
-  different `--out` is the safe way to compare.
+  database untouched. It checks again after parsing: a listed transcript that
+  fails to parse would lose its rows the same way, so that refuses too. A
+  database old enough to lack `sessions.source_path` cannot say where its
+  sessions came from, so all of them count. `--allow-history-loss` overrides
+  it; building into a different `--out` is the safe way to compare.
 - `--agents` scopes pruned-marking to those agents, and a full rebuild scoped to
   some agents counts the others' sessions as at risk. `--limit` truncates the
-  listing, so it never marks anything pruned.
+  listing, so it never marks anything pruned, and a full rebuild with `--limit`
+  counts every session outside the truncated listing as at risk, transcripts on
+  disk or not, so it exits 3 unless `--allow-history-loss` is passed.
 - The uniqueness assertion on `sessions.session_id` runs on the incremental path
   too, which is what catches an insert whose delete did not land.
 

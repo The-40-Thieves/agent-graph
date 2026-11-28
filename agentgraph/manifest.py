@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -247,30 +249,51 @@ def merge_files(
     return files
 
 
-def history_at_risk(db_path: Path, plan: Plan) -> list[tuple[str, str]]:
-    """Sessions a full rebuild would erase: rows whose source is not on disk.
+def _path_key(path: str | Path) -> str:
+    """A source path in the form two spellings of one file share.
 
-    A full rebuild recreates the database from the transcripts present now.
+    normcase folds case and separators only where the filesystem does
+    (Windows), so on POSIX ``Project/x`` and ``project/x`` stay distinct.
+    """
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def history_at_risk(
+    db_path: Path, present: Iterable[str | Path]
+) -> list[tuple[str, str | None]]:
+    """Sessions a full rebuild would erase: rows whose source is not in ``present``.
+
+    A full rebuild recreates the database from the transcripts it reads.
     Since sources prune themselves, that silently throws away every session
-    whose transcript is gone. Returns (agent, source_path) for each one.
+    whose transcript is gone. Call it with the planned files before staging,
+    and again with the files that actually staged, since a transcript that
+    fails to parse loses its rows just the same. Returns (agent, source_path)
+    for each one; source_path is None when the database predates the column
+    and cannot say where its sessions came from, so all of them count.
     """
     import duckdb
 
-    on_disk = {
-        str(p.resolve()).casefold()
-        for files in plan.agent_files.values()
-        for p in files
-    }
+    keep = {_path_key(p) for p in present}
     con = duckdb.connect(str(db_path), read_only=True)
     try:
+        columns = {
+            name
+            for (name,) in con.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'sessions'"
+            ).fetchall()
+        }
+        if not columns:
+            return []
+        if "source_path" not in columns:
+            return [
+                (agent, None)
+                for (agent,) in con.execute("SELECT agent FROM sessions").fetchall()
+            ]
         rows = con.execute(
             "SELECT DISTINCT agent, source_path FROM sessions "
             "WHERE source_path IS NOT NULL"
         ).fetchall()
     finally:
         con.close()
-    at_risk = []
-    for agent, source in rows:
-        if str(Path(source).resolve()).casefold() not in on_disk:
-            at_risk.append((agent, source))
-    return at_risk
+    return [(agent, source) for agent, source in rows if _path_key(source) not in keep]
