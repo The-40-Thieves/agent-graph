@@ -9,9 +9,12 @@ description = "Core transcript extraction, provenance, and DuckDB store for agen
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 duckdb.workspace = true
+ed25519-dalek.workspace = true
 fancy-regex.workspace = true
+getrandom.workspace = true
 globset.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
