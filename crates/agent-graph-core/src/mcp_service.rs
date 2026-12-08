@@ -1,0 +1,2260 @@
+//! Transport-agnostic MCP service surface with repo-root isolation, advisory trust tiers,
+//! token budgets, field projection, structured errors, redaction metadata, and compaction slices
+//! (`THE-1832`).
+
+use crate::host::{
+    AnalyticsFilter, CallerIdentity, FileHistoryQuery, HostContext, PackRequest, RegisteredRoot,
+    SearchStepsQuery, SessionFilter, SessionSummaryRecord, StepRecord, path_within_root,
+};
+use crate::manifest::load_manifest;
+use crate::paths::path_key;
+use crate::store::current_fingerprint;
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+use walkdir::WalkDir;
+
+pub const SURFACE_VERSION: &str = "1.0.0";
+pub const DEFAULT_MAX_TOKENS: usize = 4000;
+pub const MIN_MAX_TOKENS: usize = 128;
+pub const MAX_MAX_TOKENS: usize = 32_000;
+pub const DEFAULT_TOOL_PAYLOAD_CHARS: usize = 400;
+pub const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Contract Types: Trust Tier, Structured Error, Token Budget, Response Envelope
+// ---------------------------------------------------------------------------
+
+/// Advisory trust tier attached to hits without ever altering result ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    Trusted,
+    Likely,
+    Unverified,
+    Stale,
+    Failed,
+}
+
+impl TrustTier {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::Likely => "likely",
+            Self::Unverified => "unverified",
+            Self::Stale => "stale",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Deterministic UTC timestamp parser for RFC3339 and DuckDB `TIMESTAMP::VARCHAR`.
+#[must_use]
+pub fn parse_timestamp_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
+/// Compute advisory trust tier from explicit health, provenance, pruning state, and recency.
+///
+/// This classification is purely advisory and callers MUST NOT sort or filter hits by it unless
+/// explicitly requested by the user.
+#[must_use]
+pub fn compute_trust_tier(
+    ts: Option<&str>,
+    observed: bool,
+    ok: Option<bool>,
+    source_pruned: bool,
+    now: DateTime<Utc>,
+) -> TrustTier {
+    if ok == Some(false) {
+        return TrustTier::Failed;
+    }
+    if source_pruned {
+        return TrustTier::Stale;
+    }
+    if !observed {
+        return TrustTier::Unverified;
+    }
+    let Some(parsed) = ts.and_then(parse_timestamp_utc) else {
+        return TrustTier::Unverified;
+    };
+    let age = now.signed_duration_since(parsed);
+    if age > Duration::days(90) {
+        TrustTier::Stale
+    } else if age <= Duration::days(14) {
+        TrustTier::Trusted
+    } else {
+        TrustTier::Likely
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredError {
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub retryable: bool,
+}
+
+impl StructuredError {
+    #[must_use]
+    pub fn new(
+        kind: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<&str>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+            hint: hint.map(ToString::to_string),
+            retryable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseMeta {
+    pub tool: String,
+    pub caller_subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    pub redacted: bool,
+    pub redaction_policy: String,
+    pub redaction_hits: usize,
+    pub max_tokens: usize,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+    pub truncated_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<StructuredError>,
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BudgetOptions {
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+}
+
+impl BudgetOptions {
+    #[must_use]
+    pub fn effective_max_tokens(&self) -> usize {
+        self.max_tokens
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+            .clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS)
+    }
+}
+
+/// Deterministic ~4-chars-per-token estimator used across budgets.
+#[must_use]
+pub fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !s.is_empty());
+    }
+    let mut indices = s.char_indices();
+    if let Some((byte_idx, _)) = indices.nth(max_chars) {
+        let total_chars = max_chars + 1 + indices.count();
+        let remaining = total_chars.saturating_sub(max_chars);
+        (
+            format!("{}\n...[truncated {remaining} chars]", &s[..byte_idx]),
+            true,
+        )
+    } else {
+        (s.to_string(), false)
+    }
+}
+
+fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
+    let mut indices = s.char_indices();
+    if let Some((byte_idx, _)) = indices.nth(max_chars) {
+        (format!("{}…[truncated]", &s[..byte_idx]), true)
+    } else {
+        (s.to_string(), false)
+    }
+}
+
+const COLLECTION_KEYS: [&str; 9] = [
+    "projects",
+    "sessions",
+    "steps",
+    "touches",
+    "hits",
+    "memories",
+    "by_agent",
+    "top_tools",
+    "roots",
+];
+
+const SHRINKABLE_STRING_KEYS: [&str; 6] =
+    ["markdown", "text", "content", "snippet", "summary", "path"];
+
+/// Keep only requested keys inside collection items (or top-level object when no collection exists).
+pub fn apply_field_selection(data: &mut Value, fields: &[String]) {
+    if fields.is_empty() {
+        return;
+    }
+    let keep: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+
+    let mut projected_collection = false;
+    for key in COLLECTION_KEYS {
+        if let Some(Value::Array(items)) = obj.get_mut(key) {
+            projected_collection = true;
+            for item in items.iter_mut() {
+                if let Some(item_map) = item.as_object_mut() {
+                    item_map.retain(|k, _| keep.contains(k.as_str()));
+                }
+            }
+        }
+    }
+
+    if !projected_collection {
+        obj.retain(|k, _| keep.contains(k.as_str()));
+    }
+}
+
+fn shrink_strings_in_value(
+    val: &mut Value,
+    current_key: &str,
+    max_chars: usize,
+    truncated_fields: &mut BTreeSet<String>,
+) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let next_key = if current_key.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{current_key}.{k}")
+                };
+                shrink_strings_in_value(v, &next_key, max_chars, truncated_fields);
+            }
+        }
+        Value::Array(items) => {
+            let arr_key = if current_key.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("{current_key}[]")
+            };
+            for item in items.iter_mut() {
+                shrink_strings_in_value(item, &arr_key, max_chars, truncated_fields);
+            }
+        }
+        Value::String(s) => {
+            let leaf = current_key.rsplit('.').next().unwrap_or(current_key);
+            if SHRINKABLE_STRING_KEYS.contains(&leaf) {
+                let (shorter, changed) = truncate_budget_string(s, max_chars);
+                if changed {
+                    *s = shorter;
+                    truncated_fields.insert(current_key.to_string());
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn trim_largest_collection_tail(val: &mut Value, truncated_fields: &mut BTreeSet<String>) -> bool {
+    if let Some(map) = val.as_object_mut() {
+        let mut best_key: Option<&'static str> = None;
+        let mut best_len = 0usize;
+        for key in COLLECTION_KEYS {
+            if let Some(Value::Array(arr)) = map.get(key)
+                && arr.len() > best_len
+            {
+                best_len = arr.len();
+                best_key = Some(key);
+            }
+        }
+        if let Some(key) = best_key
+            && let Some(Value::Array(arr)) = map.get_mut(key)
+            && !arr.is_empty()
+        {
+            let target_len = if arr.len() > 4 {
+                arr.len() / 2
+            } else {
+                arr.len() - 1
+            };
+            arr.truncate(target_len);
+            truncated_fields.insert(key.to_string());
+            return true;
+        }
+        // Handle nested `pack` object (`{ pack: { touches, steps, summary }, ... }`)
+        if let Some(pack_val) = map.get_mut("pack")
+            && let Some(pack_map) = pack_val.as_object_mut()
+        {
+            let mut inner_best: Option<&str> = None;
+            let mut inner_len = 0usize;
+            for key in ["steps", "touches"] {
+                if let Some(Value::Array(arr)) = pack_map.get(key)
+                    && arr.len() > inner_len
+                {
+                    inner_len = arr.len();
+                    inner_best = Some(key);
+                }
+            }
+            if let Some(key) = inner_best
+                && let Some(Value::Array(arr)) = pack_map.get_mut(key)
+                && !arr.is_empty()
+            {
+                let target_len = if arr.len() > 4 {
+                    arr.len() / 2
+                } else {
+                    arr.len() - 1
+                };
+                arr.truncate(target_len);
+                truncated_fields.insert(format!("pack.{key}"));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Apply token budget to `data`, shrinking verbose strings first and collection tails if needed.
+/// Returns `(estimated_tokens, truncated_fields)`.
+pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>) {
+    let serialized = serde_json::to_string(data).unwrap_or_default();
+    let mut est = estimate_tokens(&serialized);
+    if est <= max_tokens {
+        return (est, Vec::new());
+    }
+
+    let mut truncated_fields = BTreeSet::new();
+
+    for cap in [1200usize, 400, 160, 64] {
+        shrink_strings_in_value(data, "", cap, &mut truncated_fields);
+        let s = serde_json::to_string(data).unwrap_or_default();
+        est = estimate_tokens(&s);
+        if est <= max_tokens {
+            return (est, truncated_fields.into_iter().collect());
+        }
+    }
+
+    while est > max_tokens && trim_largest_collection_tail(data, &mut truncated_fields) {
+        let s = serde_json::to_string(data).unwrap_or_default();
+        est = estimate_tokens(&s);
+    }
+
+    // Final hard shrink on verbose fields if even empty/single-item wrappers exceed tight budgets.
+    if est > max_tokens {
+        if let Some(map) = data.as_object_mut()
+            && map.remove("markdown").is_some()
+        {
+            truncated_fields.insert("markdown".to_string());
+        }
+        shrink_strings_in_value(data, "", 0, &mut truncated_fields);
+        let s = serde_json::to_string(data).unwrap_or_default();
+        est = estimate_tokens(&s);
+    }
+
+    (est, truncated_fields.into_iter().collect())
+}
+
+// ---------------------------------------------------------------------------
+// Request DTOs for the 10 MCP Tools
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DescribeSurfaceRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GraphStatusRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListProjectsRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListSessionsRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub include_subagents: Option<bool>,
+    #[serde(default)]
+    pub include_pruned: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetSessionRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub session_id: String,
+    #[serde(default)]
+    pub start_seq: Option<i64>,
+    #[serde(default)]
+    pub around_step: Option<i64>,
+    #[serde(default)]
+    pub tail: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub max_tool_chars: Option<usize>,
+    #[serde(default)]
+    pub include_markdown: Option<bool>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileHistoryRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub include_inferred: bool,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpPackRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub include_inferred: bool,
+    #[serde(default)]
+    pub max_touches: Option<usize>,
+    #[serde(default)]
+    pub max_steps_per_session: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub include_pruned: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalyticsRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub include_pruned: bool,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetMemoryRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub include_rules: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+// ---------------------------------------------------------------------------
+// Service Implementation
+// ---------------------------------------------------------------------------
+
+/// Core MCP service wrapping [`HostContext`] with repo-root isolation, advisory trust tiers,
+/// token budgeting, redaction flagging, and structured errors.
+pub struct McpService {
+    pub ctx: HostContext,
+    pub out_dir: Option<PathBuf>,
+}
+
+impl McpService {
+    #[must_use]
+    pub fn new(ctx: HostContext, out_dir: Option<PathBuf>) -> Self {
+        Self { ctx, out_dir }
+    }
+
+    fn policy_name(&self) -> String {
+        self.ctx.redactor.policy_name().to_string()
+    }
+
+    fn manifest_meta(&self) -> (Option<String>, Option<String>) {
+        let Some(ref out_dir) = self.out_dir else {
+            return (None, None);
+        };
+        let freshness = load_manifest(&out_dir.join("manifest.json")).map(|m| m.built_at);
+        let schema_fp = self
+            .ctx
+            .store
+            .is_schema_v1()
+            .ok()
+            .map(current_fingerprint);
+        (freshness, schema_fp)
+    }
+
+    fn finish_ok(
+        &self,
+        tool: &str,
+        caller: &CallerIdentity,
+        root_id: Option<String>,
+        redaction_hits: usize,
+        mut data: Value,
+        budget: &BudgetOptions,
+    ) -> ToolResponse {
+        if let Some(ref fields) = budget.fields {
+            apply_field_selection(&mut data, fields);
+        }
+        let max_tokens = budget.effective_max_tokens();
+        let (estimated_tokens, truncated_fields) = apply_budget(&mut data, max_tokens);
+        let truncated = !truncated_fields.is_empty();
+        let (freshness, schema_fingerprint) = self.manifest_meta();
+
+        ToolResponse {
+            ok: true,
+            data: Some(data),
+            error: None,
+            meta: ResponseMeta {
+                tool: tool.to_string(),
+                caller_subject: caller.subject.clone(),
+                root_id,
+                redacted: redaction_hits > 0,
+                redaction_policy: self.policy_name(),
+                redaction_hits,
+                max_tokens,
+                estimated_tokens,
+                truncated,
+                truncated_fields,
+                freshness,
+                schema_fingerprint,
+            },
+        }
+    }
+
+    fn merge_extra_truncation(mut resp: ToolResponse, extra: BTreeSet<String>) -> ToolResponse {
+        if !extra.is_empty() {
+            let mut merged: BTreeSet<String> = resp.meta.truncated_fields.into_iter().collect();
+            merged.extend(extra);
+            resp.meta.truncated_fields = merged.into_iter().collect();
+            resp.meta.truncated = !resp.meta.truncated_fields.is_empty();
+        }
+        resp
+    }
+
+    fn finish_err(
+        &self,
+        tool: &str,
+        caller_subject: impl Into<String>,
+        root_id: Option<String>,
+        error: StructuredError,
+        budget: &BudgetOptions,
+    ) -> ToolResponse {
+        ToolResponse {
+            ok: false,
+            data: None,
+            error: Some(error),
+            meta: ResponseMeta {
+                tool: tool.to_string(),
+                caller_subject: caller_subject.into(),
+                root_id,
+                redacted: false,
+                redaction_policy: self.policy_name(),
+                redaction_hits: 0,
+                max_tokens: budget.effective_max_tokens(),
+                estimated_tokens: 0,
+                truncated: false,
+                truncated_fields: Vec::new(),
+                freshness: None,
+                schema_fingerprint: None,
+            },
+        }
+    }
+
+    fn authenticate(&self, cred: Option<&str>) -> Result<CallerIdentity, StructuredError> {
+        self.ctx.identity.resolve_caller(cred).map_err(|e| {
+            StructuredError::new(
+                "unauthorized",
+                format!("caller authentication failed: {e}"),
+                Some("Provide a valid caller credential or configure static/local identity."),
+                false,
+            )
+        })
+    }
+
+    fn resolve_allowed_roots(
+        &self,
+        caller: &CallerIdentity,
+        requested_root_id: Option<&str>,
+    ) -> Result<Vec<RegisteredRoot>, StructuredError> {
+        let allowed = self.ctx.roots.list_roots(caller).map_err(|e| {
+            StructuredError::new(
+                "internal",
+                format!("failed listing registered roots: {e}"),
+                None,
+                true,
+            )
+        })?;
+
+        if let Some(rid) = requested_root_id {
+            if let Some(root) = allowed.iter().find(|r| r.id == rid) {
+                return Ok(vec![root.clone()]);
+            }
+            // Distinguish unknown root_id vs forbidden root_id through RootRegistryAcl::resolve_path.
+            let probe = self.ctx.roots.resolve_path(caller, ".", Some(rid));
+            let err_text = probe.err().map(|e| e.to_string()).unwrap_or_default();
+            if err_text.contains("denied access") {
+                return Err(StructuredError::new(
+                    "forbidden",
+                    format!("caller '{}' is not authorized for root '{rid}'", caller.subject),
+                    Some("Request one of the caller's authorized roots from graph_status."),
+                    false,
+                ));
+            }
+            return Err(StructuredError::new(
+                "root_not_found",
+                format!("unknown registered root '{rid}'"),
+                Some("Inspect authorized root IDs via graph_status."),
+                false,
+            ));
+        }
+
+        if allowed.is_empty() {
+            return Err(StructuredError::new(
+                "forbidden",
+                format!("caller '{}' has no authorized registered roots", caller.subject),
+                Some("Register a project root in roots.json for this caller or pass an authorized root_id."),
+                false,
+            ));
+        }
+        Ok(allowed)
+    }
+
+    fn map_store_error(&self, err: anyhow::Error) -> StructuredError {
+        let msg = err.to_string();
+        if msg.contains("database not found") {
+            StructuredError::new(
+                "store_unavailable",
+                msg,
+                Some("Run `agent-graph extract` to populate agentgraph.duckdb first."),
+                true,
+            )
+        } else {
+            StructuredError::new("internal", msg, None, true)
+        }
+    }
+
+    fn path_matching_root<'a>(
+        roots: &'a [RegisteredRoot],
+        candidate: &str,
+    ) -> Option<&'a RegisteredRoot> {
+        let cand_path = Path::new(candidate);
+        roots
+            .iter()
+            .find(|r| path_within_root(Path::new(&r.path), cand_path).is_some())
+    }
+
+    fn session_allowed(
+        &self,
+        roots: &[RegisteredRoot],
+        sess: &SessionSummaryRecord,
+    ) -> anyhow::Result<bool> {
+        let Some(ref proj) = sess.project else {
+            return Ok(false);
+        };
+        if Self::path_matching_root(roots, proj).is_none() {
+            return Ok(false);
+        }
+        for p in self.ctx.store.session_paths(&sess.session_id)? {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if Self::path_matching_root(roots, trimmed).is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn redact_str(&self, raw: &str, total_hits: &mut usize) -> String {
+        let out = self.ctx.redactor.redact_text(raw);
+        *total_hits += out.total_hits;
+        out.text
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. describe_surface
+    // -----------------------------------------------------------------------
+
+    pub fn describe_surface(&self, req: &DescribeSurfaceRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err("describe_surface", "anonymous", None, e, &req.budget),
+        };
+        let data = json!({
+            "surface": "agent-graph-mcp",
+            "version": SURFACE_VERSION,
+            "isolation": "repo-root",
+            "provenance_default": "observed_only=true (inferred requires explicit include_inferred=true)",
+            "token_budget": {
+                "default_max_tokens": DEFAULT_MAX_TOKENS,
+                "min_max_tokens": MIN_MAX_TOKENS,
+                "max_max_tokens": MAX_MAX_TOKENS,
+                "estimator": "ceil(bytes / 4)",
+                "supports_field_projection": true
+            },
+            "trust_tiers": {
+                "values": ["trusted", "likely", "unverified", "stale", "failed"],
+                "advisory_only": true,
+                "never_reorders": true
+            },
+            "error_kinds": [
+                "invalid_argument",
+                "unauthorized",
+                "forbidden",
+                "root_not_found",
+                "not_found",
+                "store_unavailable",
+                "internal"
+            ],
+            "tools": [
+                {"name": "describe_surface", "description": "Self-description of the agent-graph MCP surface, parameters, and contracts."},
+                {"name": "graph_status", "description": "Health, table counts, schema fingerprint, freshness, and caller-authorized roots."},
+                {"name": "list_projects", "description": "List indexed projects strictly inside the caller's authorized registered roots."},
+                {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier per session."},
+                {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination)."},
+                {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default)."},
+                {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff."},
+                {"name": "search", "description": "Search session steps strictly inside authorized roots (exact/lexical baseline)."},
+                {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots."},
+                {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."}
+            ]
+        });
+        self.finish_ok("describe_surface", &caller, None, 0, data, &req.budget)
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. graph_status
+    // -----------------------------------------------------------------------
+
+    pub fn graph_status(&self, req: &GraphStatusRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err("graph_status", "anonymous", None, e, &req.budget),
+        };
+        let roots = self.ctx.roots.list_roots(&caller).unwrap_or_default();
+        let counts = self.ctx.store.counts().ok();
+        let is_v1 = self.ctx.store.is_schema_v1().ok();
+        let manifest = self
+            .out_dir
+            .as_deref()
+            .and_then(|d| load_manifest(&d.join("manifest.json")));
+
+        let roots_json: Vec<Value> = roots
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "path": r.path,
+                    "label": r.label,
+                    "allow_inferred": r.allow_inferred,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "surface_version": SURFACE_VERSION,
+            "database_ready": counts.is_some(),
+            "counts": counts,
+            "schema_version": is_v1.map(|v| if v { 1 } else { 2 }),
+            "signer_key_id": self.ctx.signer.key_id(),
+            "manifest": manifest.map(|m| json!({
+                "built_at": m.built_at,
+                "text_mode": m.text_mode,
+                "schema_fingerprint": m.schema_fingerprint,
+                "derivation_version": m.derivation_version,
+                "tracked_files": m.files.len()
+            })),
+            "roots": roots_json,
+        });
+        self.finish_ok("graph_status", &caller, None, 0, data, &req.budget)
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. list_projects
+    // -----------------------------------------------------------------------
+
+    pub fn list_projects(&self, req: &ListProjectsRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err(
+                    "list_projects",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "list_projects",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        let limit = req.limit.unwrap_or(100).clamp(1, 500);
+        let all_projects = match self.ctx.store.list_projects(None, 1000) {
+            Ok(p) => p,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "list_projects",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let now = Utc::now();
+        let mut hits = 0usize;
+        let mut projects = Vec::new();
+        for p in all_projects {
+            let Some(matched_root) = Self::path_matching_root(&roots, &p.project) else {
+                continue;
+            };
+            let tier = compute_trust_tier(p.last_active.as_deref(), true, None, false, now);
+            let red_project = self.redact_str(&p.project, &mut hits);
+            projects.push(json!({
+                "root_id": matched_root.id,
+                "project": red_project,
+                "project_key": p.project_key,
+                "sessions": p.sessions,
+                "steps": p.steps,
+                "agents": p.agents,
+                "last_active": p.last_active,
+                "trust_tier": tier,
+            }));
+            if projects.len() >= limit {
+                break;
+            }
+        }
+
+        let data = json!({
+            "count": projects.len(),
+            "projects": projects,
+        });
+        self.finish_ok(
+            "list_projects",
+            &caller,
+            req.root_id.clone(),
+            hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. list_sessions
+    // -----------------------------------------------------------------------
+
+    pub fn list_sessions(&self, req: &ListSessionsRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err(
+                    "list_sessions",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "list_sessions",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        let limit = req.limit.unwrap_or(50).clamp(1, 200);
+        let offset = req.offset.unwrap_or(0);
+        let include_subagents = req.include_subagents.unwrap_or(false);
+        let include_pruned = req.include_pruned.unwrap_or(false);
+
+        let now = Utc::now();
+        let mut redaction_hits = 0usize;
+        let mut accepted = Vec::new();
+        let mut scan_offset = 0usize;
+        let batch_size = 200usize;
+        let mut has_more = false;
+
+        'scan: loop {
+            let batch = match self.ctx.store.list_sessions(&SessionFilter {
+                project_prefix: None,
+                agent: req.agent.clone(),
+                include_subagents,
+                include_pruned,
+                limit: batch_size,
+                offset: scan_offset,
+            }) {
+                Ok(b) => b,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "list_sessions",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            for s in batch {
+                let ok_sess = match self.session_allowed(&roots, &s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "list_sessions",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
+                    }
+                };
+                if !ok_sess {
+                    continue;
+                }
+                if accepted.len() < offset + limit + 1 {
+                    accepted.push(s);
+                }
+                if accepted.len() > offset + limit {
+                    has_more = true;
+                    break 'scan;
+                }
+            }
+            if batch_len < batch_size {
+                break;
+            }
+            scan_offset += batch_len;
+        }
+
+        let sessions_out: Vec<Value> = accepted
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|s| {
+                let root_id_matched = s
+                    .project
+                    .as_deref()
+                    .and_then(|p| Self::path_matching_root(&roots, p))
+                    .map(|r| r.id.clone());
+                let tier = compute_trust_tier(
+                    s.ended_at.as_deref().or(s.started_at.as_deref()),
+                    true,
+                    None,
+                    s.source_pruned,
+                    now,
+                );
+                let title = s.title.as_deref().map(|t| self.redact_str(t, &mut redaction_hits));
+                let project = s
+                    .project
+                    .as_deref()
+                    .map(|p| self.redact_str(p, &mut redaction_hits));
+                json!({
+                    "session_id": s.session_id,
+                    "thread_id": s.thread_id,
+                    "root_id": root_id_matched,
+                    "agent": s.agent,
+                    "title": title,
+                    "started_at": s.started_at,
+                    "ended_at": s.ended_at,
+                    "project": project,
+                    "git_branch": s.git_branch,
+                    "model": s.model,
+                    "is_subagent": s.is_subagent,
+                    "n_steps": s.n_steps,
+                    "n_tool_calls": s.n_tool_calls,
+                    "source_pruned": s.source_pruned,
+                    "trust_tier": tier,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "count": sessions_out.len(),
+            "offset": offset,
+            "has_more": has_more,
+            "sessions": sessions_out,
+        });
+        self.finish_ok(
+            "list_sessions",
+            &caller,
+            req.root_id.clone(),
+            redaction_hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. get_session
+    // -----------------------------------------------------------------------
+
+    fn collect_steps_bounded(
+        &self,
+        session_id: &str,
+        start_seq: i64,
+        max_steps: usize,
+    ) -> anyhow::Result<Vec<StepRecord>> {
+        let mut out = Vec::new();
+        let mut cursor = start_seq;
+        while out.len() < max_steps {
+            let remaining = max_steps - out.len();
+            let fetch = remaining.min(500);
+            let chunk = self.ctx.store.get_session_steps(session_id, cursor, fetch)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let last_seq = chunk.last().map(|s| s.seq).unwrap_or(cursor);
+            let len = chunk.len();
+            out.extend(chunk);
+            if len < fetch {
+                break;
+            }
+            cursor = last_seq + 1;
+        }
+        Ok(out)
+    }
+
+    fn load_windowed_steps(
+        &self,
+        session_id: &str,
+        bounds: Option<(i64, i64)>,
+        req: &GetSessionRequest,
+        limit: usize,
+    ) -> anyhow::Result<Vec<StepRecord>> {
+        const MAX_SESSION_SCAN_STEPS: usize = 20_000;
+        let Some((min_seq, max_seq)) = bounds else {
+            return Ok(Vec::new());
+        };
+        if let Some(tail_n) = req.tail {
+            let take_n = tail_n.clamp(1, 100);
+            let fast_start = (max_seq - (take_n as i64 * 16)).max(min_seq);
+            let mut steps = self.collect_steps_bounded(session_id, fast_start, MAX_SESSION_SCAN_STEPS)?;
+            if steps.len() < take_n && fast_start > min_seq {
+                steps = self.collect_steps_bounded(session_id, min_seq, MAX_SESSION_SCAN_STEPS)?;
+            }
+            let start_idx = steps.len().saturating_sub(take_n);
+            return Ok(steps.into_iter().skip(start_idx).collect());
+        }
+
+        if let Some(target_seq) = req.around_step {
+            let all_steps = self.collect_steps_bounded(session_id, min_seq, MAX_SESSION_SCAN_STEPS)?;
+            if all_steps.is_empty() {
+                return Ok(Vec::new());
+            }
+            let center_idx = all_steps
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, st)| st.seq.abs_diff(target_seq))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let half = limit / 2;
+            let start_idx = center_idx.saturating_sub(half);
+            let end_idx = (start_idx + limit).min(all_steps.len());
+            let adjusted_start = end_idx.saturating_sub(limit);
+            return Ok(all_steps[adjusted_start..end_idx].to_vec());
+        }
+
+        let start = req.start_seq.unwrap_or(min_seq);
+        self.ctx.store.get_session_steps(session_id, start, limit)
+    }
+
+    pub fn get_session(&self, req: &GetSessionRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("get_session", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        if req.session_id.trim().is_empty() {
+            return self.finish_err(
+                "get_session",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "session_id must not be empty",
+                    Some("Pass a valid session_id from list_sessions."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        let sess = match self.ctx.store.get_session(&req.session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        "not_found",
+                        format!("session '{}' not found", req.session_id),
+                        Some("Use list_sessions to discover available sessions in this root."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let allowed = match self.session_allowed(&roots, &sess) {
+            Ok(v) => v,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+        if !allowed {
+            return self.finish_err(
+                "get_session",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "forbidden",
+                    format!(
+                        "session '{}' is outside caller '{}' authorized root(s)",
+                        req.session_id, caller.subject
+                    ),
+                    Some("Request the owning root_id if authorized."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let matched_root_id = sess
+            .project
+            .as_deref()
+            .and_then(|p| Self::path_matching_root(&roots, p))
+            .map(|r| r.id.clone());
+
+        let bounds = match self.ctx.store.session_seq_bounds(&req.session_id) {
+            Ok(b) => b,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    matched_root_id,
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let raw_steps = match self.load_windowed_steps(&req.session_id, bounds, req, limit) {
+            Ok(s) => s,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "get_session",
+                    &caller.subject,
+                    matched_root_id,
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let max_tool_chars = req.max_tool_chars.unwrap_or(DEFAULT_TOOL_PAYLOAD_CHARS);
+        let include_markdown = req.include_markdown.unwrap_or(true);
+        let mut redaction_hits = 0usize;
+        let mut pre_truncated = BTreeSet::new();
+
+        let red_title = sess
+            .title
+            .as_deref()
+            .map(|t| self.redact_str(t, &mut redaction_hits));
+        let red_project = sess
+            .project
+            .as_deref()
+            .map(|p| self.redact_str(p, &mut redaction_hits));
+
+        let now = Utc::now();
+        let sess_tier = compute_trust_tier(
+            sess.ended_at.as_deref().or(sess.started_at.as_deref()),
+            true,
+            None,
+            sess.source_pruned,
+            now,
+        );
+
+        let mut steps_json = Vec::with_capacity(raw_steps.len());
+        let mut md_lines = Vec::new();
+        if include_markdown {
+            md_lines.push(format!("# Session {} ({})", sess.session_id, sess.agent));
+            if let Some(ref title) = red_title {
+                md_lines.push(format!("Title: {title}"));
+            }
+            if let Some(ref proj) = red_project {
+                md_lines.push(format!("Project: {proj}"));
+            }
+            md_lines.push(String::new());
+        }
+
+        for st in &raw_steps {
+            let is_tool = st.role.eq_ignore_ascii_case("tool")
+                || st.kind.to_ascii_lowercase().starts_with("tool");
+            let mut tool_truncated = false;
+            let processed_text = st.text.as_deref().map(|raw| {
+                // Always redact before truncating so a secret token cannot split across the boundary.
+                let redacted = self.redact_str(raw, &mut redaction_hits);
+                if is_tool {
+                    let (t, changed) = truncate_chars(&redacted, max_tool_chars);
+                    if changed {
+                        tool_truncated = true;
+                        pre_truncated.insert("steps[].text".to_string());
+                    }
+                    t
+                } else {
+                    redacted
+                }
+            });
+
+            if include_markdown {
+                let ts_suffix = st
+                    .ts
+                    .as_deref()
+                    .map(|ts| format!(" @ {ts}"))
+                    .unwrap_or_default();
+                md_lines.push(format!(
+                    "## [seq {}] {} ({}){ts_suffix}",
+                    st.seq, st.role, st.kind
+                ));
+                if let Some(ref txt) = processed_text {
+                    md_lines.push(txt.clone());
+                }
+                md_lines.push(String::new());
+            }
+
+            let step_tier = compute_trust_tier(
+                st.ts.as_deref(),
+                true,
+                None,
+                sess.source_pruned,
+                now,
+            );
+            steps_json.push(json!({
+                "step_id": st.step_id,
+                "seq": st.seq,
+                "prev_step_id": st.prev_step_id,
+                "replay": st.replay,
+                "role": st.role,
+                "kind": st.kind,
+                "ts": st.ts,
+                "text_len": st.text_len,
+                "text": processed_text,
+                "tool_payload_truncated": tool_truncated,
+                "trust_tier": step_tier,
+            }));
+        }
+
+        let (total_min_seq, total_max_seq) = bounds
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let window_min_seq = raw_steps.first().map(|s| s.seq);
+        let window_max_seq = raw_steps.last().map(|s| s.seq);
+        let has_more_before = match (window_min_seq, total_min_seq) {
+            (Some(w), Some(t)) => w > t,
+            _ => false,
+        };
+        let has_more_after = match (window_max_seq, total_max_seq) {
+            (Some(w), Some(t)) => w < t,
+            _ => false,
+        };
+        let next_start_seq = if has_more_after {
+            window_max_seq.map(|w| w + 1)
+        } else {
+            None
+        };
+
+        let mut payload = Map::new();
+        payload.insert(
+            "session".to_string(),
+            json!({
+                "session_id": sess.session_id,
+                "root_id": matched_root_id,
+                "agent": sess.agent,
+                "title": red_title,
+                "started_at": sess.started_at,
+                "ended_at": sess.ended_at,
+                "project": red_project,
+                "git_branch": sess.git_branch,
+                "model": sess.model,
+                "n_steps": sess.n_steps,
+                "n_tool_calls": sess.n_tool_calls,
+                "source_pruned": sess.source_pruned,
+                "trust_tier": sess_tier,
+            }),
+        );
+        payload.insert(
+            "window".to_string(),
+            json!({
+                "start_seq": window_min_seq,
+                "end_seq": window_max_seq,
+                "total_min_seq": total_min_seq,
+                "total_max_seq": total_max_seq,
+                "shown": steps_json.len(),
+                "has_more_before": has_more_before,
+                "has_more_after": has_more_after,
+                "next_start_seq": next_start_seq,
+            }),
+        );
+        payload.insert("steps".to_string(), Value::Array(steps_json));
+        if include_markdown {
+            payload.insert("markdown".to_string(), Value::String(md_lines.join("\n")));
+        }
+
+        let resp = self.finish_ok(
+            "get_session",
+            &caller,
+            matched_root_id,
+            redaction_hits,
+            Value::Object(payload),
+            &req.budget,
+        );
+        Self::merge_extra_truncation(resp, pre_truncated)
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. file_history
+    // -----------------------------------------------------------------------
+
+    pub fn file_history(&self, req: &FileHistoryRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("file_history", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        let resolved = match self
+            .ctx
+            .roots
+            .resolve_path(&caller, &req.path, req.root_id.as_deref())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let kind = if msg.contains("unknown registered root") {
+                    "root_not_found"
+                } else if msg.contains("empty") {
+                    "invalid_argument"
+                } else {
+                    "forbidden"
+                };
+                return self.finish_err(
+                    "file_history",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        kind,
+                        msg,
+                        Some("Supply a path inside an authorized registered root."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let matched_root = self
+            .ctx
+            .roots
+            .list_roots(&caller)
+            .ok()
+            .and_then(|list| list.into_iter().find(|r| r.id == resolved.root_id));
+        if req.include_inferred
+            && let Some(ref root) = matched_root
+            && !root.allow_inferred
+        {
+            return self.finish_err(
+                "file_history",
+                &caller.subject,
+                Some(resolved.root_id),
+                StructuredError::new(
+                    "forbidden",
+                    format!("inferred touches are disabled for root '{}'", root.id),
+                    Some("Omit include_inferred or request observed touches only."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let observed_only = !req.include_inferred;
+        let limit = req.limit.unwrap_or(50).clamp(1, 200);
+        let touches = match self.ctx.store.file_history(&FileHistoryQuery {
+            path_key: path_key(&resolved.canonical_path),
+            observed_only,
+            agent: req.agent.clone(),
+            limit,
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "file_history",
+                    &caller.subject,
+                    Some(resolved.root_id),
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let now = Utc::now();
+        let mut hits = 0usize;
+        let red_subject = self.redact_str(&resolved.relative_path, &mut hits);
+        let touches_out: Vec<Value> = touches
+            .into_iter()
+            .filter(|t| {
+                matched_root
+                    .as_ref()
+                    .is_none_or(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_some())
+            })
+            .map(|t| {
+                let is_observed = t.fidelity == "observed";
+                let tier = compute_trust_tier(t.ts.as_deref(), is_observed, t.ok, false, now);
+                let red_path = self.redact_str(&t.path, &mut hits);
+                let red_raw_tool = t
+                    .raw_tool
+                    .as_deref()
+                    .map(|rt| self.redact_str(rt, &mut hits));
+                json!({
+                    "call_id": t.call_id,
+                    "step_id": t.step_id,
+                    "session_id": t.session_id,
+                    "agent": t.agent,
+                    "path": red_path,
+                    "op": t.op,
+                    "collection_method": t.collection_method,
+                    "fidelity": t.fidelity,
+                    "ts": t.ts,
+                    "raw_tool": red_raw_tool,
+                    "tool_class": t.tool_class,
+                    "ok": t.ok,
+                    "trust_tier": tier,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "root_id": resolved.root_id,
+            "path": red_subject,
+            "observed_only": observed_only,
+            "count": touches_out.len(),
+            "touches": touches_out,
+        });
+        self.finish_ok(
+            "file_history",
+            &caller,
+            Some(resolved.root_id),
+            hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. pack
+    // -----------------------------------------------------------------------
+
+    pub fn pack(&self, req: &McpPackRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err("pack", "anonymous", req.root_id.clone(), e, &req.budget),
+        };
+        if req.include_inferred
+            && let Ok(resolved) =
+                self.ctx
+                    .roots
+                    .resolve_path(&caller, &req.path, req.root_id.as_deref())
+            && let Ok(roots) = self.ctx.roots.list_roots(&caller)
+            && let Some(root) = roots.iter().find(|r| r.id == resolved.root_id)
+            && !root.allow_inferred
+        {
+            return self.finish_err(
+                "pack",
+                &caller.subject,
+                Some(resolved.root_id),
+                StructuredError::new(
+                    "forbidden",
+                    format!("inferred touches are disabled for root '{}'", root.id),
+                    Some("Omit include_inferred or request observed touches only."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+        let pack = match crate::host::build_signed_pack(
+            &self.ctx,
+            &PackRequest {
+                credential: req.credential.as_deref(),
+                root_id: req.root_id.as_deref(),
+                path: &req.path,
+                observed_only: !req.include_inferred,
+                max_touches: req.max_touches.unwrap_or(50).clamp(1, 200),
+                max_steps_per_session: req.max_steps_per_session.unwrap_or(20).clamp(1, 100),
+            },
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = e.to_string();
+                let kind = if msg.contains("unknown registered root") {
+                    "root_not_found"
+                } else if msg.contains("database not found") {
+                    "store_unavailable"
+                } else if msg.contains("empty") {
+                    "invalid_argument"
+                } else {
+                    "forbidden"
+                };
+                return self.finish_err(
+                    "pack",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        kind,
+                        msg,
+                        Some("Ensure path resolves inside an authorized registered root."),
+                        kind == "store_unavailable",
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let now = Utc::now();
+        let touch_trust_tiers: Vec<Value> = pack
+            .touches
+            .iter()
+            .map(|t| {
+                json!({
+                    "session_id": t.session_id,
+                    "call_id": t.call_id,
+                    "fidelity": t.fidelity,
+                    "trust_tier": compute_trust_tier(
+                        t.ts.as_deref(),
+                        t.fidelity == "observed",
+                        t.ok,
+                        false,
+                        now,
+                    ),
+                })
+            })
+            .collect();
+
+        let root_id = pack.root_id.clone();
+        let redaction_hits = pack.redaction_hits;
+        let has_signature = pack.signature.is_some();
+        let (freshness, _) = self.manifest_meta();
+
+        let data = json!({
+            "pack": pack,
+            "touch_trust_tiers": touch_trust_tiers,
+            "freshness": freshness,
+            "signed": has_signature,
+            "signature_intact": true,
+        });
+
+        let mut resp = self.finish_ok(
+            "pack",
+            &caller,
+            Some(root_id),
+            redaction_hits,
+            data,
+            &req.budget,
+        );
+        if resp.meta.truncated
+            && let Some(Value::Object(ref mut map)) = resp.data
+        {
+            map.insert("signature_intact".to_string(), Value::Bool(false));
+        }
+        resp
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. search
+    // -----------------------------------------------------------------------
+
+    pub fn search(&self, req: &SearchRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("search", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        if req.query.trim().is_empty() {
+            return self.finish_err(
+                "search",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "query must not be empty",
+                    Some("Supply a non-empty query string."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "search",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        let mode_requested = req.mode.as_deref().unwrap_or("exact").to_string();
+        let mode_applied = if mode_requested.eq_ignore_ascii_case("exact") {
+            "exact"
+        } else if mode_requested.eq_ignore_ascii_case("lexical") {
+            "lexical"
+        } else {
+            return self.finish_err(
+                "search",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    format!("unsupported search mode '{mode_requested}'"),
+                    Some("Core v1 supports 'exact' and 'lexical' modes; FTS/hybrid search ships in THE-1831."),
+                    false,
+                ),
+                &req.budget,
+            );
+        };
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let offset = req.offset.unwrap_or(0);
+
+        let now = Utc::now();
+        let mut redaction_hits = 0usize;
+        let mut session_cache = std::collections::HashMap::<String, bool>::new();
+        let mut accepted = Vec::new();
+        let mut scan_offset = 0usize;
+        let batch_size = 200usize;
+        let mut has_more = false;
+
+        'scan: loop {
+            let batch = match self.ctx.store.search_steps(&SearchStepsQuery {
+                query: req.query.clone(),
+                mode: mode_applied.to_string(),
+                project_prefix: None,
+                agent: req.agent.clone(),
+                role: req.role.clone(),
+                session_id: req.session_id.clone(),
+                include_pruned: req.include_pruned,
+                limit: batch_size,
+                offset: scan_offset,
+            }) {
+                Ok(b) => b,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            for hit in batch {
+                let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
+                    cached
+                } else {
+                    let ok = match self.ctx.store.get_session(&hit.session_id) {
+                        Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let se = self.map_store_error(e);
+                                return self.finish_err(
+                                    "search",
+                                    &caller.subject,
+                                    req.root_id.clone(),
+                                    se,
+                                    &req.budget,
+                                );
+                            }
+                        },
+                        Ok(None) => false,
+                        Err(e) => {
+                            let se = self.map_store_error(e);
+                            return self.finish_err(
+                                "search",
+                                &caller.subject,
+                                req.root_id.clone(),
+                                se,
+                                &req.budget,
+                            );
+                        }
+                    };
+                    session_cache.insert(hit.session_id.clone(), ok);
+                    ok
+                };
+                if !sess_ok {
+                    continue;
+                }
+                if accepted.len() < offset + limit + 1 {
+                    accepted.push(hit);
+                }
+                if accepted.len() > offset + limit {
+                    has_more = true;
+                    break 'scan;
+                }
+            }
+            if batch_len < batch_size {
+                break;
+            }
+            scan_offset += batch_len;
+        }
+
+        let hits_out: Vec<Value> = accepted
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|h| {
+                let matched_root = h
+                    .project
+                    .as_deref()
+                    .and_then(|p| Self::path_matching_root(&roots, p))
+                    .map(|r| r.id.clone());
+                let tier = compute_trust_tier(h.ts.as_deref(), true, None, h.source_pruned, now);
+                let red_snippet = h
+                    .text
+                    .as_deref()
+                    .map(|txt| self.redact_str(txt, &mut redaction_hits));
+                let red_project = h
+                    .project
+                    .as_deref()
+                    .map(|p| self.redact_str(p, &mut redaction_hits));
+                json!({
+                    "step_id": h.step_id,
+                    "session_id": h.session_id,
+                    "root_id": matched_root,
+                    "agent": h.agent,
+                    "seq": h.seq,
+                    "role": h.role,
+                    "kind": h.kind,
+                    "ts": h.ts,
+                    "project": red_project,
+                    "text_len": h.text_len,
+                    "snippet": red_snippet,
+                    "source_pruned": h.source_pruned,
+                    "trust_tier": tier,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "query": req.query,
+            "mode_requested": mode_requested,
+            "mode_applied": mode_applied,
+            "count": hits_out.len(),
+            "offset": offset,
+            "has_more": has_more,
+            "hits": hits_out,
+        });
+        self.finish_ok(
+            "search",
+            &caller,
+            req.root_id.clone(),
+            redaction_hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. get_analytics
+    // -----------------------------------------------------------------------
+
+    pub fn get_analytics(&self, req: &AnalyticsRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err(
+                    "get_analytics",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "get_analytics",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        // Enumerate all authorized session IDs strictly so cross-root prefixes never leak.
+        let mut allowed_ids = Vec::new();
+        let mut scan_offset = 0usize;
+        let batch_size = 500usize;
+        loop {
+            let batch = match self.ctx.store.list_sessions(&SessionFilter {
+                project_prefix: None,
+                agent: req.agent.clone(),
+                include_subagents: true,
+                include_pruned: req.include_pruned,
+                limit: batch_size,
+                offset: scan_offset,
+            }) {
+                Ok(b) => b,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "get_analytics",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            for s in batch {
+                match self.session_allowed(&roots, &s) {
+                    Ok(true) => allowed_ids.push(s.session_id),
+                    Ok(false) => {}
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "get_analytics",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
+                    }
+                }
+            }
+            if batch_len < batch_size {
+                break;
+            }
+            scan_offset += batch_len;
+        }
+
+        let summary = match self.ctx.store.analytics(&AnalyticsFilter {
+            project_prefix: None,
+            agent: req.agent.clone(),
+            include_pruned: req.include_pruned,
+            since: req.since.clone(),
+            until: req.until.clone(),
+            session_ids: Some(allowed_ids),
+        }) {
+            Ok(a) => a,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "get_analytics",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let data = json!({
+            "total_sessions": summary.total_sessions,
+            "total_steps": summary.total_steps,
+            "total_tool_calls": summary.total_tool_calls,
+            "tokens": {
+                "input_tokens": summary.total_input_tokens,
+                "output_tokens": summary.total_output_tokens,
+                "cache_write_tokens": summary.total_cache_write_tokens,
+                "cache_read_tokens": summary.total_cache_read_tokens,
+            },
+            "by_agent": summary.by_agent,
+            "top_tools": summary.top_tools,
+            "skill_counts": [],
+        });
+        self.finish_ok(
+            "get_analytics",
+            &caller,
+            req.root_id.clone(),
+            0,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. get_memory
+    // -----------------------------------------------------------------------
+
+    fn read_memory_entry(
+        &self,
+        root: &RegisteredRoot,
+        canon_root: &Path,
+        candidate: &Path,
+        kind: &str,
+        now: DateTime<Utc>,
+        redaction_hits: &mut usize,
+    ) -> Option<Value> {
+        let Ok(canon_file) = std::fs::canonicalize(candidate) else {
+            return None;
+        };
+        let rel = path_within_root(canon_root, &canon_file)?;
+        let Ok(meta) = std::fs::metadata(&canon_file) else {
+            return None;
+        };
+        if !meta.is_file() {
+            return None;
+        }
+
+        let Ok(file) = File::open(&canon_file) else {
+            return None;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_MEMORY_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return None;
+        }
+        let file_truncated = buf.len() as u64 > MAX_MEMORY_FILE_BYTES;
+        if file_truncated {
+            buf.truncate(MAX_MEMORY_FILE_BYTES as usize);
+        }
+        let raw_content = String::from_utf8_lossy(&buf);
+        let redacted = self.redact_str(&raw_content, redaction_hits);
+
+        let modified_ts = meta
+            .modified()
+            .ok()
+            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| DateTime::<Utc>::from_timestamp(d.as_secs() as i64, 0))
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S+00:00").to_string());
+        let tier = compute_trust_tier(modified_ts.as_deref(), true, None, false, now);
+
+        Some(json!({
+            "root_id": root.id,
+            "path": rel,
+            "kind": kind,
+            "bytes": meta.len(),
+            "modified_at": modified_ts,
+            "file_truncated": file_truncated,
+            "trust_tier": tier,
+            "content": redacted,
+        }))
+    }
+
+    pub fn get_memory(&self, req: &GetMemoryRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("get_memory", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "get_memory",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+
+        let include_rules = req.include_rules.unwrap_or(true);
+        let limit = req.limit.unwrap_or(25).clamp(1, 100);
+        let now = Utc::now();
+        let mut redaction_hits = 0usize;
+        let mut seen = BTreeSet::<(String, PathBuf)>::new();
+        let mut memories = Vec::new();
+        let mut extra_truncated = BTreeSet::new();
+
+        const INSTRUCTION_CANDIDATES: [(&str, &str); 6] = [
+            ("AGENTS.md", "instruction"),
+            ("CLAUDE.md", "instruction"),
+            ("GEMINI.md", "instruction"),
+            (".cursorrules", "instruction"),
+            (".github/copilot-instructions.md", "instruction"),
+            ("MEMORY.md", "memory"),
+        ];
+
+        'roots_loop: for root in &roots {
+            let Ok(canon_root) = std::fs::canonicalize(&root.path) else {
+                continue;
+            };
+            for (rel, kind) in INSTRUCTION_CANDIDATES {
+                let candidate = Path::new(&root.path).join(rel);
+                if let Ok(canon_file) = std::fs::canonicalize(&candidate)
+                    && seen.insert((root.id.clone(), canon_file))
+                    && let Some(entry) = self.read_memory_entry(
+                        root,
+                        &canon_root,
+                        &candidate,
+                        kind,
+                        now,
+                        &mut redaction_hits,
+                    )
+                {
+                    if entry.get("file_truncated").and_then(Value::as_bool) == Some(true) {
+                        extra_truncated.insert("memories[].content".to_string());
+                    }
+                    memories.push(entry);
+                    if memories.len() >= limit {
+                        break 'roots_loop;
+                    }
+                }
+            }
+
+            if include_rules {
+                for (subdir, kind) in [(".claude/memory", "memory"), (".claude/rules", "rule")] {
+                    let dir_path = Path::new(&root.path).join(subdir);
+                    let Ok(canon_dir) = std::fs::canonicalize(&dir_path) else {
+                        continue;
+                    };
+                    if path_within_root(&canon_root, &canon_dir).is_none() {
+                        continue;
+                    }
+                    for dent in WalkDir::new(&dir_path)
+                        .max_depth(2)
+                        .follow_links(false)
+                        .sort_by_file_name()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !dent.file_type().is_file() {
+                            continue;
+                        }
+                        if dent.path().extension().and_then(|e| e.to_str()) != Some("md") {
+                            continue;
+                        }
+                        if let Ok(canon_file) = std::fs::canonicalize(dent.path())
+                            && seen.insert((root.id.clone(), canon_file))
+                            && let Some(entry) = self.read_memory_entry(
+                                root,
+                                &canon_root,
+                                dent.path(),
+                                kind,
+                                now,
+                                &mut redaction_hits,
+                            )
+                        {
+                            if entry.get("file_truncated").and_then(Value::as_bool) == Some(true) {
+                                extra_truncated.insert("memories[].content".to_string());
+                            }
+                            memories.push(entry);
+                            if memories.len() >= limit {
+                                break 'roots_loop;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let data = json!({
+            "count": memories.len(),
+            "memories": memories,
+        });
+        let resp = self.finish_ok(
+            "get_memory",
+            &caller,
+            req.root_id.clone(),
+            redaction_hits,
+            data,
+            &req.budget,
+        );
+        Self::merge_extra_truncation(resp, extra_truncated)
+    }
+}

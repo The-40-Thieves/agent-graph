@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod host;
 pub mod manifest;
+pub mod mcp_service;
 pub mod mirror;
 pub mod model;
 pub mod paths;

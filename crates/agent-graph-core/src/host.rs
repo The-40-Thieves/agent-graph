@@ -274,6 +274,14 @@ fn contains_path(root: &Path, candidate: &Path) -> Option<String> {
     contains_path_with_case(root, candidate, cfg!(windows))
 }
 
+/// If `candidate` is contained inside `root`, return the normalized relative path (`"."` when equal).
+///
+/// Uses native OS case sensitivity (case-insensitive on Windows, case-sensitive on POSIX).
+#[must_use]
+pub fn path_within_root(root: &Path, candidate: &Path) -> Option<String> {
+    contains_path(root, candidate)
+}
+
 impl RootRegistryAcl for ConfigRootRegistry {
     fn list_roots(&self, caller: &CallerIdentity) -> anyhow::Result<Vec<RegisteredRoot>> {
         Ok(self
@@ -449,6 +457,80 @@ pub struct FileTouchRecord {
     pub ok: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchStepsQuery {
+    pub query: String,
+    pub mode: String,
+    pub project_prefix: Option<String>,
+    pub agent: Option<String>,
+    pub role: Option<String>,
+    pub session_id: Option<String>,
+    pub include_pruned: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHitRecord {
+    pub step_id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub seq: i64,
+    pub role: String,
+    pub kind: String,
+    pub ts: Option<String>,
+    pub project: Option<String>,
+    pub source_path: Option<String>,
+    pub text_len: i64,
+    pub text: Option<String>,
+    pub source_pruned: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyticsFilter {
+    pub project_prefix: Option<String>,
+    pub agent: Option<String>,
+    pub include_pruned: bool,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    /// Optional explicit allowlist of `session_id`s verified by the caller against registered roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCountRow {
+    pub raw_tool: String,
+    pub tool_class: String,
+    pub calls: i64,
+    pub errors: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAnalyticsRow {
+    pub agent: String,
+    pub sessions: i64,
+    pub steps: i64,
+    pub tool_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_read_tokens: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyticsSummary {
+    pub total_sessions: i64,
+    pub total_steps: i64,
+    pub total_tool_calls: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cache_write_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub by_agent: Vec<AgentAnalyticsRow>,
+    pub top_tools: Vec<ToolCountRow>,
+}
+
 /// Narrow storage port (local DuckDB by default, or Cave DuckLake in `THE-1830`).
 pub trait Store: Send + Sync {
     fn counts(&self) -> anyhow::Result<TableCounts>;
@@ -468,6 +550,21 @@ pub trait Store: Send + Sync {
     ) -> anyhow::Result<Vec<StepRecord>>;
     fn session_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>>;
     fn file_history(&self, query: &FileHistoryQuery) -> anyhow::Result<Vec<FileTouchRecord>>;
+
+    /// Return `(min_seq, max_seq)` for `session_id`, or `None` when the session has no steps.
+    fn session_seq_bounds(&self, _session_id: &str) -> anyhow::Result<Option<(i64, i64)>> {
+        bail!("Store::session_seq_bounds not implemented")
+    }
+
+    /// Search stored steps using Core v1 exact/lexical matching (expanded in `THE-1831`).
+    fn search_steps(&self, _query: &SearchStepsQuery) -> anyhow::Result<Vec<SearchHitRecord>> {
+        bail!("Store::search_steps not implemented")
+    }
+
+    /// Aggregate session, step, token, and tool metrics over matching sessions.
+    fn analytics(&self, _filter: &AnalyticsFilter) -> anyhow::Result<AnalyticsSummary> {
+        bail!("Store::analytics not implemented")
+    }
 }
 
 /// Read-only local DuckDB store implementing [`Store`] with parameterized SQL queries.
@@ -767,6 +864,273 @@ impl Store for LocalDuckDbStore {
             });
         }
         Ok(out)
+    }
+
+    fn session_seq_bounds(&self, session_id: &str) -> anyhow::Result<Option<(i64, i64)>> {
+        let con = self.open_ro()?;
+        let mut stmt =
+            con.prepare("SELECT min(seq)::BIGINT, max(seq)::BIGINT FROM steps WHERE session_id = ?")?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(r) = rows.next()? {
+            let min_seq: Option<i64> = r.get(0)?;
+            let max_seq: Option<i64> = r.get(1)?;
+            Ok(min_seq.zip(max_seq))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn search_steps(&self, query: &SearchStepsQuery) -> anyhow::Result<Vec<SearchHitRecord>> {
+        let trimmed = query.query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let con = self.open_ro()?;
+        let v1 = is_schema_v1(&self.db_path)?;
+        let pruned_expr = if v1 {
+            "FALSE"
+        } else {
+            "coalesce(s.source_pruned, FALSE)"
+        };
+        let pruned_guard = if v1 || query.include_pruned {
+            "TRUE"
+        } else {
+            "NOT coalesce(s.source_pruned, FALSE)"
+        };
+        let case_sensitive = query.mode.eq_ignore_ascii_case("exact");
+        let match_expr = if case_sensitive {
+            "strpos(coalesce(st.text, ''), ?) > 0"
+        } else {
+            "strpos(lower(coalesce(st.text, '')), lower(?)) > 0"
+        };
+        let like_pat = query
+            .project_prefix
+            .as_deref()
+            .map(|p| format!("{}%", path_key(p)));
+
+        let sql = format!(
+            "SELECT st.step_id, st.session_id, st.agent, st.seq, st.role, st.kind, \
+                    st.ts::VARCHAR, s.project, s.source_path, coalesce(st.text_len, 0), st.text, \
+                    {pruned_expr} \
+             FROM steps st \
+             JOIN sessions s ON st.session_id = s.session_id \
+             WHERE ({pruned_guard}) \
+               AND {match_expr} \
+               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR st.agent = ?) \
+               AND (? IS NULL OR st.role = ?) \
+               AND (? IS NULL OR st.session_id = ?) \
+             ORDER BY coalesce(st.ts, s.ended_at, s.started_at) DESC NULLS LAST, \
+                      st.session_id ASC, st.seq DESC \
+             LIMIT ? OFFSET ?"
+        );
+        let mut stmt = con.prepare(&sql)?;
+        let vals = [
+            DuckValue::Text(trimmed.to_string()),
+            opt_str_val(like_pat.as_deref()),
+            opt_str_val(like_pat.as_deref()),
+            opt_str_val(query.agent.as_deref()),
+            opt_str_val(query.agent.as_deref()),
+            opt_str_val(query.role.as_deref()),
+            opt_str_val(query.role.as_deref()),
+            opt_str_val(query.session_id.as_deref()),
+            opt_str_val(query.session_id.as_deref()),
+            DuckValue::BigInt(clamp_limit(query.limit)),
+            DuckValue::BigInt(i64::try_from(query.offset).unwrap_or(0)),
+        ];
+        let mut rows = stmt.query(params_from_iter(vals))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(SearchHitRecord {
+                step_id: r.get(0)?,
+                session_id: r.get(1)?,
+                agent: r.get(2)?,
+                seq: r.get(3)?,
+                role: r.get(4)?,
+                kind: r.get(5)?,
+                ts: r.get(6)?,
+                project: r.get(7)?,
+                source_path: r.get(8)?,
+                text_len: r.get(9)?,
+                text: r.get(10)?,
+                source_pruned: r.get(11)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn analytics(&self, filter: &AnalyticsFilter) -> anyhow::Result<AnalyticsSummary> {
+        let allowed_set: Option<BTreeSet<&str>> = filter
+            .session_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect());
+        if let Some(ref set) = allowed_set
+            && set.is_empty()
+        {
+            return Ok(AnalyticsSummary::default());
+        }
+
+        let con = self.open_ro()?;
+        let v1 = is_schema_v1(&self.db_path)?;
+        let pruned_guard = if v1 || filter.include_pruned {
+            "TRUE"
+        } else {
+            "NOT coalesce(s.source_pruned, FALSE)"
+        };
+        let like_pat = filter
+            .project_prefix
+            .as_deref()
+            .map(|p| format!("{}%", path_key(p)));
+
+        let token_select = if v1 {
+            "0::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT"
+        } else {
+            "coalesce(tok.in_tok, 0)::BIGINT, coalesce(tok.out_tok, 0)::BIGINT, \
+             coalesce(tok.cw_tok, 0)::BIGINT, coalesce(tok.cr_tok, 0)::BIGINT"
+        };
+        let token_join = if v1 {
+            String::new()
+        } else {
+            "LEFT JOIN ( \
+                SELECT session_id, \
+                       sum(coalesce(input_tokens, 0)) AS in_tok, \
+                       sum(coalesce(output_tokens, 0)) AS out_tok, \
+                       sum(coalesce(cache_write_tokens, 0)) AS cw_tok, \
+                       sum(coalesce(cache_read_tokens, 0)) AS cr_tok \
+                FROM steps GROUP BY session_id \
+             ) tok ON s.session_id = tok.session_id "
+                .to_string()
+        };
+
+        let sess_sql = format!(
+            "SELECT s.session_id, s.agent, coalesce(s.n_steps, 0)::BIGINT, \
+                    coalesce(s.n_tool_calls, 0)::BIGINT, {token_select} \
+             FROM sessions s \
+             {token_join}\
+             WHERE ({pruned_guard}) \
+               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR s.agent = ?) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP))"
+        );
+
+        let sess_vals = [
+            opt_str_val(like_pat.as_deref()),
+            opt_str_val(like_pat.as_deref()),
+            opt_str_val(filter.agent.as_deref()),
+            opt_str_val(filter.agent.as_deref()),
+            opt_str_val(filter.since.as_deref()),
+            opt_str_val(filter.since.as_deref()),
+            opt_str_val(filter.until.as_deref()),
+            opt_str_val(filter.until.as_deref()),
+        ];
+
+        let mut summary = AnalyticsSummary::default();
+        let mut by_agent_map: BTreeMap<String, AgentAnalyticsRow> = BTreeMap::new();
+
+        {
+            let mut stmt = con.prepare(&sess_sql)?;
+            let mut rows = stmt.query(params_from_iter(sess_vals.clone()))?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                if let Some(ref set) = allowed_set
+                    && !set.contains(sid.as_str())
+                {
+                    continue;
+                }
+                let agent: String = r.get(1)?;
+                let steps: i64 = r.get(2)?;
+                let tool_calls: i64 = r.get(3)?;
+                let in_tok: i64 = r.get(4)?;
+                let out_tok: i64 = r.get(5)?;
+                let cw_tok: i64 = r.get(6)?;
+                let cr_tok: i64 = r.get(7)?;
+
+                summary.total_sessions += 1;
+                summary.total_steps += steps;
+                summary.total_tool_calls += tool_calls;
+                summary.total_input_tokens += in_tok;
+                summary.total_output_tokens += out_tok;
+                summary.total_cache_write_tokens += cw_tok;
+                summary.total_cache_read_tokens += cr_tok;
+
+                let entry = by_agent_map.entry(agent.clone()).or_insert(AgentAnalyticsRow {
+                    agent,
+                    sessions: 0,
+                    steps: 0,
+                    tool_calls: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                });
+                entry.sessions += 1;
+                entry.steps += steps;
+                entry.tool_calls += tool_calls;
+                entry.input_tokens += in_tok;
+                entry.output_tokens += out_tok;
+                entry.cache_write_tokens += cw_tok;
+                entry.cache_read_tokens += cr_tok;
+            }
+        }
+
+        let tool_sql = format!(
+            "SELECT tc.session_id, coalesce(tc.raw_tool, ''), coalesce(tc.tool_class, ''), \
+                    count(*)::BIGINT, sum(CASE WHEN tc.ok = FALSE THEN 1 ELSE 0 END)::BIGINT \
+             FROM tool_calls tc \
+             JOIN sessions s ON tc.session_id = s.session_id \
+             WHERE ({pruned_guard}) \
+               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR s.agent = ?) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP)) \
+             GROUP BY tc.session_id, coalesce(tc.raw_tool, ''), coalesce(tc.tool_class, '')"
+        );
+
+        let mut tool_map: BTreeMap<(String, String), ToolCountRow> = BTreeMap::new();
+        {
+            let mut stmt = con.prepare(&tool_sql)?;
+            let mut rows = stmt.query(params_from_iter(sess_vals))?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                if let Some(ref set) = allowed_set
+                    && !set.contains(sid.as_str())
+                {
+                    continue;
+                }
+                let raw_tool: String = r.get(1)?;
+                let tool_class: String = r.get(2)?;
+                let calls: i64 = r.get(3)?;
+                let errors: i64 = r.get(4)?;
+
+                let entry = tool_map
+                    .entry((raw_tool.clone(), tool_class.clone()))
+                    .or_insert(ToolCountRow {
+                        raw_tool,
+                        tool_class,
+                        calls: 0,
+                        errors: 0,
+                    });
+                entry.calls += calls;
+                entry.errors += errors;
+            }
+        }
+
+        let mut by_agent: Vec<AgentAnalyticsRow> = by_agent_map.into_values().collect();
+        by_agent.sort_by(|a, b| b.sessions.cmp(&a.sessions).then(a.agent.cmp(&b.agent)));
+        summary.by_agent = by_agent;
+
+        let mut top_tools: Vec<ToolCountRow> = tool_map.into_values().collect();
+        top_tools.sort_by(|a, b| {
+            b.calls
+                .cmp(&a.calls)
+                .then(a.raw_tool.cmp(&b.raw_tool))
+                .then(a.tool_class.cmp(&b.tool_class))
+        });
+        top_tools.truncate(25);
+        summary.top_tools = top_tools;
+
+        Ok(summary)
     }
 }
 
