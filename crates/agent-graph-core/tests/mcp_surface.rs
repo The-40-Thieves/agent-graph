@@ -413,6 +413,19 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 fidelity: "observed".to_string(),
                 ts: Some(s4_t0),
             },
+            // Touch from out-of-root sess-b-repo2 pointing at file_a: file_history for alice must exclude it!
+            FileTouchRow {
+                call_id: Some("tc-b1".to_string()),
+                step_id: Some("st-s4-0".to_string()),
+                session_id: "sess-b-repo2".to_string(),
+                agent: "claude".to_string(),
+                path: file_a.clone(),
+                path_key: file_a_key.clone(),
+                op: "read".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(s4_t0),
+            },
             FileTouchRow {
                 call_id: Some("tc-cross".to_string()),
                 step_id: Some("st-s5-0".to_string()),
@@ -598,7 +611,7 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(!cross_resp.ok);
     assert_eq!(cross_resp.error.as_ref().unwrap().kind, "forbidden");
 
-    // 6. file_history: observed default vs include_inferred + traversal rejection
+    // 6. file_history: observed default vs include_inferred + traversal rejection + cross-root session exclusion
     let fh_obs = svc.file_history(&FileHistoryRequest {
         credential: alice.clone(),
         root_id: Some("root-a".to_string()),
@@ -609,6 +622,7 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(fh_obs.ok);
     let touches_obs = fh_obs.data.as_ref().unwrap()["touches"].as_array().unwrap();
     assert_eq!(touches_obs.len(), 1);
+    assert_eq!(touches_obs[0]["session_id"], "sess-a-main");
     assert_eq!(touches_obs[0]["fidelity"], "observed");
 
     let fh_all = svc.file_history(&FileHistoryRequest {
@@ -752,6 +766,26 @@ fn test_budgets_field_selection_and_structured_errors() {
     assert!(budgeted.meta.truncated);
     assert!(!budgeted.meta.truncated_fields.is_empty());
     assert!(budgeted.meta.estimated_tokens <= 128);
+    let bdata = budgeted.data.as_ref().unwrap();
+    let b_steps_len = bdata["steps"].as_array().unwrap().len();
+    assert_eq!(bdata["window"]["shown"].as_u64().unwrap() as usize, b_steps_len);
+    if b_steps_len < 5 {
+        assert_eq!(bdata["window"]["has_more_after"], true);
+        assert!(bdata["window"]["next_start_seq"].is_i64());
+    }
+
+    // Tight budget on non-collection describe_surface payload must also stay <= max_tokens
+    let surf_tight = svc.describe_surface(&DescribeSurfaceRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        budget: BudgetOptions {
+            max_tokens: Some(128),
+            fields: None,
+        },
+    });
+    assert!(surf_tight.ok);
+    assert!(surf_tight.meta.truncated);
+    assert!(!surf_tight.meta.truncated_fields.is_empty());
+    assert!(surf_tight.meta.estimated_tokens <= 128);
 
     // Unsupported search mode -> invalid_argument
     let bad_mode = svc.search(&SearchRequest {
@@ -798,6 +832,173 @@ fn test_budgets_field_selection_and_structured_errors() {
     });
     assert!(!pack_denied.ok);
     assert_eq!(pack_denied.error.as_ref().unwrap().kind, "forbidden");
+}
+
+#[test]
+fn test_large_session_windowing_memory_redaction_and_project_limit() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("ag_big");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let repo_tail = tmp.path().join("z-authorized-repo");
+    std::fs::create_dir_all(repo_tail.join(".claude/rules")).unwrap();
+
+    // Write a >64 KiB memory rule containing a secret key block straddling the 64 KiB boundary.
+    let pad = "a".repeat(65_500);
+    let key_block = [
+        "-----BE",
+        "GIN TEST PRIVATE KEY-----\nMIIFAKEKEYDATA0123456789ABCDEF\n-----EN",
+        "D TEST PRIVATE KEY-----",
+    ]
+    .concat();
+    std::fs::write(
+        repo_tail.join(".claude/rules/large.md"),
+        format!("{pad}\n{key_block}\n"),
+    )
+    .unwrap();
+
+    let proj_auth = normalize_path(Some(&repo_tail.to_string_lossy())).unwrap();
+    let proj_auth_key = path_key(&proj_auth);
+    let base_ts = ts_ago(1, 0);
+
+    // Seed 1,005 unrelated projects with higher session counts ahead of authorized repo_tail
+    let mut sessions = Vec::with_capacity(1006);
+    for i in 0..1005 {
+        let p = normalize_path(Some(&tmp.path().join(format!("unrelated_{i:04}")).to_string_lossy())).unwrap();
+        let pk = path_key(&p);
+        for sub in 0..2 {
+            sessions.push(SessionRow {
+                session_id: format!("u-{i}-{sub}"),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{p}/s{sub}.jsonl"),
+                title: None,
+                started_at: Some(base_ts),
+                ended_at: Some(base_ts),
+                project: Some(p.clone()),
+                project_key: Some(pk.clone()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 0,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+            });
+        }
+    }
+    sessions.push(SessionRow {
+        session_id: "sess-huge".to_string(),
+        thread_id: None,
+        agent: "claude".to_string(),
+        source_path: format!("{proj_auth}/huge.jsonl"),
+        title: Some("20k+ steps".to_string()),
+        started_at: Some(base_ts),
+        ended_at: Some(base_ts),
+        project: Some(proj_auth.clone()),
+        project_key: Some(proj_auth_key),
+        git_branch: None,
+        model: None,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: 20_050,
+        n_tool_calls: 0,
+        cli_version: None,
+        source_pruned: false,
+    });
+
+    let mut steps = Vec::with_capacity(20_050);
+    for seq in 0..20_050i64 {
+        steps.push(StepRow {
+            step_id: format!("huge-{seq}"),
+            session_id: "sess-huge".to_string(),
+            agent: "claude".to_string(),
+            seq,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(base_ts),
+            text_len: 8,
+            text: Some(format!("step {seq}")),
+            usage: None,
+        });
+    }
+
+    let emit = Emit {
+        sessions,
+        steps,
+        tool_calls: Vec::new(),
+        file_touches: Vec::new(),
+        redactions: BTreeMap::new(),
+        skipped_lines: 0,
+        bad_lines: 0,
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let ctx = HostContext::standalone(&out_dir)
+        .unwrap()
+        .with_roots(Arc::new(ConfigRootRegistry::from_roots(vec![
+            RegisteredRoot {
+                id: "tail-root".to_string(),
+                path: repo_tail.to_string_lossy().into_owned(),
+                label: None,
+                allow_subjects: Vec::new(),
+                allow_inferred: true,
+            },
+        ])));
+    let svc = McpService::new(ctx, Some(out_dir));
+
+    // list_projects must NOT be starved by 1,005 unrelated higher-ranked projects
+    let projs = svc.list_projects(&ListProjectsRequest::default());
+    assert!(projs.ok);
+    assert_eq!(projs.data.as_ref().unwrap()["count"], 1);
+    assert_eq!(
+        projs.data.as_ref().unwrap()["projects"][0]["root_id"],
+        "tail-root"
+    );
+
+    // around_step near end of 20,050-step session must center around 20,040, NOT 0..19,999
+    let around = svc.get_session(&GetSessionRequest {
+        session_id: "sess-huge".to_string(),
+        around_step: Some(20_040),
+        limit: Some(5),
+        ..Default::default()
+    });
+    assert!(around.ok);
+    let seqs: Vec<i64> = around.data.as_ref().unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![20_038, 20_039, 20_040, 20_041, 20_042]);
+
+    // tail must return last 3 steps directly
+    let tail = svc.get_session(&GetSessionRequest {
+        session_id: "sess-huge".to_string(),
+        tail: Some(3),
+        ..Default::default()
+    });
+    assert!(tail.ok);
+    let tail_seqs: Vec<i64> = tail.data.as_ref().unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![20_047, 20_048, 20_049]);
+
+    // >64 KiB memory rule with straddling PEM private key must be completely redacted
+    let mem = svc.get_memory(&GetMemoryRequest::default());
+    assert!(mem.ok);
+    assert!(mem.meta.redacted);
+    let content = mem.data.as_ref().unwrap()["memories"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!content.contains("MIIFAKEKEYDATA"));
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub const MIN_MAX_TOKENS: usize = 128;
 pub const MAX_MAX_TOKENS: usize = 32_000;
 pub const DEFAULT_TOOL_PAYLOAD_CHARS: usize = 400;
 pub const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_MEMORY_READ_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Contract Types: Trust Tier, Structured Error, Token Budget, Response Envelope
@@ -215,7 +216,7 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 9] = [
+const COLLECTION_KEYS: [&str; 10] = [
     "projects",
     "sessions",
     "steps",
@@ -225,10 +226,18 @@ const COLLECTION_KEYS: [&str; 9] = [
     "by_agent",
     "top_tools",
     "roots",
+    "tools",
 ];
 
-const SHRINKABLE_STRING_KEYS: [&str; 6] =
-    ["markdown", "text", "content", "snippet", "summary", "path"];
+const SHRINKABLE_STRING_KEYS: [&str; 7] = [
+    "markdown",
+    "text",
+    "content",
+    "snippet",
+    "summary",
+    "path",
+    "description",
+];
 
 /// Keep only requested keys inside collection items (or top-level object when no collection exists).
 pub fn apply_field_selection(data: &mut Value, fields: &[String]) {
@@ -380,7 +389,7 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
         est = estimate_tokens(&s);
     }
 
-    // Final hard shrink on verbose fields if even empty/single-item wrappers exceed tight budgets.
+    // Final hard shrink & universal fallback if non-collection objects/arrays exceed tight budgets.
     if est > max_tokens {
         if let Some(map) = data.as_object_mut()
             && map.remove("markdown").is_some()
@@ -390,6 +399,46 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
         shrink_strings_in_value(data, "", 0, &mut truncated_fields);
         let s = serde_json::to_string(data).unwrap_or_default();
         est = estimate_tokens(&s);
+    }
+
+    while est > max_tokens {
+        let Some(map) = data.as_object_mut() else {
+            break;
+        };
+        // First trim any remaining top-level array (including non-collection arrays like error_kinds).
+        let longest_arr = map
+            .iter()
+            .filter_map(|(k, v)| v.as_array().filter(|a| !a.is_empty()).map(|a| (k.clone(), a.len())))
+            .max_by_key(|(_, len)| *len);
+        if let Some((k, len)) = longest_arr {
+            if let Some(Value::Array(arr)) = map.get_mut(&k) {
+                let target_len = if len > 4 { len / 2 } else { len - 1 };
+                arr.truncate(target_len);
+                truncated_fields.insert(k);
+            }
+        } else {
+            // Next drop the largest top-level field (preserving `window` & `session` until last).
+            let candidate_key = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "window" && k.as_str() != "session")
+                .max_by_key(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+                .or_else(|| {
+                    map.iter()
+                        .max_by_key(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+                })
+                .map(|(k, _)| k.clone());
+            let Some(drop_key) = candidate_key else {
+                break;
+            };
+            map.remove(&drop_key);
+            truncated_fields.insert(drop_key);
+        }
+        let empty_now = map.is_empty();
+        let s = serde_json::to_string(data).unwrap_or_default();
+        est = estimate_tokens(&s);
+        if empty_now {
+            break;
+        }
     }
 
     (est, truncated_fields.into_iter().collect())
@@ -914,31 +963,48 @@ impl McpService {
         };
 
         let limit = req.limit.unwrap_or(100).clamp(1, 500);
-        let all_projects = match self.ctx.store.list_projects(None, 1000) {
-            Ok(p) => p,
-            Err(e) => {
-                let se = self.map_store_error(e);
-                return self.finish_err(
-                    "list_projects",
-                    &caller.subject,
-                    req.root_id.clone(),
-                    se,
-                    &req.budget,
-                );
+        let mut by_root_proj = std::collections::BTreeMap::<(String, String), _>::new();
+        for root in &roots {
+            let batch = match self.ctx.store.list_projects(Some(&root.path), 1000) {
+                Ok(p) => p,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "list_projects",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            for p in batch {
+                let Some(matched_root) = Self::path_matching_root(&roots, &p.project) else {
+                    continue;
+                };
+                by_root_proj
+                    .entry((matched_root.id.clone(), p.project.clone()))
+                    .or_insert(p);
             }
-        };
+        }
+        let mut merged: Vec<(String, _)> = by_root_proj
+            .into_iter()
+            .map(|((rid, _), info)| (rid, info))
+            .collect();
+        merged.sort_by(|(_, a), (_, b)| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then_with(|| a.project.cmp(&b.project))
+        });
 
         let now = Utc::now();
         let mut hits = 0usize;
         let mut projects = Vec::new();
-        for p in all_projects {
-            let Some(matched_root) = Self::path_matching_root(&roots, &p.project) else {
-                continue;
-            };
+        for (matched_root_id, p) in merged.into_iter().take(limit) {
             let tier = compute_trust_tier(p.last_active.as_deref(), true, None, false, now);
             let red_project = self.redact_str(&p.project, &mut hits);
             projects.push(json!({
-                "root_id": matched_root.id,
+                "root_id": matched_root_id,
                 "project": red_project,
                 "project_key": p.project_key,
                 "sessions": p.sessions,
@@ -947,9 +1013,6 @@ impl McpService {
                 "last_active": p.last_active,
                 "trust_tier": tier,
             }));
-            if projects.len() >= limit {
-                break;
-            }
         }
 
         let data = json!({
@@ -1159,27 +1222,41 @@ impl McpService {
         req: &GetSessionRequest,
         limit: usize,
     ) -> anyhow::Result<Vec<StepRecord>> {
-        const MAX_SESSION_SCAN_STEPS: usize = 20_000;
+        const MAX_FALLBACK_SCAN: usize = 20_000;
         let Some((min_seq, max_seq)) = bounds else {
             return Ok(Vec::new());
         };
         if let Some(tail_n) = req.tail {
             let take_n = tail_n.clamp(1, 100);
+            if let Ok(steps) = self.ctx.store.get_session_steps_before(session_id, max_seq, take_n) {
+                return Ok(steps);
+            }
             let fast_start = (max_seq - (take_n as i64 * 16)).max(min_seq);
-            let mut steps = self.collect_steps_bounded(session_id, fast_start, MAX_SESSION_SCAN_STEPS)?;
+            let mut steps = self.collect_steps_bounded(session_id, fast_start, MAX_FALLBACK_SCAN)?;
             if steps.len() < take_n && fast_start > min_seq {
-                steps = self.collect_steps_bounded(session_id, min_seq, MAX_SESSION_SCAN_STEPS)?;
+                steps = self.collect_steps_bounded(session_id, min_seq, MAX_FALLBACK_SCAN)?;
             }
             let start_idx = steps.len().saturating_sub(take_n);
             return Ok(steps.into_iter().skip(start_idx).collect());
         }
 
         if let Some(target_seq) = req.around_step {
-            let all_steps = self.collect_steps_bounded(session_id, min_seq, MAX_SESSION_SCAN_STEPS)?;
-            if all_steps.is_empty() {
+            let combined = match self.ctx.store.get_session_steps_before(session_id, target_seq, limit) {
+                Ok(mut before) => {
+                    let after = self.ctx.store.get_session_steps(
+                        session_id,
+                        target_seq.saturating_add(1),
+                        limit,
+                    )?;
+                    before.extend(after);
+                    before
+                }
+                Err(_) => self.collect_steps_bounded(session_id, min_seq, MAX_FALLBACK_SCAN)?,
+            };
+            if combined.is_empty() {
                 return Ok(Vec::new());
             }
-            let center_idx = all_steps
+            let center_idx = combined
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, st)| st.seq.abs_diff(target_seq))
@@ -1187,9 +1264,9 @@ impl McpService {
                 .unwrap_or(0);
             let half = limit / 2;
             let start_idx = center_idx.saturating_sub(half);
-            let end_idx = (start_idx + limit).min(all_steps.len());
+            let end_idx = (start_idx + limit).min(combined.len());
             let adjusted_start = end_idx.saturating_sub(limit);
-            return Ok(all_steps[adjusted_start..end_idx].to_vec());
+            return Ok(combined[adjusted_start..end_idx].to_vec());
         }
 
         let start = req.start_seq.unwrap_or(min_seq);
@@ -1474,7 +1551,7 @@ impl McpService {
             payload.insert("markdown".to_string(), Value::String(md_lines.join("\n")));
         }
 
-        let resp = self.finish_ok(
+        let mut resp = self.finish_ok(
             "get_session",
             &caller,
             matched_root_id,
@@ -1482,7 +1559,56 @@ impl McpService {
             Value::Object(payload),
             &req.budget,
         );
-        Self::merge_extra_truncation(resp, pre_truncated)
+        resp = Self::merge_extra_truncation(resp, pre_truncated);
+
+        // Recompute window cursor/counts whenever budget trimming dropped trailing steps.
+        if resp.meta.truncated_fields.iter().any(|f| f == "steps")
+            && let Some(Value::Object(ref mut data_map)) = resp.data
+        {
+            let retained_len = data_map
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let r_min = data_map
+                .get("steps")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.get("seq"))
+                .and_then(Value::as_i64);
+            let r_max = data_map
+                .get("steps")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|v| v.get("seq"))
+                .and_then(Value::as_i64);
+            let dropped_tail = retained_len < raw_steps.len();
+            let trimmed_before = r_min.zip(total_min_seq).is_some_and(|(w, t)| w > t);
+            let trimmed_after = if dropped_tail {
+                true
+            } else {
+                r_max.zip(total_max_seq).is_some_and(|(w, t)| w < t)
+            };
+            let trimmed_next = if dropped_tail {
+                raw_steps.get(retained_len).map(|s| s.seq)
+            } else if trimmed_after {
+                r_max.map(|w| w + 1)
+            } else {
+                None
+            };
+            if let Some(Value::Object(win_map)) = data_map.get_mut("window") {
+                win_map.insert("start_seq".to_string(), json!(r_min));
+                win_map.insert("end_seq".to_string(), json!(r_max));
+                win_map.insert("shown".to_string(), json!(retained_len));
+                win_map.insert("has_more_before".to_string(), json!(trimmed_before));
+                win_map.insert("has_more_after".to_string(), json!(trimmed_after));
+                win_map.insert("next_start_seq".to_string(), json!(trimmed_next));
+            }
+            let s = serde_json::to_string(data_map).unwrap_or_default();
+            resp.meta.estimated_tokens = estimate_tokens(&s);
+        }
+
+        resp
     }
 
     // -----------------------------------------------------------------------
@@ -1527,14 +1653,10 @@ impl McpService {
             }
         };
 
-        let matched_root = self
-            .ctx
-            .roots
-            .list_roots(&caller)
-            .ok()
-            .and_then(|list| list.into_iter().find(|r| r.id == resolved.root_id));
+        let roots = self.ctx.roots.list_roots(&caller).unwrap_or_default();
+        let matched_root = roots.iter().find(|r| r.id == resolved.root_id);
         if req.include_inferred
-            && let Some(ref root) = matched_root
+            && let Some(root) = matched_root
             && !root.allow_inferred
         {
             return self.finish_err(
@@ -1557,7 +1679,7 @@ impl McpService {
             path_key: path_key(&resolved.canonical_path),
             observed_only,
             agent: req.agent.clone(),
-            limit,
+            limit: (limit * 4).clamp(50, 1000),
         }) {
             Ok(t) => t,
             Err(e) => {
@@ -1575,38 +1697,75 @@ impl McpService {
         let now = Utc::now();
         let mut hits = 0usize;
         let red_subject = self.redact_str(&resolved.relative_path, &mut hits);
-        let touches_out: Vec<Value> = touches
-            .into_iter()
-            .filter(|t| {
-                matched_root
-                    .as_ref()
-                    .is_none_or(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_some())
-            })
-            .map(|t| {
-                let is_observed = t.fidelity == "observed";
-                let tier = compute_trust_tier(t.ts.as_deref(), is_observed, t.ok, false, now);
-                let red_path = self.redact_str(&t.path, &mut hits);
-                let red_raw_tool = t
-                    .raw_tool
-                    .as_deref()
-                    .map(|rt| self.redact_str(rt, &mut hits));
-                json!({
-                    "call_id": t.call_id,
-                    "step_id": t.step_id,
-                    "session_id": t.session_id,
-                    "agent": t.agent,
-                    "path": red_path,
-                    "op": t.op,
-                    "collection_method": t.collection_method,
-                    "fidelity": t.fidelity,
-                    "ts": t.ts,
-                    "raw_tool": red_raw_tool,
-                    "tool_class": t.tool_class,
-                    "ok": t.ok,
-                    "trust_tier": tier,
-                })
-            })
-            .collect();
+        let mut session_cache = std::collections::HashMap::<String, bool>::new();
+        let mut touches_out = Vec::new();
+        for t in touches {
+            if matched_root
+                .is_some_and(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none())
+            {
+                continue;
+            }
+            let sess_ok = if let Some(&cached) = session_cache.get(&t.session_id) {
+                cached
+            } else {
+                let ok = match self.ctx.store.get_session(&t.session_id) {
+                    Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let se = self.map_store_error(e);
+                            return self.finish_err(
+                                "file_history",
+                                &caller.subject,
+                                Some(resolved.root_id),
+                                se,
+                                &req.budget,
+                            );
+                        }
+                    },
+                    Ok(None) => false,
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "file_history",
+                            &caller.subject,
+                            Some(resolved.root_id),
+                            se,
+                            &req.budget,
+                        );
+                    }
+                };
+                session_cache.insert(t.session_id.clone(), ok);
+                ok
+            };
+            if !sess_ok {
+                continue;
+            }
+            let is_observed = t.fidelity == "observed";
+            let tier = compute_trust_tier(t.ts.as_deref(), is_observed, t.ok, false, now);
+            let red_path = self.redact_str(&t.path, &mut hits);
+            let red_raw_tool = t
+                .raw_tool
+                .as_deref()
+                .map(|rt| self.redact_str(rt, &mut hits));
+            touches_out.push(json!({
+                "call_id": t.call_id,
+                "step_id": t.step_id,
+                "session_id": t.session_id,
+                "agent": t.agent,
+                "path": red_path,
+                "op": t.op,
+                "collection_method": t.collection_method,
+                "fidelity": t.fidelity,
+                "ts": t.ts,
+                "raw_tool": red_raw_tool,
+                "tool_class": t.tool_class,
+                "ok": t.ok,
+                "trust_tier": tier,
+            }));
+            if touches_out.len() >= limit {
+                break;
+            }
+        }
 
         let data = json!({
             "root_id": resolved.root_id,
@@ -2095,24 +2254,6 @@ impl McpService {
             return None;
         }
 
-        let Ok(file) = File::open(&canon_file) else {
-            return None;
-        };
-        let mut buf = Vec::new();
-        if file
-            .take(MAX_MEMORY_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            return None;
-        }
-        let file_truncated = buf.len() as u64 > MAX_MEMORY_FILE_BYTES;
-        if file_truncated {
-            buf.truncate(MAX_MEMORY_FILE_BYTES as usize);
-        }
-        let raw_content = String::from_utf8_lossy(&buf);
-        let redacted = self.redact_str(&raw_content, redaction_hits);
-
         let modified_ts = meta
             .modified()
             .ok()
@@ -2120,6 +2261,51 @@ impl McpService {
             .and_then(|d| DateTime::<Utc>::from_timestamp(d.as_secs() as i64, 0))
             .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S+00:00").to_string());
         let tier = compute_trust_tier(modified_ts.as_deref(), true, None, false, now);
+
+        // Always read and redact complete files up to 1 MiB before truncating to 64 KiB so
+        // multi-line secrets (e.g. private keys) are never split across the read boundary.
+        if meta.len() > MAX_MEMORY_READ_BYTES {
+            return Some(json!({
+                "root_id": root.id,
+                "path": rel,
+                "kind": kind,
+                "bytes": meta.len(),
+                "modified_at": modified_ts,
+                "file_truncated": true,
+                "omitted_reason": "file exceeds 1 MiB safe full-file redaction limit",
+                "trust_tier": tier,
+                "content": Value::Null,
+            }));
+        }
+
+        let Ok(file) = File::open(&canon_file) else {
+            return None;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_MEMORY_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return None;
+        }
+        if buf.len() as u64 > MAX_MEMORY_READ_BYTES {
+            return Some(json!({
+                "root_id": root.id,
+                "path": rel,
+                "kind": kind,
+                "bytes": buf.len(),
+                "modified_at": modified_ts,
+                "file_truncated": true,
+                "omitted_reason": "file exceeds 1 MiB safe full-file redaction limit",
+                "trust_tier": tier,
+                "content": Value::Null,
+            }));
+        }
+        let raw_content = String::from_utf8_lossy(&buf);
+        let redacted_full = self.redact_str(&raw_content, redaction_hits);
+        let (content, file_truncated) =
+            truncate_budget_string(&redacted_full, MAX_MEMORY_FILE_BYTES as usize);
 
         Some(json!({
             "root_id": root.id,
@@ -2129,7 +2315,7 @@ impl McpService {
             "modified_at": modified_ts,
             "file_truncated": file_truncated,
             "trust_tier": tier,
-            "content": redacted,
+            "content": content,
         }))
     }
 

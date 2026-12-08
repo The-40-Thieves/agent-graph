@@ -548,6 +548,16 @@ pub trait Store: Send + Sync {
         start_seq: i64,
         limit: usize,
     ) -> anyhow::Result<Vec<StepRecord>>;
+    /// Return up to `limit` steps with `seq <= max_seq_inclusive` ordered ascending by `seq`.
+    fn get_session_steps_before(
+        &self,
+        session_id: &str,
+        max_seq_inclusive: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<StepRecord>> {
+        let _ = (session_id, max_seq_inclusive, limit);
+        bail!("Store::get_session_steps_before not implemented")
+    }
     fn session_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>>;
     fn file_history(&self, query: &FileHistoryQuery) -> anyhow::Result<Vec<FileTouchRecord>>;
 
@@ -602,6 +612,12 @@ fn opt_str_val(s: Option<&str>) -> DuckValue {
     }
 }
 
+fn normalized_key(raw: &str) -> String {
+    normalize_path(Some(raw))
+        .map(|n| path_key(&n))
+        .unwrap_or_else(|| path_key(raw))
+}
+
 impl Store for LocalDuckDbStore {
     fn counts(&self) -> anyhow::Result<TableCounts> {
         read_counts(&self.db_path)
@@ -617,8 +633,7 @@ impl Store for LocalDuckDbStore {
         limit: usize,
     ) -> anyhow::Result<Vec<ProjectInfo>> {
         let con = self.open_ro()?;
-        let norm_prefix = filter_prefix.map(path_key);
-        let like_pat = norm_prefix.as_deref().map(|p| format!("{p}%"));
+        let norm_prefix = filter_prefix.map(normalized_key);
         let sql = "\
             SELECT coalesce(project, '(unknown)') AS project, \
                    any_value(project_key) AS project_key, \
@@ -627,14 +642,14 @@ impl Store for LocalDuckDbStore {
                    string_agg(DISTINCT agent, ',') AS agents, \
                    max(ended_at)::VARCHAR AS last_active \
             FROM sessions \
-            WHERE (? IS NULL OR lower(coalesce(project_key, project, '')) LIKE ?) \
+            WHERE (? IS NULL OR starts_with(lower(coalesce(project_key, project, '')), ?)) \
             GROUP BY project \
             ORDER BY sessions DESC, project ASC \
             LIMIT ?";
         let mut stmt = con.prepare(sql)?;
         let vals = [
             opt_str_val(norm_prefix.as_deref()),
-            opt_str_val(like_pat.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
             DuckValue::BigInt(clamp_limit(limit)),
         ];
         let mut rows = stmt.query(params_from_iter(vals))?;
@@ -678,10 +693,7 @@ impl Store for LocalDuckDbStore {
         } else {
             "NOT coalesce(is_subagent, FALSE)"
         };
-        let like_pat = filter
-            .project_prefix
-            .as_deref()
-            .map(|p| format!("{}%", path_key(p)));
+        let norm_prefix = filter.project_prefix.as_deref().map(normalized_key);
 
         let sql = format!(
             "SELECT session_id, thread_id, agent, source_path, title, \
@@ -691,15 +703,15 @@ impl Store for LocalDuckDbStore {
              FROM sessions \
              WHERE ({pruned_guard}) \
                AND ({subagent_guard}) \
-               AND (? IS NULL OR lower(coalesce(project_key, project, '')) LIKE ?) \
+               AND (? IS NULL OR starts_with(lower(coalesce(project_key, project, '')), ?)) \
                AND (? IS NULL OR agent = ?) \
              ORDER BY coalesce(ended_at, started_at) DESC NULLS LAST, session_id ASC \
              LIMIT ? OFFSET ?"
         );
         let mut stmt = con.prepare(&sql)?;
         let vals = [
-            opt_str_val(like_pat.as_deref()),
-            opt_str_val(like_pat.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             DuckValue::BigInt(clamp_limit(filter.limit)),
@@ -805,6 +817,43 @@ impl Store for LocalDuckDbStore {
         Ok(out)
     }
 
+    fn get_session_steps_before(
+        &self,
+        session_id: &str,
+        max_seq_inclusive: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<StepRecord>> {
+        let con = self.open_ro()?;
+        let sql = "\
+            SELECT step_id, session_id, agent, seq, prev_step_id, \
+                   coalesce(replay, FALSE), role, kind, ts::VARCHAR, \
+                   coalesce(text_len, 0), text \
+            FROM steps \
+            WHERE session_id = ? AND seq <= ? \
+            ORDER BY seq DESC \
+            LIMIT ?";
+        let mut stmt = con.prepare(sql)?;
+        let mut rows = stmt.query(params![session_id, max_seq_inclusive, clamp_limit(limit)])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(StepRecord {
+                step_id: r.get(0)?,
+                session_id: r.get(1)?,
+                agent: r.get(2)?,
+                seq: r.get(3)?,
+                prev_step_id: r.get(4)?,
+                replay: r.get(5)?,
+                role: r.get(6)?,
+                kind: r.get(7)?,
+                ts: r.get(8)?,
+                text_len: r.get(9)?,
+                text: r.get(10)?,
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     fn session_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
         let con = self.open_ro()?;
         let mut stmt =
@@ -824,7 +873,7 @@ impl Store for LocalDuckDbStore {
         } else {
             "TRUE"
         };
-        let key_lower = path_key(&query.path_key);
+        let key_lower = normalized_key(&query.path_key);
         let sql = format!(
             "SELECT f.call_id, f.step_id, f.session_id, f.agent, f.path, f.path_key, \
                     f.op, f.collection_method, f.fidelity, f.ts::VARCHAR, \
@@ -903,10 +952,7 @@ impl Store for LocalDuckDbStore {
         } else {
             "strpos(lower(coalesce(st.text, '')), lower(?)) > 0"
         };
-        let like_pat = query
-            .project_prefix
-            .as_deref()
-            .map(|p| format!("{}%", path_key(p)));
+        let norm_prefix = query.project_prefix.as_deref().map(normalized_key);
 
         let sql = format!(
             "SELECT st.step_id, st.session_id, st.agent, st.seq, st.role, st.kind, \
@@ -916,7 +962,7 @@ impl Store for LocalDuckDbStore {
              JOIN sessions s ON st.session_id = s.session_id \
              WHERE ({pruned_guard}) \
                AND {match_expr} \
-               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR st.agent = ?) \
                AND (? IS NULL OR st.role = ?) \
                AND (? IS NULL OR st.session_id = ?) \
@@ -927,8 +973,8 @@ impl Store for LocalDuckDbStore {
         let mut stmt = con.prepare(&sql)?;
         let vals = [
             DuckValue::Text(trimmed.to_string()),
-            opt_str_val(like_pat.as_deref()),
-            opt_str_val(like_pat.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
             opt_str_val(query.agent.as_deref()),
             opt_str_val(query.agent.as_deref()),
             opt_str_val(query.role.as_deref()),
@@ -977,10 +1023,7 @@ impl Store for LocalDuckDbStore {
         } else {
             "NOT coalesce(s.source_pruned, FALSE)"
         };
-        let like_pat = filter
-            .project_prefix
-            .as_deref()
-            .map(|p| format!("{}%", path_key(p)));
+        let norm_prefix = filter.project_prefix.as_deref().map(normalized_key);
 
         let token_select = if v1 {
             "0::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT"
@@ -1008,15 +1051,15 @@ impl Store for LocalDuckDbStore {
              FROM sessions s \
              {token_join}\
              WHERE ({pruned_guard}) \
-               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR s.agent = ?) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP))"
         );
 
         let sess_vals = [
-            opt_str_val(like_pat.as_deref()),
-            opt_str_val(like_pat.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
+            opt_str_val(norm_prefix.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             opt_str_val(filter.since.as_deref()),
@@ -1080,7 +1123,7 @@ impl Store for LocalDuckDbStore {
              FROM tool_calls tc \
              JOIN sessions s ON tc.session_id = s.session_id \
              WHERE ({pruned_guard}) \
-               AND (? IS NULL OR lower(coalesce(s.project_key, s.project, '')) LIKE ?) \
+               AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR s.agent = ?) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP)) \
