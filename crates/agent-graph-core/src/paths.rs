@@ -300,7 +300,7 @@ pub fn mined_path_is_credible(path: &str) -> bool {
         if path.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
             return false;
         }
-        if !live_drives().contains(&letter.to_ascii_lowercase()) {
+        if cfg!(windows) && !live_drives().contains(&letter.to_ascii_lowercase()) {
             return false;
         }
     }
@@ -603,9 +603,14 @@ mod tests {
     use tempfile::TempDir;
 
     fn pick_drives() -> (String, String) {
+        if !cfg!(windows) {
+            return ("C".to_string(), "Z".to_string());
+        }
         let mut live: Vec<char> = live_drives().iter().copied().collect();
         live.sort();
-        assert!(!live.is_empty(), "need at least one mounted drive on Windows");
+        if live.is_empty() {
+            return ("C".to_string(), "Z".to_string());
+        }
         let unmounted = "zyxwvu"
             .chars()
             .find(|c| !live.contains(c))
@@ -618,8 +623,8 @@ mod tests {
 
     #[test]
     fn rejects_all_16_junk_shapes() {
-        let (mounted, unmounted) = pick_drives();
-        let rejects = [
+        let (mounted, _unmounted) = pick_drives();
+        let mut rejects = vec![
             (format!("{mounted}:/Projects/$w"), false),
             (format!("{mounted}:/Users/$u"), false),
             (format!("{mounted}:/Projects/${{VAR}}/x.ts"), false),
@@ -629,7 +634,6 @@ mod tests {
             (format!("{mounted}:/Projects/..."), false),
             (format!("{mounted}:/Projects/say\"what\".ts"), false),
             (format!("{mounted}:/Projects/a<b>.ts"), false),
-            (format!("{unmounted}:/n---/n"), false),
             ("+base+\"changes/indexing.md".to_string(), false),
             ("work/repo/\"+x.path+".to_string(), false),
             (format!("{mounted}:/Projects/af-integ show origin"), true),
@@ -637,6 +641,9 @@ mod tests {
             (format!("{mounted}:/a/b.ts"), true),
             (format!("{mounted}:/a/_temp"), true),
         ];
+        if cfg!(windows) {
+            rejects.push((format!("{_unmounted}:/n---/n"), false));
+        }
         for (path, needs_absent) in rejects {
             if needs_absent {
                 assert!(!Path::new(&path).exists(), "fixture {path} exists unexpectedly");
