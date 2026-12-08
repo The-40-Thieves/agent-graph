@@ -189,6 +189,28 @@ pub fn stat_entry(path: &Path) -> Option<(u64, i128)> {
     Some((meta.len(), mtime_ns))
 }
 
+/// Stat `(total_size, max_mtime_ns)` for `path` combined with its existing companion `deps`.
+#[must_use]
+pub fn stat_entry_with_deps(path: &Path, deps: &[PathBuf]) -> Option<(u64, i128)> {
+    let (mut total_size, mut max_mtime) = stat_entry(path)?;
+    for dep in deps {
+        if let Some((dep_size, dep_mtime)) = stat_entry(dep) {
+            total_size = total_size.saturating_add(dep_size);
+            if dep_mtime > max_mtime {
+                max_mtime = dep_mtime;
+            }
+        }
+    }
+    Some((total_size, max_mtime))
+}
+
+/// Stat `(total_size, max_mtime_ns)` for `path` including agent-specific WAL/sidecar dependencies.
+#[must_use]
+pub fn stat_entry_for_agent(agent: &str, path: &Path) -> Option<(u64, i128)> {
+    let deps = crate::adapters::dependency_paths(agent, path);
+    stat_entry_with_deps(path, &deps)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_plan(
@@ -259,7 +281,7 @@ pub fn build_plan(
         let mut todo = Vec::new();
         for path in files {
             let key = manifest_key(&path);
-            let Some((size, mtime_ns)) = stat_entry(&path) else {
+            let Some((size, mtime_ns)) = stat_entry_for_agent(&agent, &path) else {
                 continue;
             };
             seen.insert(key.clone());

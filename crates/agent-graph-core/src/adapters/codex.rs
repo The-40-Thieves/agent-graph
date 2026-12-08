@@ -463,13 +463,12 @@ fn collect_rollout_thread_ids(codex_root: Option<&Path>) -> HashSet<String> {
     ids
 }
 
-fn load_codex_state_meta(codex_root: Option<&Path>) -> HashMap<String, CodexThreadMeta> {
-    let mut map = HashMap::new();
+fn list_codex_state_dbs(codex_root: Option<&Path>) -> Vec<PathBuf> {
     let Some(root) = codex_root else {
-        return map;
+        return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(root) else {
-        return map;
+        return Vec::new();
     };
     let mut state_dbs = Vec::new();
     for entry in entries.flatten() {
@@ -483,85 +482,93 @@ fn load_codex_state_meta(codex_root: Option<&Path>) -> HashMap<String, CodexThre
         }
     }
     sort_paths(&mut state_dbs);
+    state_dbs
+}
 
-    for db_path in state_dbs {
-        let Ok(db) = ReadOnlySqlite::open(&db_path) else {
-            continue;
-        };
-        let cols = sqlite_table_columns(&db.conn, "threads");
-        if cols.contains("id") {
-            let sel = [
-                "id",
-                if cols.contains("title") { "title" } else { "NULL" },
-                if cols.contains("cwd") { "cwd" } else { "NULL" },
-                if cols.contains("git_branch") { "git_branch" } else { "NULL" },
-                if cols.contains("model") { "model" } else { "NULL" },
-                if cols.contains("cli_version") { "cli_version" } else { "NULL" },
-                if cols.contains("rollout_path") { "rollout_path" } else { "NULL" },
-                if cols.contains("first_user_message") { "first_user_message" } else { "NULL" },
-                if cols.contains("created_at") { "created_at" } else { "NULL" },
-                if cols.contains("updated_at") { "updated_at" } else { "NULL" },
-                if cols.contains("archived") { "archived" } else { "0" },
-            ];
-            let sql = format!("SELECT {} FROM threads", sel.join(", "));
-            if let Ok(mut stmt) = db.conn.prepare(&sql)
-                && let Ok(mut rows) = stmt.query([])
-            {
-                while let Ok(Some(r)) = rows.next() {
-                    let Ok(id) = r.get::<_, String>(0) else {
-                        continue;
-                    };
-                    let title = sql_val_to_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
-                    let cwd = sql_val_to_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
-                    let git_branch =
-                        sql_val_to_opt_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
-                    let model = sql_val_to_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
-                    let cli_version =
-                        sql_val_to_opt_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
-                    let rollout_path =
-                        sql_val_to_opt_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
-                    let first_user_message =
-                        sql_val_to_opt_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
-                    let created_at =
-                        sql_val_to_ts(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
-                    let updated_at =
-                        sql_val_to_ts(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
-                    let archived = r.get::<_, i64>(10).unwrap_or(0) != 0;
-                    map.insert(
-                        id,
-                        CodexThreadMeta {
-                            title,
-                            cwd,
-                            git_branch,
-                            model,
-                            cli_version,
-                            rollout_path,
-                            first_user_message,
-                            created_at,
-                            updated_at,
-                            archived,
-                            parent_thread_id: None,
-                        },
-                    );
-                }
-            }
-        }
-        let edge_cols = sqlite_table_columns(&db.conn, "thread_spawn_edges");
-        if edge_cols.contains("parent_thread_id")
-            && edge_cols.contains("child_thread_id")
-            && let Ok(mut stmt) = db
-                .conn
-                .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
+fn load_single_codex_state_meta(db_path: &Path) -> HashMap<String, CodexThreadMeta> {
+    let mut map = HashMap::new();
+    let Ok(db) = ReadOnlySqlite::open(db_path) else {
+        return map;
+    };
+    let cols = sqlite_table_columns(&db.conn, "threads");
+    if cols.contains("id") {
+        let sel = [
+            "id",
+            if cols.contains("title") { "title" } else { "NULL" },
+            if cols.contains("cwd") { "cwd" } else { "NULL" },
+            if cols.contains("git_branch") { "git_branch" } else { "NULL" },
+            if cols.contains("model") { "model" } else { "NULL" },
+            if cols.contains("cli_version") { "cli_version" } else { "NULL" },
+            if cols.contains("rollout_path") { "rollout_path" } else { "NULL" },
+            if cols.contains("first_user_message") { "first_user_message" } else { "NULL" },
+            if cols.contains("created_at") { "created_at" } else { "NULL" },
+            if cols.contains("updated_at") { "updated_at" } else { "NULL" },
+            if cols.contains("archived") { "archived" } else { "0" },
+        ];
+        let sql = format!("SELECT {} FROM threads", sel.join(", "));
+        if let Ok(mut stmt) = db.conn.prepare(&sql)
             && let Ok(mut rows) = stmt.query([])
         {
             while let Ok(Some(r)) = rows.next() {
-                if let (Ok(parent), Ok(child)) = (r.get::<_, String>(0), r.get::<_, String>(1))
-                    && let Some(meta) = map.get_mut(&child)
-                {
-                    meta.parent_thread_id = Some(parent);
-                }
+                let Ok(id) = r.get::<_, String>(0) else {
+                    continue;
+                };
+                let title = sql_val_to_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
+                let cwd = sql_val_to_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
+                let git_branch =
+                    sql_val_to_opt_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+                let model = sql_val_to_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
+                let cli_version =
+                    sql_val_to_opt_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+                let rollout_path =
+                    sql_val_to_opt_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
+                let first_user_message =
+                    sql_val_to_opt_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
+                let created_at = sql_val_to_ts(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
+                let updated_at = sql_val_to_ts(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
+                let archived = r.get::<_, i64>(10).unwrap_or(0) != 0;
+                map.insert(
+                    id,
+                    CodexThreadMeta {
+                        title,
+                        cwd,
+                        git_branch,
+                        model,
+                        cli_version,
+                        rollout_path,
+                        first_user_message,
+                        created_at,
+                        updated_at,
+                        archived,
+                        parent_thread_id: None,
+                    },
+                );
             }
         }
+    }
+    let edge_cols = sqlite_table_columns(&db.conn, "thread_spawn_edges");
+    if edge_cols.contains("parent_thread_id")
+        && edge_cols.contains("child_thread_id")
+        && let Ok(mut stmt) = db
+            .conn
+            .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let (Ok(parent), Ok(child)) = (r.get::<_, String>(0), r.get::<_, String>(1))
+                && let Some(meta) = map.get_mut(&child)
+            {
+                meta.parent_thread_id = Some(parent);
+            }
+        }
+    }
+    map
+}
+
+fn load_codex_state_meta(codex_root: Option<&Path>) -> HashMap<String, CodexThreadMeta> {
+    let mut map = HashMap::new();
+    for db_path in list_codex_state_dbs(codex_root) {
+        map.extend(load_single_codex_state_meta(&db_path));
     }
     map
 }
@@ -1052,13 +1059,25 @@ fn parse_codex_state_db(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
     let codex_root = path.parent();
     let rollout_ids = collect_rollout_thread_ids(codex_root);
     let history_ids = collect_history_thread_ids(codex_root);
-    let state_meta = load_codex_state_meta(codex_root);
+    let state_meta = load_single_codex_state_meta(path);
+
+    let state_dbs = list_codex_state_dbs(codex_root);
+    let this_key = crate::manifest::manifest_key(path);
+    let mut newer_state_ids: HashSet<String> = HashSet::new();
+    if let Some(idx) = state_dbs
+        .iter()
+        .position(|p| crate::manifest::manifest_key(p) == this_key)
+    {
+        for newer_db in &state_dbs[idx + 1..] {
+            newer_state_ids.extend(load_single_codex_state_meta(newer_db).into_keys());
+        }
+    }
 
     let mut out = Emit::default();
     let mut ordered_ids: Vec<String> = state_meta.keys().cloned().collect();
     ordered_ids.sort();
     for tid in ordered_ids {
-        if rollout_ids.contains(&tid) || history_ids.contains(&tid) {
+        if rollout_ids.contains(&tid) || history_ids.contains(&tid) || newer_state_ids.contains(&tid) {
             continue;
         }
         let meta = &state_meta[&tid];
@@ -1157,8 +1176,13 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
         if cols.contains("source_updated_at") { "source_updated_at" } else { "NULL" },
         if cols.contains("missing_candidate") { "missing_candidate" } else { "1" },
     ];
+    let order_by = if cols.contains("source_created_at") {
+        "source_created_at, thread_id"
+    } else {
+        "thread_id"
+    };
     let sql = format!(
-        "SELECT {} FROM local_thread_catalog ORDER BY source_created_at, thread_id",
+        "SELECT {} FROM local_thread_catalog ORDER BY {order_by}",
         sel.join(", ")
     );
     let mut out = Emit::default();

@@ -365,7 +365,9 @@ impl ReadOnlySqlite {
                 let _ = std::fs::copy(&src_side, &dst_side);
             }
         }
-        let conn = Connection::open_with_flags(&dst, flags)
+        let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&dst, rw_flags)
+            .or_else(|_| Connection::open_with_flags(&dst, flags))
             .map_err(|e| std::io::Error::other(format!("opening sqlite {}: {e}", path.display())))?;
         let _ = conn.busy_timeout(Duration::from_millis(2_000));
         Ok(Self {
@@ -373,6 +375,109 @@ impl ReadOnlySqlite {
             conn,
         })
     }
+}
+
+/// Return `true` when `path` uses a SQLite database extension.
+#[must_use]
+pub fn is_sqlite_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
+}
+
+/// Companion files whose changes affect extraction freshness or mirror reconstruction of `path`.
+#[must_use]
+pub fn dependency_paths(agent: &str, path: &Path) -> Vec<PathBuf> {
+    let mut deps = Vec::new();
+    if is_sqlite_path(path) {
+        let base = path.as_os_str();
+        for suffix in ["-wal", "-shm"] {
+            let mut os = base.to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.is_file() {
+                deps.push(sidecar);
+            }
+        }
+        return deps;
+    }
+
+    let push_if_other = |deps: &mut Vec<PathBuf>, candidate: PathBuf| {
+        if candidate != path && candidate.is_file() {
+            deps.push(candidate);
+        }
+    };
+
+    match agent {
+        AGENT_DROID => {
+            push_if_other(&mut deps, path.with_extension("settings.json"));
+        }
+        AGENT_GROK => {
+            if let Some(parent) = path.parent() {
+                push_if_other(&mut deps, parent.join("summary.json"));
+                push_if_other(&mut deps, parent.join("prompt_context.json"));
+            }
+        }
+        AGENT_COPILOT => {
+            if let Some(parent) = path.parent() {
+                push_if_other(&mut deps, parent.join("workspace.yaml"));
+            }
+        }
+        _ => {}
+    }
+    sort_paths(&mut deps);
+    deps
+}
+
+/// Materialize a self-contained single-file SQLite snapshot of `src` at `dest`, merging any active WAL frames.
+pub fn materialize_sqlite_backup(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let tmp = TempDir::new()?;
+    let stage_out = tmp.path().join("snapshot_vacuum.sqlite");
+    let out_str = stage_out.to_string_lossy().into_owned();
+
+    // Try atomic live VACUUM INTO first so concurrent writers cannot produce a torn copy.
+    let live_ok = ReadOnlySqlite::open(src)
+        .ok()
+        .is_some_and(|ro| ro.conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file());
+
+    let vacuum_ok = if live_ok {
+        true
+    } else {
+        let base_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("source.sqlite");
+        let stage_in = tmp.path().join(base_name);
+        std::fs::copy(src, &stage_in)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut src_os = src.as_os_str().to_os_string();
+            src_os.push(suffix);
+            let src_side = PathBuf::from(src_os);
+            if src_side.is_file() {
+                let mut dst_os = stage_in.as_os_str().to_os_string();
+                dst_os.push(suffix);
+                let _ = std::fs::copy(&src_side, PathBuf::from(dst_os));
+            }
+        }
+        match Connection::open(&stage_in) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(Duration::from_millis(2_000));
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file()
+            }
+            Err(_) => false,
+        }
+    };
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if vacuum_ok {
+        std::fs::copy(&stage_out, dest)?;
+    } else {
+        std::fs::copy(src, dest)?;
+    }
+    Ok(())
 }
 
 /// Inspect existing column names on a SQLite table safely.

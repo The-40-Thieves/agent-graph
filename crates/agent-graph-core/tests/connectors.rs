@@ -439,3 +439,275 @@ fn test_extra_connectors_and_chat_exports_with_invariants() {
     let counts = load_full(&db, &emits, false).unwrap();
     assert_eq!(counts.sessions, 10);
 }
+
+#[test]
+fn test_sqlite_wal_freshness_and_mirror_backup() {
+    use agent_graph_core::adapters::AGENT_HERMES;
+    use agent_graph_core::manifest::{
+        FileEntry, MANIFEST_VERSION, Manifest, build_plan, manifest_key, stat_entry_for_agent,
+    };
+    use agent_graph_core::mirror::{GapState, capture_file, compute_gaps, materialize_snapshot, verify_all};
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new().unwrap();
+    let live_root = tmp.path().join("hermes_live");
+    let out_dir = tmp.path().join("archive_out");
+    std::fs::create_dir_all(&live_root).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db_path = live_root.join("state.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT, started_at REAL, ended_at REAL, message_count INTEGER);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+         INSERT INTO sessions VALUES ('h1', 'cli', 'gpt-5', 'Initial session', 1765000000.0, 1765000010.0, 1);
+         INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h1', 'user', 'First prompt', 1765000001.0);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+
+    let before_stat = stat_entry_for_agent(AGENT_HERMES, &db_path).unwrap();
+    capture_file(&out_dir, AGENT_HERMES, &db_path, &["hermes:h1".to_string()]).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        manifest_key(&db_path),
+        FileEntry {
+            agent: AGENT_HERMES.to_string(),
+            size: before_stat.0,
+            mtime_ns: before_stat.1,
+            sessions: vec!["hermes:h1".to_string()],
+            pruned: None,
+            pruned_at: None,
+        },
+    );
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: "redacted".to_string(),
+        schema_fingerprint: "fp".to_string(),
+        derivation_version: 1,
+        files,
+        ..Default::default()
+    };
+    let roots = BTreeMap::from([(AGENT_HERMES.to_string(), live_root.clone())]);
+
+    // Write a WAL-only commit while keeping the writer open (main state.db unchanged, state.db-wal updated).
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    conn.execute_batch(
+        "INSERT INTO sessions VALUES ('h2', 'cli', 'gpt-5', 'WAL only session', 1765000020.0, 1765000030.0, 1);
+         INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h2', 'user', 'WAL frame text', 1765000021.0);",
+    )
+    .unwrap();
+
+    let after_stat = stat_entry_for_agent(AGENT_HERMES, &db_path).unwrap();
+    assert_ne!(after_stat, before_stat, "WAL commit must advance stat_entry_for_agent");
+
+    let plan = build_plan(
+        &[AGENT_HERMES.to_string()],
+        &roots,
+        true,
+        true,
+        Some(&manifest),
+        "redacted",
+        "fp",
+        1,
+        None,
+    );
+    assert!(!plan.full, "expected incremental plan, got: {}", plan.reason);
+    assert_eq!(plan.unchanged, 0);
+    assert!(
+        plan.todo_paths.contains(&manifest_key(&db_path)),
+        "incremental build_plan must re-queue SQLite DB after WAL-only write"
+    );
+
+    let gaps = compute_gaps(&out_dir, &roots, Some(&manifest)).unwrap();
+    let item = gaps
+        .items
+        .iter()
+        .find(|i| i.source_key == manifest_key(&db_path))
+        .unwrap();
+    assert_eq!(item.state, GapState::SourceAhead);
+
+    // Re-capture while WAL is active (not yet checkpointed), verify mirror, delete live DB, and materialize cleanly.
+    let (snap2, _) = capture_file(
+        &out_dir,
+        AGENT_HERMES,
+        &db_path,
+        &["hermes:h1".to_string(), "hermes:h2".to_string()],
+    )
+    .unwrap();
+    let vr = verify_all(&out_dir).unwrap();
+    assert!(vr.failed.is_empty(), "verify failed: {:?}", vr.failed);
+    drop(conn);
+    std::fs::remove_dir_all(&live_root).unwrap();
+
+    let restored_db = tmp.path().join("restored").join("state.db");
+    materialize_snapshot(&out_dir, &snap2, &restored_db).unwrap();
+    let parsed = parse_agent_file(AGENT_HERMES, &restored_db, TextMode::TieredRedacted).unwrap();
+    let sids: HashSet<&str> = parsed.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert!(sids.contains("hermes:h1"), "missing h1 in restored DB: {sids:?}");
+    assert!(sids.contains("hermes:h2"), "missing WAL row h2 in restored DB: {sids:?}");
+}
+
+#[test]
+fn test_codex_multiple_state_dbs_and_catalog_without_source_created_at() {
+    use agent_graph_core::adapters::AGENT_CODEX;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("sqlite")).unwrap();
+
+    let db4 = Connection::open(root.join("state_4.sqlite")).unwrap();
+    db4.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER);
+         INSERT INTO threads VALUES ('t-shared', 'Old Title', 'E:/Projects/agent-graph', 1765000000, 1765000010, 0);
+         INSERT INTO threads VALUES ('t-old-only', 'Historic Thread', 'E:/Projects/agent-graph', 1764900000, 1764900010, 1);",
+    )
+    .unwrap();
+
+    let db5 = Connection::open(root.join("state_5.sqlite")).unwrap();
+    db5.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER);
+         INSERT INTO threads VALUES ('t-shared', 'New Title', 'E:/Projects/agent-graph', 1765000000, 1765000050, 0);",
+    )
+    .unwrap();
+
+    let cat = Connection::open(root.join("sqlite").join("codex.db")).unwrap();
+    cat.execute_batch(
+        "CREATE TABLE local_thread_catalog (thread_id TEXT PRIMARY KEY, display_title TEXT, cwd TEXT);
+         INSERT INTO local_thread_catalog VALUES ('t-cat', 'Catalog No Timestamp', 'E:/Projects/agent-graph');",
+    )
+    .unwrap();
+
+    let emits = extract_all(AGENT_CODEX, root);
+    let mut sessions = Vec::new();
+    for em in &emits {
+        sessions.extend(em.sessions.iter().cloned());
+    }
+    let sids: HashSet<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(sessions.len(), 3, "expected 3 unique sessions across state_4/state_5/catalog, got {sessions:?}");
+    assert_eq!(sids.len(), 3, "duplicate session_id emitted across Codex state DBs");
+    let shared = sessions
+        .iter()
+        .find(|s| s.session_id == "codex-state:t-shared")
+        .unwrap();
+    assert_eq!(shared.title.as_deref(), Some("New Title"));
+    assert!(sids.contains("codex-state:t-old-only"));
+    assert!(sids.contains("codex-catalog:t-cat"));
+
+    let duck = tmp.path().join("codex_multi.duckdb");
+    let counts = load_full(&duck, &emits, false).unwrap();
+    assert_eq!(counts.sessions, 3);
+}
+
+#[test]
+fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
+    use agent_graph_core::adapters::AGENT_DROID;
+    use agent_graph_core::manifest::{
+        FileEntry, MANIFEST_VERSION, Manifest, build_plan, manifest_key, stat_entry_for_agent,
+    };
+    use agent_graph_core::mirror::{
+        GapState, capture_file, compute_gaps, materialize_snapshot, verify_snapshot,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new().unwrap();
+    let live_root = tmp.path().join("droid_live").join("sessions").join("proj");
+    let out_dir = tmp.path().join("archive_out");
+    std::fs::create_dir_all(&live_root).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let jsonl = live_root.join("d-side.jsonl");
+    let settings = live_root.join("d-side.settings.json");
+    std::fs::write(
+        &jsonl,
+        concat!(
+            r#"{"type":"session_start","id":"d-side","cwd":"E:\\Projects\\agent-graph"}"#,
+            "\n",
+            r#"{"type":"message","id":"m1","timestamp":"2026-12-08T10:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Check sidecar"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"m2","timestamp":"2026-12-08T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &settings,
+        r#"{"model":"claude-sonnet-4","tokenUsage":{"inputTokens":100,"outputTokens":20}}"#,
+    )
+    .unwrap();
+
+    let before_stat = stat_entry_for_agent(AGENT_DROID, &jsonl).unwrap();
+    let (snap1, _) = capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
+    assert_eq!(snap1.sidecars.len(), 1);
+    assert_eq!(snap1.sidecars[0].rel_name, "d-side.settings.json");
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        manifest_key(&jsonl),
+        FileEntry {
+            agent: AGENT_DROID.to_string(),
+            size: before_stat.0,
+            mtime_ns: before_stat.1,
+            sessions: vec!["droid:d-side".to_string()],
+            pruned: None,
+            pruned_at: None,
+        },
+    );
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: "redacted".to_string(),
+        schema_fingerprint: "fp".to_string(),
+        derivation_version: 1,
+        files,
+        ..Default::default()
+    };
+    let root_base = tmp.path().join("droid_live");
+    let roots = BTreeMap::from([(AGENT_DROID.to_string(), root_base.clone())]);
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(
+        &settings,
+        r#"{"model":"claude-opus-4-6","tokenUsage":{"inputTokens":100,"outputTokens":999}}"#,
+    )
+    .unwrap();
+
+    let after_stat = stat_entry_for_agent(AGENT_DROID, &jsonl).unwrap();
+    assert_ne!(after_stat, before_stat);
+
+    let plan = build_plan(
+        &[AGENT_DROID.to_string()],
+        &roots,
+        true,
+        true,
+        Some(&manifest),
+        "redacted",
+        "fp",
+        1,
+        None,
+    );
+    assert!(!plan.full, "expected incremental plan, got: {}", plan.reason);
+    assert_eq!(plan.unchanged, 0);
+    assert!(plan.todo_paths.contains(&manifest_key(&jsonl)));
+
+    let gaps = compute_gaps(&out_dir, &roots, Some(&manifest)).unwrap();
+    let item = gaps
+        .items
+        .iter()
+        .find(|i| i.source_key == manifest_key(&jsonl))
+        .unwrap();
+    assert_eq!(item.state, GapState::SourceAhead);
+
+    let (snap2, _) = capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
+    verify_snapshot(&out_dir, &snap2).unwrap();
+    std::fs::remove_dir_all(&root_base).unwrap();
+
+    let restored_jsonl = tmp.path().join("restored").join("d-side.jsonl");
+    materialize_snapshot(&out_dir, &snap2, &restored_jsonl).unwrap();
+    let parsed = parse_agent_file(AGENT_DROID, &restored_jsonl, TextMode::TieredRedacted).unwrap();
+    assert_eq!(parsed.sessions[0].model.as_deref(), Some("claude-opus-4-6"));
+    let last_usage = parsed.steps.last().and_then(|s| s.usage.as_ref()).unwrap();
+    assert_eq!(last_usage.output_tokens, Some(999));
+}

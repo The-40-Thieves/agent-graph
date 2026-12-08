@@ -7,7 +7,7 @@ use agent_graph_core::host::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
-    load_manifest, manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
+    load_manifest, manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
@@ -544,7 +544,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let mut files_c = 0usize;
 
         for (idx, path) in files.iter().enumerate() {
-            let fresh = stat_entry(path);
+            let fresh = stat_entry_for_agent(agent, path);
             let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
                 Ok(mut emit) => {
