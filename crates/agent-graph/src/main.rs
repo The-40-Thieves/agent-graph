@@ -6,8 +6,8 @@ use agent_graph_core::host::{
     SessionFilter, Store,
 };
 use agent_graph_core::manifest::{
-    FileEntry, Manifest, Plan, build_plan, default_agents, history_at_risk, load_manifest,
-    manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
+    FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
+    load_manifest, manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
@@ -251,6 +251,8 @@ struct SessionsJsonArgs {
     #[arg(long)]
     out: Option<PathBuf>,
     #[arg(long)]
+    project_prefix: Option<String>,
+    #[arg(long)]
     agent: Option<String>,
     #[arg(long)]
     include_subagents: bool,
@@ -415,9 +417,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     };
     let roots = parse_roots(&args.roots)?;
     let fingerprint = current_fingerprint(args.schema_v1);
+    let prov_fp = prov_cfg.fingerprint(&local_source_id);
     let prior_manifest = load_manifest(&manifest_path);
 
-    let plan: Plan = build_plan(
+    let plan: Plan = build_plan_with_provenance(
         &agents,
         &roots,
         args.incremental,
@@ -426,6 +429,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         text_mode.as_manifest_str(),
         &fingerprint,
         DERIVATION_VERSION,
+        Some(&prov_fp),
         args.limit,
     );
 
@@ -482,6 +486,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             text_mode: text_mode.as_manifest_str().to_string(),
             schema_fingerprint: fingerprint,
             derivation_version: DERIVATION_VERSION,
+            provenance_fingerprint: Some(prov_fp),
             built_at: now.clone(),
             files: merge_files(&prior_files, &BTreeMap::new(), &plan, &now),
         };
@@ -677,6 +682,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         text_mode: text_mode.as_manifest_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
+        provenance_fingerprint: Some(prov_fp),
         built_at: now,
         files: next_files,
     };
@@ -778,6 +784,11 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
                 mark_pruned_flags(&db_path, &pruned_sessions, &[])?;
                 let fp = current_fingerprint(false);
                 m.schema_fingerprint = fp.clone();
+                if m.provenance_fingerprint.is_none()
+                    && let Ok((cfg, src_id)) = load_provenance_and_source(parent, None, None)
+                {
+                    m.provenance_fingerprint = Some(cfg.fingerprint(&src_id));
+                }
                 m.built_at = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
                 write_manifest(&manifest_path, &m)?;
                 println!(
@@ -935,11 +946,13 @@ fn run_extract_from_archive(
         return Ok(ExitCode::from(3));
     }
     let counts = loader.finish()?;
+    let prov_fp = prov_cfg.fingerprint(local_source_id);
     let next_manifest = Manifest {
         version: 1,
         text_mode: text_mode.as_manifest_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
+        provenance_fingerprint: Some(prov_fp),
         built_at: now,
         files: next_files,
     };
@@ -1292,7 +1305,7 @@ fn run_sessions_json(args: SessionsJsonArgs) -> anyhow::Result<ExitCode> {
     let db_path = out_dir.join("agentgraph.duckdb");
     let store = LocalDuckDbStore::new(db_path);
     let sessions = store.list_sessions(&SessionFilter {
-        project_prefix: None,
+        project_prefix: args.project_prefix,
         agent: args.agent,
         source_id: None,
         include_subagents: args.include_subagents,

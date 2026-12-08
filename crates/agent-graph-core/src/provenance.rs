@@ -11,6 +11,7 @@ use anyhow::{Context, bail};
 use chrono::NaiveDateTime;
 use duckdb::{AccessMode, Config, Connection, types::Value as DuckValue};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,6 +64,21 @@ impl ProvenanceConfig {
             .with_context(|| format!("reading provenance config {}", path.display()))?;
         serde_json::from_str(&text)
             .with_context(|| format!("parsing provenance config {}", path.display()))
+    }
+
+    /// Deterministic fingerprint of `(local_source_id, path_mappings, worktree_mappings)`
+    /// used to invalidate incremental plans when provenance settings change.
+    #[must_use]
+    pub fn fingerprint(&self, local_source_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        let payload = serde_json::json!({
+            "local_source_id": local_source_id,
+            "path_mappings": &self.path_mappings,
+            "worktree_mappings": &self.worktree_mappings,
+        });
+        let s = crate::model::py_json_dumps(&payload);
+        hasher.update(s.as_bytes());
+        format!("{:x}", hasher.finalize()).chars().take(16).collect()
     }
 
     /// Map a raw path using longest-prefix `path_mappings` for `(source_id, agent)`.
@@ -338,19 +354,77 @@ pub fn apply_provenance(
     source_id: &str,
     source_kind: &str,
 ) {
+    apply_provenance_impl(emit, cfg, source_id, source_kind, false);
+}
+
+/// Apply provenance tags when pulling from an upstream/aggregated DB: preserve any
+/// existing canonical non-local `source_id` already present on rows from third-party machines
+/// while stamping legacy/local rows with `pull_source_id`.
+pub fn apply_provenance_for_pull(
+    emit: &mut Emit,
+    cfg: &ProvenanceConfig,
+    pull_source_id: &str,
+) {
+    apply_provenance_impl(emit, cfg, pull_source_id, "remote", true);
+}
+
+fn apply_provenance_impl(
+    emit: &mut Emit,
+    cfg: &ProvenanceConfig,
+    default_source_id: &str,
+    default_source_kind: &str,
+    preserve_existing_source: bool,
+) {
     let mut agent_by_session: BTreeMap<String, String> = BTreeMap::new();
+    let mut source_by_session: BTreeMap<String, String> = BTreeMap::new();
     for s in &mut emit.sessions {
-        s.source_id = Some(source_id.to_string());
-        s.source_kind = Some(source_kind.to_string());
+        let keep_existing = preserve_existing_source
+            && s.source_id
+                .as_deref()
+                .is_some_and(|orig| !orig.is_empty() && orig != "local" && orig != default_source_id);
+
+        let eff_source_id = if keep_existing {
+            s.source_id.clone().unwrap_or_else(|| default_source_id.to_string())
+        } else {
+            default_source_id.to_string()
+        };
+        s.source_id = Some(eff_source_id.clone());
+        if !keep_existing || s.source_kind.as_deref().is_none_or(str::is_empty) {
+            s.source_kind = Some(default_source_kind.to_string());
+        }
         if s.workspace_original.is_none() {
             s.workspace_original = s.project.clone();
         }
-        if let Some(ref proj) = s.project {
-            let mapped = cfg.resolve_logical_path(source_id, Some(&s.agent), proj);
+        if keep_existing {
+            // Re-resolve from workspace_original if our local config has a rule for the
+            // original machine; otherwise preserve already-mapped logical coordinates.
+            if let Some(ref orig_ws) = s.workspace_original {
+                let mapped_from_orig =
+                    cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), orig_ws);
+                let orig_norm =
+                    normalize_path(Some(orig_ws)).unwrap_or_else(|| orig_ws.trim().to_string());
+                if mapped_from_orig != orig_norm {
+                    s.project_key = Some(path_key(&mapped_from_orig));
+                    s.project = Some(mapped_from_orig);
+                } else if let Some(ref cur_proj) = s.project {
+                    let mapped_cur =
+                        cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), cur_proj);
+                    s.project_key = Some(path_key(&mapped_cur));
+                    s.project = Some(mapped_cur);
+                }
+            } else if let Some(ref cur_proj) = s.project {
+                let mapped_cur =
+                    cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), cur_proj);
+                s.project_key = Some(path_key(&mapped_cur));
+                s.project = Some(mapped_cur);
+            }
+        } else if let Some(ref proj) = s.project {
+            let mapped = cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), proj);
             s.project_key = Some(path_key(&mapped));
             s.project = Some(mapped);
         }
         agent_by_session.insert(s.session_id.clone(), s.agent.clone());
+        source_by_session.insert(s.session_id.clone(), eff_source_id);
     }
 
     for ft in &mut emit.file_touches {
@@ -359,7 +433,11 @@ pub fn apply_provenance(
         } else {
             Some(ft.agent.as_str())
         };
-        let mapped = cfg.resolve_logical_path(source_id, agent, &ft.path);
+        let eff_source = source_by_session
+            .get(&ft.session_id)
+            .map(String::as_str)
+            .unwrap_or(default_source_id);
+        let mapped = cfg.resolve_logical_path(eff_source, agent, &ft.path);
         ft.path_key = path_key(&mapped);
         ft.path = mapped;
     }
@@ -656,7 +734,7 @@ pub fn sync_pull_additive(
         .file_touches
         .retain(|ft| accept_ids.contains(&ft.session_id));
 
-    apply_provenance(&mut remote_emit, cfg, source_id, "remote");
+    apply_provenance_for_pull(&mut remote_emit, cfg, source_id);
 
     let steps_added = remote_emit.steps.len();
     let file_touches_added = remote_emit.file_touches.len();
@@ -872,6 +950,10 @@ impl RemoteQueryClient for SshRemoteClient {
             "--offset".to_string(),
             filter.offset.to_string(),
         ];
+        if let Some(ref prefix) = filter.project_prefix {
+            remote_args.push("--project-prefix".to_string());
+            remote_args.push(prefix.clone());
+        }
         if let Some(ref agent) = filter.agent {
             remote_args.push("--agent".to_string());
             remote_args.push(agent.clone());
@@ -993,6 +1075,20 @@ pub fn federated_file_history(
     Ok(FederatedFileHistoryResult { touches, warnings })
 }
 
+fn project_matches_prefix(project: Option<&str>, prefix: &str) -> bool {
+    let Some(proj) = project else {
+        return false;
+    };
+    let Some(p_norm) = normalize_path(Some(prefix)) else {
+        return false;
+    };
+    let Some(c_norm) = normalize_path(Some(proj)) else {
+        return false;
+    };
+    let case_insensitive = looks_windows_drive_path(&p_norm) || looks_windows_drive_path(&c_norm);
+    match_prefix(&p_norm, &c_norm, case_insensitive).is_some()
+}
+
 /// Merge local `list_sessions` with remote fallbacks via `client`, returning partial results
 /// plus warnings when a remote machine is unavailable.
 pub fn federated_list_sessions(
@@ -1002,9 +1098,30 @@ pub fn federated_list_sessions(
     client: &dyn RemoteQueryClient,
     filter: &SessionFilter,
 ) -> anyhow::Result<FederatedSessionsResult> {
-    let mut sessions = local_store.list_sessions(filter)?;
+    let window_end = filter.offset.saturating_add(filter.limit);
+    let local_filter = SessionFilter {
+        limit: window_end,
+        offset: 0,
+        ..filter.clone()
+    };
+    let mut sessions = local_store.list_sessions(&local_filter)?;
     let mut seen_ids: BTreeSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
     let mut warnings = Vec::new();
+
+    // When `project_prefix` is requested, pull un-prefixed candidate sessions from remotes and
+    // apply the prefix predicate *after* cross-machine logical-path and worktree mapping so both
+    // matching remote worktrees are discovered and unrelated projects never pass through.
+    let remote_limit = if filter.project_prefix.is_some() {
+        window_end.saturating_mul(20).max(2000)
+    } else {
+        window_end
+    };
+    let remote_filter = SessionFilter {
+        project_prefix: None,
+        limit: remote_limit,
+        offset: 0,
+        ..filter.clone()
+    };
 
     for remote in remotes {
         if let Some(ref wanted_src) = filter.source_id
@@ -1012,24 +1129,30 @@ pub fn federated_list_sessions(
         {
             continue;
         }
-        match client.query_sessions(remote, filter) {
+        match client.query_sessions(remote, &remote_filter) {
             Ok(remote_sessions) => {
                 for mut s in remote_sessions {
-                    if s.source_id.is_none() {
-                        s.source_id = Some(remote.source_id.clone());
-                    }
-                    if s.source_kind.is_none() {
+                    let eff_source = s
+                        .source_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty() && *id != "local")
+                        .unwrap_or(&remote.source_id)
+                        .to_string();
+                    s.source_id = Some(eff_source.clone());
+                    if s.source_kind.as_deref().is_none_or(str::is_empty) {
                         s.source_kind = Some("remote".to_string());
                     }
                     if s.workspace_original.is_none() {
                         s.workspace_original = s.project.clone();
                     }
                     if let Some(ref proj) = s.project {
-                        s.project = Some(cfg.resolve_logical_path(
-                            &remote.source_id,
-                            Some(&s.agent),
-                            proj,
-                        ));
+                        let mapped = cfg.resolve_logical_path(&eff_source, Some(&s.agent), proj);
+                        s.project = Some(mapped);
+                    }
+                    if let Some(ref wanted_prefix) = filter.project_prefix
+                        && !project_matches_prefix(s.project.as_deref(), wanted_prefix)
+                    {
+                        continue;
                     }
                     if seen_ids.insert(s.session_id.clone()) {
                         sessions.push(s);
@@ -1053,7 +1176,11 @@ pub fn federated_list_sessions(
             .cmp(&a.ended_at.as_deref().or(a.started_at.as_deref()))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    sessions.truncate(filter.limit);
+    let sessions = sessions
+        .into_iter()
+        .skip(filter.offset)
+        .take(filter.limit)
+        .collect();
 
     Ok(FederatedSessionsResult { sessions, warnings })
 }

@@ -469,6 +469,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
         derivation_version: DERIVATION_VERSION,
         built_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
         files: BTreeMap::new(),
+        ..Default::default()
     };
     write_manifest(&out_dir.join("manifest.json"), &manifest).unwrap();
 

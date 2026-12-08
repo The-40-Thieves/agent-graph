@@ -131,6 +131,7 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
             derivation_version: DERIVATION_VERSION,
             built_at: "2026-12-08T00:00:00Z".to_string(),
             files: files1,
+            ..Default::default()
         },
     )
     .unwrap();

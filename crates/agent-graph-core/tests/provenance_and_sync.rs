@@ -1,7 +1,8 @@
 use agent_graph_core::host::{
     ConfigRootRegistry, FileHistoryQuery, FileTouchRecord, HostContext, LocalDuckDbStore,
-    RegisteredRoot, SessionFilter, SessionSummaryRecord,
+    RegisteredRoot, SessionFilter, SessionSummaryRecord, Store,
 };
+use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, build_plan_with_provenance, manifest_key};
 use agent_graph_core::mcp_service::{
     AnalyticsRequest, FileHistoryRequest, ListSessionsRequest, McpService, SearchRequest,
 };
@@ -9,7 +10,8 @@ use agent_graph_core::model::{FileTouchRow, SessionRow, StepRow, TokenUsage, Too
 use agent_graph_core::paths::path_key;
 use agent_graph_core::provenance::{
     PathMappingRule, ProvenanceConfig, RemoteMachineSpec, RemoteQueryClient, WorktreeMappingRule,
-    apply_provenance, federated_file_history, read_source_stats, sync_pull_additive,
+    apply_provenance, federated_file_history, federated_list_sessions, read_source_stats,
+    sync_pull_additive,
 };
 use agent_graph_core::store::{
     delete_sessions, has_provenance_columns, load_full, migrate_in_place, read_counts,
@@ -724,4 +726,380 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
     assert_eq!(res.warnings.len(), 1);
     assert_eq!(res.warnings[0].source_id, "offline-box");
     assert_eq!(res.warnings[0].status, "unreachable");
+}
+
+#[test]
+fn test_multi_hop_pull_preserves_original_canonical_source_id() {
+    let tmp = TempDir::new().unwrap();
+    let db_b = tmp.path().join("hub-b.duckdb");
+    let db_a = tmp.path().join("dest-a.duckdb");
+    let t1 = ts(2026, 12, 8, 8);
+
+    // Hub B contains:
+    // - sess-c already pulled from machine-c (`source_id = "mac-c"`)
+    // - sess-b extracted locally on B (`source_id = "local"` or untagged)
+    let emit_b = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "sess-c".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: "c.jsonl".to_string(),
+                title: Some("From Mac C".to_string()),
+                started_at: Some(t1),
+                ended_at: Some(t1),
+                project: Some("/Volumes/hub/app".to_string()),
+                project_key: Some("/volumes/hub/app".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("mac-c".to_string()),
+                source_kind: Some("remote".to_string()),
+                workspace_original: Some("/Users/mac/src/app".to_string()),
+            },
+            SessionRow {
+                session_id: "sess-b".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: "b.jsonl".to_string(),
+                title: Some("From Hub B".to_string()),
+                started_at: Some(t1),
+                ended_at: Some(t1),
+                project: Some("/home/ubuntu/src/app".to_string()),
+                project_key: Some("/home/ubuntu/src/app".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: Some("/home/ubuntu/src/app".to_string()),
+            },
+        ],
+        steps: vec![
+            StepRow {
+                step_id: "c-st-1".to_string(),
+                session_id: "sess-c".to_string(),
+                agent: "claude".to_string(),
+                seq: 1,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "user".to_string(),
+                kind: "user_message".to_string(),
+                ts: Some(t1),
+                text_len: 5,
+                text: Some("hello".to_string()),
+                usage: None,
+            },
+            StepRow {
+                step_id: "b-st-1".to_string(),
+                session_id: "sess-b".to_string(),
+                agent: "codex".to_string(),
+                seq: 1,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "user".to_string(),
+                kind: "user_message".to_string(),
+                ts: Some(t1),
+                text_len: 5,
+                text: Some("world".to_string()),
+                usage: None,
+            },
+        ],
+        file_touches: vec![FileTouchRow {
+            call_id: None,
+            step_id: Some("c-st-1".to_string()),
+            session_id: "sess-c".to_string(),
+            agent: "claude".to_string(),
+            path: "/Users/mac/src/app/lib.rs".to_string(),
+            path_key: "/users/mac/src/app/lib.rs".to_string(),
+            op: "edit".to_string(),
+            collection_method: "tool_arg".to_string(),
+            fidelity: "observed".to_string(),
+            ts: Some(t1),
+        }],
+        ..Default::default()
+    };
+    load_full(&db_b, &[emit_b], false).unwrap();
+
+    // Destination A pulls from hub-b with mac-c rule distinct from hub-b rule.
+    let cfg = ProvenanceConfig {
+        local_source_id: Some("pc-a".to_string()),
+        path_mappings: vec![
+            PathMappingRule {
+                source_id: "mac-c".to_string(),
+                agent: None,
+                from_prefix: "/Users/mac/src".to_string(),
+                to_prefix: "E:/Projects".to_string(),
+            },
+            PathMappingRule {
+                source_id: "hub-b".to_string(),
+                agent: None,
+                from_prefix: "/home/ubuntu/src".to_string(),
+                to_prefix: "E:/HubMapped".to_string(),
+            },
+        ],
+        worktree_mappings: Vec::new(),
+        remotes: Vec::new(),
+    };
+
+    let rep = sync_pull_additive(&db_a, &db_b, &cfg, "hub-b", false).unwrap();
+    assert_eq!(rep.sessions_added, 2);
+
+    let store_a = LocalDuckDbStore::new(db_a);
+    let sess_c = store_a.get_session("sess-c").unwrap().unwrap();
+    assert_eq!(sess_c.source_id.as_deref(), Some("mac-c"));
+    assert_eq!(sess_c.project.as_deref(), Some("E:/Projects/app"));
+    assert_eq!(
+        sess_c.workspace_original.as_deref(),
+        Some("/Users/mac/src/app")
+    );
+
+    let sess_b = store_a.get_session("sess-b").unwrap().unwrap();
+    assert_eq!(sess_b.source_id.as_deref(), Some("hub-b"));
+    assert_eq!(sess_b.project.as_deref(), Some("E:/HubMapped/app"));
+}
+
+struct SessionFilteringMockClient;
+
+impl RemoteQueryClient for SessionFilteringMockClient {
+    fn query_file_history(
+        &self,
+        _remote: &RemoteMachineSpec,
+        _path: &str,
+        _observed_only: bool,
+        _limit: usize,
+    ) -> anyhow::Result<Vec<FileTouchRecord>> {
+        Ok(Vec::new())
+    }
+
+    fn query_sessions(
+        &self,
+        remote: &RemoteMachineSpec,
+        filter: &SessionFilter,
+    ) -> anyhow::Result<Vec<SessionSummaryRecord>> {
+        // Return an unrelated newer session plus a matching session even when `project_prefix`
+        // would not match raw remote coordinates prior to mapping.
+        assert!(filter.project_prefix.is_none());
+        Ok(vec![
+            SessionSummaryRecord {
+                session_id: "rem-unrelated-newer".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: "/home/ubuntu/.claude/u1.jsonl".to_string(),
+                title: Some("Other repo".to_string()),
+                started_at: Some("2026-12-08T12:00:00+00:00".to_string()),
+                ended_at: Some("2026-12-08T12:00:00+00:00".to_string()),
+                project: Some("/home/ubuntu/projects/unrelated".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 2,
+                n_tool_calls: 0,
+                source_pruned: false,
+                source_id: Some(remote.source_id.clone()),
+                source_kind: Some("remote".to_string()),
+                workspace_original: Some("/home/ubuntu/projects/unrelated".to_string()),
+            },
+            SessionSummaryRecord {
+                session_id: "rem-matching-app".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: "/home/ubuntu/.codex/d1.jsonl".to_string(),
+                title: Some("Target repo".to_string()),
+                started_at: Some("2026-12-08T11:00:00+00:00".to_string()),
+                ended_at: Some("2026-12-08T11:00:00+00:00".to_string()),
+                project: Some("/home/ubuntu/projects/demo".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 3,
+                n_tool_calls: 1,
+                source_pruned: false,
+                source_id: Some(remote.source_id.clone()),
+                source_kind: Some("remote".to_string()),
+                workspace_original: Some("/home/ubuntu/projects/demo".to_string()),
+            },
+        ])
+    }
+}
+
+#[test]
+fn test_federated_list_sessions_enforces_project_prefix_post_mapping() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("local.duckdb");
+    let t_loc = ts(2026, 12, 8, 9);
+    let local_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "loc-demo".to_string(),
+            thread_id: None,
+            agent: "claude".to_string(),
+            source_path: "l.jsonl".to_string(),
+            title: None,
+            started_at: Some(t_loc),
+            ended_at: Some(t_loc),
+            project: Some("E:/Projects/demo".to_string()),
+            project_key: Some("e:/projects/demo".to_string()),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("pc-desktop".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: Some("E:/Projects/demo".to_string()),
+        }],
+        ..Default::default()
+    };
+    load_full(&db_path, &[local_emit], false).unwrap();
+
+    let cfg = ProvenanceConfig {
+        local_source_id: Some("pc-desktop".to_string()),
+        path_mappings: vec![PathMappingRule {
+            source_id: "cave-oci".to_string(),
+            agent: None,
+            from_prefix: "/home/ubuntu/projects".to_string(),
+            to_prefix: "E:/Projects".to_string(),
+        }],
+        worktree_mappings: Vec::new(),
+        remotes: vec![RemoteMachineSpec {
+            source_id: "cave-oci".to_string(),
+            ssh_target: "ubuntu@cave".to_string(),
+            remote_out_dir: "/home/ubuntu/.agent-graph".to_string(),
+            remote_bin: None,
+        }],
+    };
+    let store = LocalDuckDbStore::new(db_path);
+    let res = federated_list_sessions(
+        &store,
+        &cfg,
+        &cfg.remotes,
+        &SessionFilteringMockClient,
+        &SessionFilter {
+            project_prefix: Some("E:/Projects/demo".to_string()),
+            agent: None,
+            source_id: None,
+            include_subagents: false,
+            include_pruned: false,
+            limit: 10,
+            offset: 0,
+        },
+    )
+    .unwrap();
+
+    let ids: Vec<&str> = res.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["rem-matching-app", "loc-demo"]);
+    assert_eq!(res.sessions[0].project.as_deref(), Some("E:/Projects/demo"));
+}
+
+#[test]
+fn test_incremental_plan_invalidates_when_provenance_settings_change() {
+    let tmp = TempDir::new().unwrap();
+    let claude_root = tmp.path().join("claude_code");
+    let proj_dir = claude_root.join("projects/proj-a");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let file = proj_dir.join("s1.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+
+    let mut roots = std::collections::BTreeMap::new();
+    roots.insert("claude_code".to_string(), claude_root);
+    let agents = vec!["claude_code".to_string()];
+
+    let cfg1 = ProvenanceConfig {
+        local_source_id: Some("laptop-1".to_string()),
+        ..Default::default()
+    };
+    let fp1 = cfg1.fingerprint("laptop-1");
+
+    let mut files = std::collections::BTreeMap::new();
+    let meta = std::fs::metadata(&file).unwrap();
+    files.insert(
+        manifest_key(&file),
+        agent_graph_core::manifest::FileEntry {
+            agent: "claude".to_string(),
+            size: meta.len(),
+            mtime_ns: 0,
+            sessions: vec!["s1".to_string()],
+            pruned: None,
+            pruned_at: None,
+        },
+    );
+    let mut man = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: "redacted".to_string(),
+        schema_fingerprint: "fp1".to_string(),
+        derivation_version: 2,
+        provenance_fingerprint: Some(fp1.clone()),
+        built_at: "2026-12-08T00:00:00Z".to_string(),
+        files,
+    };
+
+    // Matching provenance fingerprint keeps incremental plan (no full rebuild triggered for provenance).
+    let same_plan = build_plan_with_provenance(
+        &agents,
+        &roots,
+        true,
+        true,
+        Some(&man),
+        "redacted",
+        "fp1",
+        2,
+        Some(&fp1),
+        None,
+    );
+    assert!(!same_plan.full);
+
+    // Changing --source-id or path_mappings triggers full rebuild with explicit provenance reason.
+    man.files.get_mut(&manifest_key(&file)).unwrap().mtime_ns =
+        agent_graph_core::manifest::stat_entry(&file).unwrap().1;
+    let same_after_mtime = build_plan_with_provenance(
+        &agents,
+        &roots,
+        true,
+        true,
+        Some(&man),
+        "redacted",
+        "fp1",
+        2,
+        Some(&fp1),
+        None,
+    );
+    assert!(!same_after_mtime.full);
+    assert_eq!(same_after_mtime.unchanged, 1);
+
+    let cfg2 = ProvenanceConfig {
+        local_source_id: Some("desktop-renamed".to_string()),
+        ..Default::default()
+    };
+    let fp2 = cfg2.fingerprint("desktop-renamed");
+    let invalidated_plan = build_plan_with_provenance(
+        &agents,
+        &roots,
+        true,
+        true,
+        Some(&man),
+        "redacted",
+        "fp1",
+        2,
+        Some(&fp2),
+        None,
+    );
+    assert!(invalidated_plan.full);
+    assert_eq!(invalidated_plan.reason, "provenance settings changed");
 }
