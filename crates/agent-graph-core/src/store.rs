@@ -1,0 +1,826 @@
+//! DuckDB 2.0 storage layer: schema definitions, bulk/incremental Appender loads,
+//! key-uniqueness invariants, in-place v1 -> v2 migration, and summary reporting.
+
+use crate::manifest::schema_fingerprint;
+use crate::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
+use anyhow::{Context, bail};
+use chrono::NaiveDateTime;
+use duckdb::types::{TimeUnit, Value as DuckValue};
+use duckdb::{AccessMode, Config, Connection, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub const TABLES: [&str; 4] = ["sessions", "steps", "tool_calls", "file_touches"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCounts {
+    pub sessions: i64,
+    pub steps: i64,
+    pub tool_calls: i64,
+    pub file_touches: i64,
+}
+
+impl TableCounts {
+    #[must_use]
+    pub fn as_map(&self) -> BTreeMap<&'static str, i64> {
+        BTreeMap::from([
+            ("sessions", self.sessions),
+            ("steps", self.steps),
+            ("tool_calls", self.tool_calls),
+            ("file_touches", self.file_touches),
+        ])
+    }
+}
+
+fn ts_value(ts: Option<NaiveDateTime>) -> DuckValue {
+    match ts {
+        Some(dt) => DuckValue::Timestamp(TimeUnit::Microsecond, dt.and_utc().timestamp_micros()),
+        None => DuckValue::Null,
+    }
+}
+
+fn opt_str_value(s: Option<&str>) -> DuckValue {
+    match s {
+        Some(v) => DuckValue::Text(v.to_string()),
+        None => DuckValue::Null,
+    }
+}
+
+fn opt_i64_value(v: Option<i64>) -> DuckValue {
+    match v {
+        Some(n) => DuckValue::BigInt(n),
+        None => DuckValue::Null,
+    }
+}
+
+fn opt_bool_value(v: Option<bool>) -> DuckValue {
+    match v {
+        Some(b) => DuckValue::Boolean(b),
+        None => DuckValue::Null,
+    }
+}
+
+/// Column map matching Python's `_COLUMNS` (for `schema_v1 = true`) or the extended v2 layout.
+#[must_use]
+pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
+    let mut sessions = BTreeMap::from([
+        ("session_id", "VARCHAR"),
+        ("thread_id", "VARCHAR"),
+        ("agent", "VARCHAR"),
+        ("source_path", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("started_at", "VARCHAR"),
+        ("ended_at", "VARCHAR"),
+        ("project", "VARCHAR"),
+        ("project_key", "VARCHAR"),
+        ("git_branch", "VARCHAR"),
+        ("model", "VARCHAR"),
+        ("parent_session_id", "VARCHAR"),
+        ("is_subagent", "BOOLEAN"),
+        ("n_steps", "BIGINT"),
+        ("n_tool_calls", "BIGINT"),
+        ("cli_version", "VARCHAR"),
+    ]);
+    if !schema_v1 {
+        sessions.insert("source_pruned", "BOOLEAN");
+    }
+
+    let mut steps = BTreeMap::from([
+        ("step_id", "VARCHAR"),
+        ("session_id", "VARCHAR"),
+        ("agent", "VARCHAR"),
+        ("seq", "BIGINT"),
+        ("prev_step_id", "VARCHAR"),
+        ("native_id", "VARCHAR"),
+        ("replay", "BOOLEAN"),
+        ("role", "VARCHAR"),
+        ("kind", "VARCHAR"),
+        ("ts", "VARCHAR"),
+        ("text_len", "BIGINT"),
+        ("text", "VARCHAR"),
+    ]);
+    if !schema_v1 {
+        steps.insert("input_tokens", "BIGINT");
+        steps.insert("output_tokens", "BIGINT");
+        steps.insert("cache_write_tokens", "BIGINT");
+        steps.insert("cache_read_tokens", "BIGINT");
+    }
+
+    let tool_calls = BTreeMap::from([
+        ("call_id", "VARCHAR"),
+        ("native_call_id", "VARCHAR"),
+        ("step_id", "VARCHAR"),
+        ("session_id", "VARCHAR"),
+        ("agent", "VARCHAR"),
+        ("tool_class", "VARCHAR"),
+        ("raw_tool", "VARCHAR"),
+        ("ts", "VARCHAR"),
+        ("ok", "BOOLEAN"),
+        ("nested", "BOOLEAN"),
+        ("arg_digest", "VARCHAR"),
+        ("arg_preview", "VARCHAR"),
+    ]);
+
+    let file_touches = BTreeMap::from([
+        ("call_id", "VARCHAR"),
+        ("step_id", "VARCHAR"),
+        ("session_id", "VARCHAR"),
+        ("agent", "VARCHAR"),
+        ("path", "VARCHAR"),
+        ("path_key", "VARCHAR"),
+        ("op", "VARCHAR"),
+        ("collection_method", "VARCHAR"),
+        ("fidelity", "VARCHAR"),
+        ("ts", "VARCHAR"),
+    ]);
+
+    BTreeMap::from([
+        ("sessions", sessions),
+        ("steps", steps),
+        ("tool_calls", tool_calls),
+        ("file_touches", file_touches),
+    ])
+}
+
+/// Fingerprint for the active schema mode.
+#[must_use]
+pub fn current_fingerprint(schema_v1: bool) -> String {
+    schema_fingerprint(&schema_columns(schema_v1))
+}
+
+fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
+    let sessions_extra = if schema_v1 {
+        ""
+    } else {
+        ",\n            source_pruned BOOLEAN DEFAULT FALSE"
+    };
+    let steps_extra = if schema_v1 {
+        ""
+    } else {
+        ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT"
+    };
+
+    let sql = format!(
+        r"
+        CREATE TABLE sessions (
+            session_id VARCHAR,
+            thread_id VARCHAR,
+            agent VARCHAR,
+            source_path VARCHAR,
+            title VARCHAR,
+            started_at TIMESTAMP,
+            ended_at TIMESTAMP,
+            project VARCHAR,
+            project_key VARCHAR,
+            git_branch VARCHAR,
+            model VARCHAR,
+            parent_session_id VARCHAR,
+            is_subagent BOOLEAN,
+            n_steps BIGINT,
+            n_tool_calls BIGINT,
+            cli_version VARCHAR{sessions_extra}
+        );
+        CREATE TABLE steps (
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            seq BIGINT,
+            prev_step_id VARCHAR,
+            native_id VARCHAR,
+            replay BOOLEAN,
+            role VARCHAR,
+            kind VARCHAR,
+            ts TIMESTAMP,
+            text_len BIGINT,
+            text VARCHAR{steps_extra}
+        );
+        CREATE TABLE tool_calls (
+            call_id VARCHAR,
+            native_call_id VARCHAR,
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            tool_class VARCHAR,
+            raw_tool VARCHAR,
+            ts TIMESTAMP,
+            ok BOOLEAN,
+            nested BOOLEAN,
+            arg_digest VARCHAR,
+            arg_preview VARCHAR
+        );
+        CREATE TABLE file_touches (
+            call_id VARCHAR,
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            path VARCHAR,
+            path_key VARCHAR,
+            op VARCHAR,
+            collection_method VARCHAR,
+            fidelity VARCHAR,
+            ts TIMESTAMP
+        );
+        "
+    );
+    con.execute_batch(&sql)?;
+    Ok(())
+}
+
+fn create_indexes_and_views(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
+    let pruned_col = if schema_v1 {
+        ""
+    } else {
+        ", s.source_pruned"
+    };
+    let sql = format!(
+        r"
+        CREATE INDEX IF NOT EXISTS idx_steps_session ON steps(session_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
+        CREATE INDEX IF NOT EXISTS idx_steps_prev ON steps(prev_step_id);
+        CREATE INDEX IF NOT EXISTS idx_calls_session ON tool_calls(session_id);
+        CREATE INDEX IF NOT EXISTS idx_touch_path ON file_touches(path_key);
+        CREATE INDEX IF NOT EXISTS idx_touch_session ON file_touches(session_id);
+
+        CREATE OR REPLACE VIEW file_history AS
+        SELECT f.path, f.path_key, f.op, f.collection_method, f.fidelity, f.agent,
+               f.ts, s.session_id, s.project, s.git_branch, s.model,
+               s.title, t.raw_tool, t.tool_class, t.ok
+        FROM file_touches f
+        JOIN sessions s USING (session_id)
+        LEFT JOIN tool_calls t USING (call_id);
+
+        CREATE OR REPLACE VIEW session_summary AS
+        SELECT s.agent, s.session_id, s.title, s.project, s.git_branch,
+               s.model, s.started_at, s.ended_at, s.is_subagent,
+               s.n_steps, s.n_tool_calls{pruned_col},
+               (SELECT count(DISTINCT path_key) FROM file_touches f
+                 WHERE f.session_id = s.session_id) AS n_files
+        FROM sessions s;
+        "
+    );
+    con.execute_batch(&sql)?;
+    Ok(())
+}
+
+fn append_sessions(
+    con: &Connection,
+    emits: &[Emit],
+    schema_v1: bool,
+) -> anyhow::Result<()> {
+    let mut app = con.appender("sessions")?;
+    for emit in emits {
+        for r in &emit.sessions {
+            append_session_row(&mut app, r, schema_v1)?;
+        }
+    }
+    app.flush()?;
+    Ok(())
+}
+
+fn append_session_row(
+    app: &mut duckdb::Appender<'_>,
+    r: &SessionRow,
+    schema_v1: bool,
+) -> anyhow::Result<()> {
+    let mut vals = vec![
+        DuckValue::Text(r.session_id.clone()),
+        opt_str_value(r.thread_id.as_deref()),
+        DuckValue::Text(r.agent.clone()),
+        DuckValue::Text(r.source_path.clone()),
+        opt_str_value(r.title.as_deref()),
+        ts_value(r.started_at),
+        ts_value(r.ended_at),
+        opt_str_value(r.project.as_deref()),
+        opt_str_value(r.project_key.as_deref()),
+        opt_str_value(r.git_branch.as_deref()),
+        opt_str_value(r.model.as_deref()),
+        opt_str_value(r.parent_session_id.as_deref()),
+        DuckValue::Boolean(r.is_subagent),
+        DuckValue::BigInt(r.n_steps),
+        DuckValue::BigInt(r.n_tool_calls),
+        opt_str_value(r.cli_version.as_deref()),
+    ];
+    if !schema_v1 {
+        vals.push(DuckValue::Boolean(r.source_pruned));
+    }
+    app.append_row(duckdb::appender_params_from_iter(vals))?;
+    Ok(())
+}
+
+fn append_steps(con: &Connection, emits: &[Emit], schema_v1: bool) -> anyhow::Result<()> {
+    let mut app = con.appender("steps")?;
+    for emit in emits {
+        for r in &emit.steps {
+            append_step_row(&mut app, r, schema_v1)?;
+        }
+    }
+    app.flush()?;
+    Ok(())
+}
+
+fn append_step_row(
+    app: &mut duckdb::Appender<'_>,
+    r: &StepRow,
+    schema_v1: bool,
+) -> anyhow::Result<()> {
+    let mut vals = vec![
+        DuckValue::Text(r.step_id.clone()),
+        DuckValue::Text(r.session_id.clone()),
+        DuckValue::Text(r.agent.clone()),
+        DuckValue::BigInt(r.seq),
+        opt_str_value(r.prev_step_id.as_deref()),
+        opt_str_value(r.native_id.as_deref()),
+        DuckValue::Boolean(r.replay),
+        DuckValue::Text(r.role.clone()),
+        DuckValue::Text(r.kind.clone()),
+        ts_value(r.ts),
+        DuckValue::BigInt(r.text_len),
+        opt_str_value(r.text.as_deref()),
+    ];
+    if !schema_v1 {
+        let u = r.usage.unwrap_or_default();
+        vals.push(opt_i64_value(u.input_tokens));
+        vals.push(opt_i64_value(u.output_tokens));
+        vals.push(opt_i64_value(u.cache_write_tokens));
+        vals.push(opt_i64_value(u.cache_read_tokens));
+    }
+    app.append_row(duckdb::appender_params_from_iter(vals))?;
+    Ok(())
+}
+
+fn append_tool_calls(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
+    let mut app = con.appender("tool_calls")?;
+    for emit in emits {
+        for r in &emit.tool_calls {
+            append_tool_call_row(&mut app, r)?;
+        }
+    }
+    app.flush()?;
+    Ok(())
+}
+
+fn append_tool_call_row(
+    app: &mut duckdb::Appender<'_>,
+    r: &ToolCallRow,
+) -> anyhow::Result<()> {
+    let vals = [
+        DuckValue::Text(r.call_id.clone()),
+        opt_str_value(r.native_call_id.as_deref()),
+        DuckValue::Text(r.step_id.clone()),
+        DuckValue::Text(r.session_id.clone()),
+        DuckValue::Text(r.agent.clone()),
+        DuckValue::Text(r.tool_class.clone()),
+        DuckValue::Text(r.raw_tool.clone()),
+        ts_value(r.ts),
+        opt_bool_value(r.ok),
+        DuckValue::Boolean(r.nested),
+        opt_str_value(r.arg_digest.as_deref()),
+        opt_str_value(r.arg_preview.as_deref()),
+    ];
+    app.append_row(duckdb::appender_params_from_iter(vals))?;
+    Ok(())
+}
+
+fn append_file_touches(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
+    let mut app = con.appender("file_touches")?;
+    for emit in emits {
+        for r in &emit.file_touches {
+            append_file_touch_row(&mut app, r)?;
+        }
+    }
+    app.append_row_clear_check();
+    app.flush()?;
+    Ok(())
+}
+
+trait AppenderExt {
+    fn append_row_clear_check(&mut self) {}
+}
+
+impl AppenderExt for duckdb::Appender<'_> {}
+
+fn append_file_touch_row(
+    app: &mut duckdb::Appender<'_>,
+    r: &FileTouchRow,
+) -> anyhow::Result<()> {
+    let vals = [
+        opt_str_value(r.call_id.as_deref()),
+        opt_str_value(r.step_id.as_deref()),
+        DuckValue::Text(r.session_id.clone()),
+        DuckValue::Text(r.agent.clone()),
+        DuckValue::Text(r.path.clone()),
+        DuckValue::Text(r.path_key.clone()),
+        DuckValue::Text(r.op.clone()),
+        DuckValue::Text(r.collection_method.clone()),
+        DuckValue::Text(r.fidelity.clone()),
+        ts_value(r.ts),
+    ];
+    app.append_row(duckdb::appender_params_from_iter(vals))?;
+    Ok(())
+}
+
+/// Assert `sessions.session_id`, `steps.step_id`, and `tool_calls.call_id` are unique.
+pub fn assert_unique_keys(con: &Connection) -> anyhow::Result<()> {
+    for (table, key) in [
+        ("sessions", "session_id"),
+        ("steps", "step_id"),
+        ("tool_calls", "call_id"),
+    ] {
+        let dupes: i64 = con.query_row(
+            &format!("SELECT count(*) FROM (SELECT {key} FROM {table} GROUP BY {key} HAVING count(*) > 1)"),
+            [],
+            |row| row.get(0),
+        )?;
+        if dupes > 0 {
+            let mut stmt = con.prepare(&format!(
+                "SELECT {key}, count(*) c FROM {table} GROUP BY 1 HAVING c > 1 ORDER BY c DESC LIMIT 3"
+            ))?;
+            let examples: Vec<(String, i64)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(Result::ok)
+                .collect();
+            bail!(
+                "{table}.{key} is not unique: {dupes} duplicated ids, e.g. {examples:?}. \
+                 An adapter is using an agent-reported id as a row id, or a stale row was not deleted."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Query table row counts on an open connection.
+pub fn query_counts(con: &Connection) -> anyhow::Result<TableCounts> {
+    let count_of = |table: &str| -> anyhow::Result<i64> {
+        Ok(con.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+    };
+    Ok(TableCounts {
+        sessions: count_of("sessions")?,
+        steps: count_of("steps")?,
+        tool_calls: count_of("tool_calls")?,
+        file_touches: count_of("file_touches")?,
+    })
+}
+
+/// Read table row counts from an existing DuckDB file in read-only mode.
+pub fn read_counts(db_path: &Path) -> anyhow::Result<TableCounts> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    query_counts(&con)
+}
+
+/// Build a fresh DuckDB database at `db_path` from `emits`.
+pub fn load_full(db_path: &Path, emits: &[Emit], schema_v1: bool) -> anyhow::Result<TableCounts> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if db_path.exists() {
+        std::fs::remove_file(db_path)?;
+    }
+    let wal = db_path.with_extension("duckdb.wal");
+    if wal.exists() {
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    let con = Connection::open(db_path)?;
+    create_tables(&con, schema_v1)?;
+    con.execute_batch("BEGIN TRANSACTION")?;
+    append_sessions(&con, emits, schema_v1)?;
+    append_steps(&con, emits, schema_v1)?;
+    append_tool_calls(&con, emits)?;
+    append_file_touches(&con, emits)?;
+    assert_unique_keys(&con)?;
+    con.execute_batch("COMMIT")?;
+
+    create_indexes_and_views(&con, schema_v1)?;
+    query_counts(&con)
+}
+
+/// Replace affected sessions in an existing DuckDB database and mark newly pruned sessions.
+pub fn load_incremental(
+    db_path: &Path,
+    emits: &[Emit],
+    stale_sessions: &BTreeSet<String>,
+    newly_pruned_sessions: &[String],
+    restored_sessions: &[String],
+    schema_v1: bool,
+) -> anyhow::Result<TableCounts> {
+    let con = Connection::open(db_path)?;
+    con.execute_batch("BEGIN TRANSACTION")?;
+
+    if !stale_sessions.is_empty() {
+        con.execute_batch("CREATE OR REPLACE TEMP TABLE _stale (session_id VARCHAR)")?;
+        {
+            let mut app = con.appender("_stale")?;
+            for sid in stale_sessions {
+                app.append_row(params![sid])?;
+            }
+            app.flush()?;
+        }
+        for table in TABLES {
+            con.execute_batch(&format!(
+                "DELETE FROM {table} WHERE session_id IN (SELECT session_id FROM _stale)"
+            ))?;
+        }
+    }
+
+    append_sessions(&con, emits, schema_v1)?;
+    append_steps(&con, emits, schema_v1)?;
+    append_tool_calls(&con, emits)?;
+    append_file_touches(&con, emits)?;
+
+    if !schema_v1 {
+        if !newly_pruned_sessions.is_empty() {
+            con.execute_batch("CREATE OR REPLACE TEMP TABLE _pruned (session_id VARCHAR)")?;
+            {
+                let mut app = con.appender("_pruned")?;
+                for sid in newly_pruned_sessions {
+                    app.append_row(params![sid])?;
+                }
+                app.flush()?;
+            }
+            con.execute_batch(
+                "UPDATE sessions SET source_pruned = TRUE WHERE session_id IN (SELECT session_id FROM _pruned)",
+            )?;
+        }
+        if !restored_sessions.is_empty() {
+            con.execute_batch("CREATE OR REPLACE TEMP TABLE _restored (session_id VARCHAR)")?;
+            {
+                let mut app = con.appender("_restored")?;
+                for sid in restored_sessions {
+                    app.append_row(params![sid])?;
+                }
+                app.flush()?;
+            }
+            con.execute_batch(
+                "UPDATE sessions SET source_pruned = FALSE WHERE session_id IN (SELECT session_id FROM _restored)",
+            )?;
+        }
+    }
+
+    assert_unique_keys(&con)?;
+    con.execute_batch("COMMIT")?;
+    query_counts(&con)
+}
+
+/// Update `source_pruned` flags on an existing v2 DB when nothing needed re-parsing.
+pub fn mark_pruned_flags(
+    db_path: &Path,
+    newly_pruned_sessions: &[String],
+    restored_sessions: &[String],
+) -> anyhow::Result<()> {
+    if newly_pruned_sessions.is_empty() && restored_sessions.is_empty() {
+        return Ok(());
+    }
+    let con = Connection::open(db_path)?;
+    let has_col: i64 = con.query_row(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_pruned'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col == 0 {
+        return Ok(());
+    }
+    con.execute_batch("BEGIN TRANSACTION")?;
+    if !newly_pruned_sessions.is_empty() {
+        con.execute_batch("CREATE OR REPLACE TEMP TABLE _pruned (session_id VARCHAR)")?;
+        {
+            let mut app = con.appender("_pruned")?;
+            for sid in newly_pruned_sessions {
+                app.append_row(params![sid])?;
+            }
+            app.flush()?;
+        }
+        con.execute_batch(
+            "UPDATE sessions SET source_pruned = TRUE WHERE session_id IN (SELECT session_id FROM _pruned)",
+        )?;
+    }
+    if !restored_sessions.is_empty() {
+        con.execute_batch("CREATE OR REPLACE TEMP TABLE _restored (session_id VARCHAR)")?;
+        {
+            let mut app = con.appender("_restored")?;
+            for sid in restored_sessions {
+                app.append_row(params![sid])?;
+            }
+            app.flush()?;
+        }
+        con.execute_batch(
+            "UPDATE sessions SET source_pruned = FALSE WHERE session_id IN (SELECT session_id FROM _restored)",
+        )?;
+    }
+    con.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+/// Migrate an existing DuckDB database in place from v1 parity layout to v2 layout without losing rows.
+pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
+    if !db_path.exists() {
+        bail!("database does not exist: {}", db_path.display());
+    }
+    let con = Connection::open(db_path)?;
+    let before = query_counts(&con)?;
+
+    let cols_for = |table: &str| -> anyhow::Result<BTreeSet<String>> {
+        let mut stmt = con.prepare(&format!(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = '{table}'"
+        ))?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(names)
+    };
+
+    let sess_cols = cols_for("sessions")?;
+    let step_cols = cols_for("steps")?;
+
+    con.execute_batch("BEGIN TRANSACTION")?;
+    if !sess_cols.contains("source_pruned") {
+        con.execute_batch("ALTER TABLE sessions ADD COLUMN source_pruned BOOLEAN DEFAULT FALSE")?;
+    }
+    for col in [
+        "input_tokens",
+        "output_tokens",
+        "cache_write_tokens",
+        "cache_read_tokens",
+    ] {
+        if !step_cols.contains(col) {
+            con.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {col} BIGINT"))?;
+        }
+    }
+    create_indexes_and_views(&con, false)?;
+    assert_unique_keys(&con)?;
+    con.execute_batch("COMMIT")?;
+
+    let after = query_counts(&con)?;
+    if before != after {
+        bail!("migration changed row counts: before={before:?} after={after:?}");
+    }
+    Ok(after)
+}
+
+/// Return `(agent, source_path)` pairs currently stored in `db_path`.
+pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let mut stmt = con.prepare(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'sessions'",
+    )?;
+    let columns: BTreeSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !columns.contains("source_path") {
+        let mut s = con.prepare("SELECT agent FROM sessions")?;
+        let rows = s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, None)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(rows);
+    }
+    let mut s = con.prepare(
+        "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
+    )?;
+    let rows = s
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Check whether `db_path` has the `v2` columns (`sessions.source_pruned`).
+pub fn is_schema_v1(db_path: &Path) -> anyhow::Result<bool> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let count: i64 = con.query_row(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_pruned'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count == 0)
+}
+
+/// Print the standard summary report from `db_path`.
+pub fn print_report(db_path: &Path) -> anyhow::Result<()> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )
+    .with_context(|| format!("opening {}", db_path.display()))?;
+
+    let show = |title: &str, sql: &str| -> anyhow::Result<()> {
+        let mut stmt = con.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut cols: Option<Vec<String>> = None;
+        let mut rows_out: Vec<Vec<String>> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let s = row.as_ref();
+            let col_count = s.column_count();
+            if cols.is_none() {
+                cols = Some(
+                    (0..col_count)
+                        .map(|i| s.column_name(i).map_or_else(|_| String::new(), Clone::clone))
+                        .collect(),
+                );
+            }
+            let mut line = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let v: DuckValue = row.get(i)?;
+                line.push(format_duck_val(&v));
+            }
+            rows_out.push(line);
+        }
+
+        println!("\n{title}");
+        let Some(cols) = cols else {
+            println!("  (none)");
+            return Ok(());
+        };
+        let mut widths: Vec<usize> = cols.iter().map(String::len).collect();
+        for r in &rows_out {
+            for (i, cell) in r.iter().enumerate() {
+                if cell.len() > widths[i] {
+                    widths[i] = cell.len();
+                }
+            }
+        }
+        let header: Vec<String> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<width$}", width = widths[i]))
+            .collect();
+        println!("  {}", header.join("  "));
+        for r in rows_out {
+            let line: Vec<String> = r
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c:<width$}", width = widths[i]))
+                .collect();
+            println!("  {}", line.join("  "));
+        }
+        Ok(())
+    };
+
+    show(
+        "Sessions per agent",
+        "SELECT agent, count(*) AS sessions, sum(n_steps) AS steps, sum(n_tool_calls) AS tool_calls, \
+         min(started_at)::DATE AS first, max(started_at)::DATE AS last \
+         FROM sessions GROUP BY agent ORDER BY sessions DESC",
+    )?;
+    show(
+        "File touches by agent, fidelity and collection method",
+        "SELECT agent, fidelity, collection_method, count(*) AS touches, \
+         count(DISTINCT path_key) AS distinct_files \
+         FROM file_touches GROUP BY agent, fidelity, collection_method \
+         ORDER BY agent, fidelity, collection_method",
+    )?;
+    show(
+        "Files touched by more than one agent (the cross-agent payoff)",
+        "SELECT path, count(DISTINCT agent) AS agents, string_agg(DISTINCT agent, ', ') AS which, \
+         count(*) AS touches \
+         FROM file_touches GROUP BY path HAVING count(DISTINCT agent) > 1 \
+         ORDER BY agents DESC, touches DESC LIMIT 12",
+    )?;
+    show(
+        "Busiest projects",
+        "SELECT coalesce(project, '(unknown)') AS project, count(*) AS sessions, \
+         string_agg(DISTINCT agent, ', ') AS agents \
+         FROM sessions GROUP BY project ORDER BY sessions DESC LIMIT 10",
+    )?;
+    show(
+        "Top tools across all agents",
+        "SELECT tool_class, count(*) AS calls, count(DISTINCT agent) AS agents \
+         FROM tool_calls GROUP BY tool_class ORDER BY calls DESC LIMIT 10",
+    )?;
+    Ok(())
+}
+
+fn format_duck_val(v: &DuckValue) -> String {
+    match v {
+        DuckValue::Null => "None".to_string(),
+        DuckValue::Boolean(b) => b.to_string(),
+        DuckValue::TinyInt(n) => n.to_string(),
+        DuckValue::SmallInt(n) => n.to_string(),
+        DuckValue::Int(n) => n.to_string(),
+        DuckValue::BigInt(n) => n.to_string(),
+        DuckValue::HugeInt(n) => n.to_string(),
+        DuckValue::Float(f) => f.to_string(),
+        DuckValue::Double(f) => f.to_string(),
+        DuckValue::Text(s) => s.clone(),
+        DuckValue::Date32(days) => chrono::NaiveDate::from_num_days_from_ce_opt(*days + 719_163)
+            .map_or_else(|| days.to_string(), |d| d.to_string()),
+        DuckValue::Timestamp(unit, val) => {
+            let us = unit.to_micros(*val);
+            chrono::DateTime::from_timestamp_micros(us)
+                .map_or_else(|| val.to_string(), |dt| dt.naive_utc().to_string())
+        }
+        other => format!("{other:?}"),
+    }
+}

@@ -1,0 +1,236 @@
+use agent_graph_core::adapters::parse_agent_file;
+use agent_graph_core::manifest::{
+    FileEntry, Manifest, build_plan, history_at_risk, load_manifest, manifest_key, merge_files,
+    stat_entry, write_manifest,
+};
+use agent_graph_core::store::{
+    TableCounts, current_fingerprint, is_schema_v1, load_full, load_incremental, migrate_in_place,
+    read_counts,
+};
+use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
+use duckdb::{AccessMode, Config, Connection};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+fn make_codex_fixture(id: &str, file_path: &str, lines: usize) -> String {
+    let mut out = Vec::new();
+    out.push(format!(
+        r#"{{"type":"session_meta","timestamp":"2026-11-01T00:00:00Z","ordinal":0,"payload":{{"session_id":"thread-{id}","cwd":"E:/Projects/agent-graph","cli_version":"0.1.0","originator":"codex"}}}}"#
+    ));
+    for i in 1..=lines {
+        out.push(format!(
+            r#"{{"type":"response_item","timestamp":"2026-11-01T00:00:{i:02}Z","ordinal":{i},"payload":{{"type":"function_call","name":"apply_patch","call_id":"call_{id}_{i}","status":"completed","input":"*** Update File: {file_path}\n@@\n+line {i}"}}}}"#
+        ));
+    }
+    out.join("\n") + "\n"
+}
+
+fn identical(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+    let con = Connection::open_in_memory().unwrap();
+    con.execute_batch(&format!(
+        "ATTACH '{}' AS inc (READ_ONLY); ATTACH '{}' AS fullb (READ_ONLY);",
+        a.to_string_lossy().replace('\\', "/"),
+        b.to_string_lossy().replace('\\', "/"),
+    ))
+    .unwrap();
+    let mut problems = Vec::new();
+    for table in ["sessions", "steps", "tool_calls", "file_touches"] {
+        let only_inc: i64 = con
+            .query_row(
+                &format!("SELECT count(*) FROM (SELECT * FROM inc.{table} EXCEPT SELECT * FROM fullb.{table})"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let only_full: i64 = con
+            .query_row(
+                &format!("SELECT count(*) FROM (SELECT * FROM fullb.{table} EXCEPT SELECT * FROM inc.{table})"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if only_inc > 0 || only_full > 0 {
+            problems.push(format!(
+                "{table}: {only_inc} only in inc, {only_full} only in full"
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("codex");
+    let sessions_dir = root.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let grow = sessions_dir.join("rollout-grow.jsonl");
+    let delete_me = sessions_dir.join("rollout-delete.jsonl");
+    let held_back = sessions_dir.join("rollout-held.jsonl");
+
+    let grow_short = make_codex_fixture("grow", "src/grow.rs", 2);
+    let grow_full = make_codex_fixture("grow", "src/grow.rs", 4);
+    let delete_body = make_codex_fixture("del", "src/del.rs", 2);
+    let held_body = make_codex_fixture("held", "src/held.rs", 2);
+
+    std::fs::write(&grow, &grow_short).unwrap();
+    std::fs::write(&delete_me, &delete_body).unwrap();
+
+    let out_inc = tmp.path().join("out-inc");
+    let db_inc = out_inc.join("agentgraph.duckdb");
+    let man_inc = out_inc.join("manifest.json");
+    let fp_v1 = current_fingerprint(true);
+    let agents = vec!["codex".to_string()];
+    let roots = BTreeMap::from([("codex".to_string(), root.clone())]);
+
+    // 1. Full build (schema_v1 = true so we also test v1 -> v2 migration below).
+    let plan1 = build_plan(
+        &agents,
+        &roots,
+        false,
+        false,
+        None,
+        "compat-preview",
+        &fp_v1,
+        DERIVATION_VERSION,
+        None,
+    );
+    assert!(plan1.full);
+    let mut emits1 = Vec::new();
+    let mut files1 = BTreeMap::new();
+    for p in plan1.agent_files.get("codex").unwrap() {
+        let (sz, mt) = stat_entry(p).unwrap();
+        let em = parse_agent_file("codex", p, TextMode::CompatPreview).unwrap();
+        files1.insert(
+            manifest_key(p),
+            FileEntry {
+                agent: "codex".to_string(),
+                size: sz,
+                mtime_ns: mt,
+                sessions: em.sessions.iter().map(|s| s.session_id.clone()).collect(),
+                pruned: None,
+                pruned_at: None,
+            },
+        );
+        emits1.push(em);
+    }
+    let c1 = load_full(&db_inc, &emits1, true).unwrap();
+    assert_eq!(c1.sessions, 2);
+    assert!(is_schema_v1(&db_inc).unwrap());
+    write_manifest(
+        &man_inc,
+        &Manifest {
+            version: 1,
+            text_mode: "compat-preview".to_string(),
+            schema_fingerprint: fp_v1.clone(),
+            derivation_version: DERIVATION_VERSION,
+            built_at: "2026-12-08T00:00:00Z".to_string(),
+            files: files1,
+        },
+    )
+    .unwrap();
+
+    // 2. Grow one, delete one, add one -> incremental must keep delete_me's rows.
+    std::fs::write(&grow, &grow_full).unwrap();
+    std::fs::remove_file(&delete_me).unwrap();
+    std::fs::write(&held_back, &held_body).unwrap();
+
+    let loaded_man = load_manifest(&man_inc).unwrap();
+    let plan2 = build_plan(
+        &agents,
+        &roots,
+        true,
+        true,
+        Some(&loaded_man),
+        "compat-preview",
+        &fp_v1,
+        DERIVATION_VERSION,
+        None,
+    );
+    assert!(!plan2.full);
+    assert_eq!(plan2.added, 1);
+    assert_eq!(plan2.changed, 1);
+    assert_eq!(plan2.pruned, 1);
+
+    let mut emits2: Vec<Emit> = Vec::new();
+    let mut parsed2 = BTreeMap::new();
+    let mut stale2: BTreeSet<String> = plan2.stale_sessions.iter().cloned().collect();
+    for p in plan2.agent_files.get("codex").unwrap() {
+        let (sz, mt) = stat_entry(p).unwrap();
+        let em = parse_agent_file("codex", p, TextMode::CompatPreview).unwrap();
+        for s in &em.sessions {
+            stale2.insert(s.session_id.clone());
+        }
+        parsed2.insert(
+            manifest_key(p),
+            FileEntry {
+                agent: "codex".to_string(),
+                size: sz,
+                mtime_ns: mt,
+                sessions: em.sessions.iter().map(|s| s.session_id.clone()).collect(),
+                pruned: None,
+                pruned_at: None,
+            },
+        );
+        emits2.push(em);
+    }
+    let c2 = load_incremental(&db_inc, &emits2, &stale2, &[], &[], true).unwrap();
+    assert_eq!(c2.sessions, 3);
+    let merged2 = merge_files(&loaded_man.files, &parsed2, &plan2, "2026-12-08T00:01:00Z");
+    assert_eq!(
+        merged2.get(&manifest_key(&delete_me)).and_then(|e| e.pruned),
+        Some(true)
+    );
+
+    // 3. Full reference build with all 3 files present must match row-for-row.
+    std::fs::write(&delete_me, &delete_body).unwrap();
+    let out_full = tmp.path().join("out-full");
+    let db_full = out_full.join("agentgraph.duckdb");
+    let plan_full = build_plan(
+        &agents,
+        &roots,
+        false,
+        false,
+        None,
+        "compat-preview",
+        &fp_v1,
+        DERIVATION_VERSION,
+        None,
+    );
+    let emits_full: Vec<Emit> = plan_full
+        .agent_files
+        .get("codex")
+        .unwrap()
+        .iter()
+        .map(|p| parse_agent_file("codex", p, TextMode::CompatPreview).unwrap())
+        .collect();
+    load_full(&db_full, &emits_full, true).unwrap();
+    std::fs::remove_file(&delete_me).unwrap();
+
+    let diffs = identical(&db_inc, &db_full);
+    assert!(diffs.is_empty(), "row diffs: {diffs:?}");
+
+    // 4. Rebuild guard must detect missing source for delete_me.
+    let on_disk: Vec<PathBuf> = [grow, held_back].into_iter().collect();
+    let at_risk = history_at_risk(&db_inc, &on_disk).unwrap();
+    assert_eq!(at_risk.len(), 1);
+    assert_eq!(at_risk[0].0, "codex");
+
+    // 5. Migrate v1 -> v2 in place without losing any rows.
+    let migrated_counts: TableCounts = migrate_in_place(&db_inc).unwrap();
+    assert_eq!(migrated_counts, c2);
+    assert!(!is_schema_v1(&db_inc).unwrap());
+    assert_eq!(read_counts(&db_inc).unwrap(), c2);
+
+    let ro = Connection::open_with_flags(
+        &db_inc,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
+    let pruned_default: i64 = ro
+        .query_row("SELECT count(*) FROM sessions WHERE source_pruned = FALSE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pruned_default, 3);
+}

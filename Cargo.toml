@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agent-graph-core",
+    "crates/agent-graph",
+    "crates/agent-graph-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/The-40-Thieves/agent-graph"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+duckdb = { version = "~1.20001", features = ["bundled"] }
+fancy-regex = "0.14"
+percent-encoding = "2"
+regex = "1"
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
+walkdir = "2"

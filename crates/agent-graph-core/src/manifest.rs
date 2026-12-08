@@ -1,0 +1,350 @@
+//! Incremental manifest tracking, schema fingerprinting, and history-loss guard.
+
+use crate::adapters::{ALL_AGENTS, default_root, iter_agent_files};
+use crate::model::py_json_dumps;
+use crate::store::history_at_risk_sources;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub agent: String,
+    pub size: u64,
+    pub mtime_ns: u128,
+    pub sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub text_mode: String,
+    pub schema_fingerprint: String,
+    pub derivation_version: i64,
+    pub built_at: String,
+    #[serde(default)]
+    pub files: BTreeMap<String, FileEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub agent_files: BTreeMap<String, Vec<PathBuf>>,
+    pub roots: BTreeMap<String, PathBuf>,
+    pub stale_sessions: BTreeSet<String>,
+    pub stale_by_path: HashMap<String, Vec<String>>,
+    pub todo_paths: HashSet<String>,
+    pub pruned_paths: HashSet<String>,
+    pub seen_paths: HashSet<String>,
+    pub full: bool,
+    pub reason: String,
+    pub unchanged: usize,
+    pub changed: usize,
+    pub added: usize,
+    pub pruned: usize,
+    pub already_pruned: usize,
+}
+
+impl Plan {
+    #[must_use]
+    pub fn n_files(&self) -> usize {
+        self.agent_files.values().map(Vec::len).sum()
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if self.full {
+            format!("full rebuild ({}): {} files", self.reason, self.n_files())
+        } else {
+            format!(
+                "incremental: {} new, {} changed, {} newly source-pruned (rows kept), {} unchanged, {} archived",
+                self.added, self.changed, self.pruned, self.unchanged, self.already_pruned
+            )
+        }
+    }
+}
+
+/// Compute a 16-char SHA-256 fingerprint over sorted table -> sorted column -> SQL type.
+#[must_use]
+pub fn schema_fingerprint(columns: &BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>) -> String {
+    let mut root_map = Map::new();
+    for (table, cols) in columns {
+        let mut col_map = Map::new();
+        for (col, ty) in cols {
+            col_map.insert((*col).to_string(), Value::String((*ty).to_string()));
+        }
+        root_map.insert((*table).to_string(), Value::Object(col_map));
+    }
+    let blob = py_json_dumps(&Value::Object(root_map));
+    let mut hasher = Sha256::new();
+    hasher.update(blob.as_bytes());
+    format!("{:x}", hasher.finalize()).chars().take(16).collect()
+}
+
+fn clean_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let resolved = std::fs::canonicalize(&abs).unwrap_or_else(|_| {
+        let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = abs.as_path();
+        while !cursor.exists() {
+            match (cursor.file_name(), cursor.parent()) {
+                (Some(name), Some(parent)) => {
+                    remainder.push(name.to_os_string());
+                    cursor = parent;
+                }
+                _ => break,
+            }
+        }
+        let mut base = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+        for part in remainder.into_iter().rev() {
+            base.push(part);
+        }
+        base
+    });
+    let s = resolved.to_string_lossy();
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(&stripped).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// Normalized POSIX manifest key matching Python `path.resolve().as_posix()`.
+#[must_use]
+pub fn manifest_key(path: &Path) -> String {
+    clean_abs_path(path).to_string_lossy().replace('\\', "/")
+}
+
+/// OS-normalized source path key matching Python `os.path.normcase(str(Path(path).resolve()))`.
+#[must_use]
+pub fn os_path_key(path: &Path) -> String {
+    let s = clean_abs_path(path).to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('/', "\\").to_lowercase()
+    } else {
+        s
+    }
+}
+
+#[must_use]
+pub fn load_manifest(path: &Path) -> Option<Manifest> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let m: Manifest = serde_json::from_str(&text).ok()?;
+    if m.version != MANIFEST_VERSION {
+        return None;
+    }
+    Some(m)
+}
+
+pub fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(manifest).map_err(std::io::Error::other)?;
+    std::fs::write(path, body)
+}
+
+/// Stat `(size, mtime_ns)` for a transcript path.
+#[must_use]
+pub fn stat_entry(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime_ns))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_plan(
+    agents: &[String],
+    roots: &BTreeMap<String, PathBuf>,
+    incremental: bool,
+    db_exists: bool,
+    manifest: Option<&Manifest>,
+    text_mode: &str,
+    fingerprint: &str,
+    derivation: i64,
+    limit: Option<usize>,
+) -> Plan {
+    let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for agent in agents {
+        let root = roots
+            .get(agent)
+            .cloned()
+            .unwrap_or_else(|| default_root(agent));
+        let mut files = iter_agent_files(agent, &root);
+        if let Some(lim) = limit {
+            files.truncate(lim);
+        }
+        listed.insert(agent.clone(), files);
+    }
+
+    let reason = if !incremental {
+        "not requested".to_string()
+    } else if !db_exists {
+        "no existing database".to_string()
+    } else if let Some(m) = manifest {
+        if m.text_mode != text_mode {
+            format!("text mode changed {} -> {text_mode}", m.text_mode)
+        } else if m.schema_fingerprint != fingerprint {
+            "table schema changed".to_string()
+        } else if m.derivation_version != derivation {
+            format!(
+                "extraction logic changed {} -> {derivation}",
+                m.derivation_version
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        "no usable manifest".to_string()
+    };
+
+    if !reason.is_empty() {
+        return Plan {
+            agent_files: listed,
+            roots: roots.clone(),
+            full: true,
+            reason,
+            ..Plan::default()
+        };
+    }
+
+    let known = &manifest.expect("checked Some").files;
+    let mut plan = Plan {
+        roots: roots.clone(),
+        full: false,
+        ..Plan::default()
+    };
+    let mut seen = HashSet::new();
+    let agent_set: HashSet<&str> = agents.iter().map(String::as_str).collect();
+
+    for (agent, files) in listed {
+        let mut todo = Vec::new();
+        for path in files {
+            let key = manifest_key(&path);
+            let Some((size, mtime_ns)) = stat_entry(&path) else {
+                continue;
+            };
+            seen.insert(key.clone());
+            let prior = known.get(&key);
+            if let Some(entry) = prior
+                && entry.size == size
+                && entry.mtime_ns == mtime_ns
+            {
+                plan.unchanged += 1;
+                continue;
+            }
+            if let Some(entry) = prior {
+                plan.changed += 1;
+                plan.stale_sessions.extend(entry.sessions.iter().cloned());
+                plan.stale_by_path.insert(key.clone(), entry.sessions.clone());
+            } else {
+                plan.added += 1;
+            }
+            plan.todo_paths.insert(key);
+            todo.push(path);
+        }
+        plan.agent_files.insert(agent, todo);
+    }
+
+    plan.seen_paths = seen;
+
+    if limit.is_none() {
+        for (key, entry) in known {
+            if agent_set.contains(entry.agent.as_str()) && !plan.seen_paths.contains(key) {
+                if entry.pruned == Some(true) {
+                    plan.already_pruned += 1;
+                } else {
+                    plan.pruned += 1;
+                    plan.pruned_paths.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+/// Merge manifest file entries after an incremental pass, preserving `pruned` on failed parses.
+#[must_use]
+pub fn merge_files(
+    prior: &BTreeMap<String, FileEntry>,
+    parsed: &BTreeMap<String, FileEntry>,
+    plan: &Plan,
+    now: &str,
+) -> BTreeMap<String, FileEntry> {
+    let mut files = prior.clone();
+    for key in &plan.pruned_paths {
+        if let Some(entry) = files.get_mut(key) {
+            entry.pruned = Some(true);
+            entry.pruned_at = Some(now.to_string());
+        }
+    }
+    for key in &plan.seen_paths {
+        if (!plan.todo_paths.contains(key) || parsed.contains_key(key))
+            && let Some(entry) = files.get_mut(key)
+        {
+            entry.pruned = None;
+            entry.pruned_at = None;
+        }
+    }
+    for (k, v) in parsed {
+        files.insert(k.clone(), v.clone());
+    }
+    files
+}
+
+/// Sessions a full rebuild would erase because their source is absent from `present`.
+pub fn history_at_risk(
+    db_path: &Path,
+    present: &[PathBuf],
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let keep: HashSet<String> = present.iter().map(|p| os_path_key(p)).collect();
+    let rows = history_at_risk_sources(db_path)?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, src)| match src {
+            None => true,
+            Some(s) => !keep.contains(&os_path_key(Path::new(s))),
+        })
+        .collect())
+}
+
+/// Helper returning all valid agent names.
+#[must_use]
+pub fn default_agents() -> Vec<String> {
+    ALL_AGENTS.iter().map(|s| (*s).to_string()).collect()
+}
