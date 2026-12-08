@@ -780,6 +780,14 @@ fn run_extract_from_archive(
         loader.append_batch(&batch)?;
         batch.clear();
     }
+    if !failed_files.is_empty() && db_path.exists() && !args.allow_history_loss {
+        eprintln!(
+            "REFUSING archive rebuild: {} snapshot(s) failed to parse. Database untouched; pass --allow-history-loss to overwrite anyway.",
+            failed_files.len()
+        );
+        drop(loader);
+        return Ok(ExitCode::from(3));
+    }
     let counts = loader.finish()?;
     let next_manifest = Manifest {
         version: 1,
