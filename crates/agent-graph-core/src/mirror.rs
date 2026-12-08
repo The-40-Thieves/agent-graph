@@ -234,16 +234,24 @@ pub struct StorageFootprint {
     pub total_bytes: u64,
 }
 
-#[must_use]
-pub fn load_mirror_index(out_dir: &Path) -> MirrorIndex {
+/// Load `<out_dir>/mirror/index.json`, returning default if absent and erroring if unreadable/invalid.
+pub fn load_mirror_index(out_dir: &Path) -> anyhow::Result<MirrorIndex> {
     let path = mirror_index_path(out_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return MirrorIndex::default();
-    };
-    serde_json::from_str(&text)
-        .ok()
-        .filter(|m: &MirrorIndex| m.version == MIRROR_VERSION)
-        .unwrap_or_default()
+    if !path.exists() {
+        return Ok(MirrorIndex::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading mirror index {}", path.display()))?;
+    let parsed: MirrorIndex = serde_json::from_str(&text)
+        .with_context(|| format!("parsing mirror index {}", path.display()))?;
+    if parsed.version != MIRROR_VERSION {
+        bail!(
+            "unsupported mirror index version {} in {} (expected {MIRROR_VERSION})",
+            parsed.version,
+            path.display()
+        );
+    }
+    Ok(parsed)
 }
 
 pub fn save_mirror_index(out_dir: &Path, index: &MirrorIndex) -> anyhow::Result<()> {
@@ -344,7 +352,7 @@ pub fn capture_file(
     path: &Path,
     sessions: &[String],
 ) -> anyhow::Result<(SnapshotEntry, CaptureStats)> {
-    let mut index = load_mirror_index(out_dir);
+    let mut index = load_mirror_index(out_dir)?;
     let res = capture_file_into_index(&mut index, out_dir, agent, path, sessions)?;
     save_mirror_index(out_dir, &index)?;
     Ok(res)
@@ -398,7 +406,7 @@ pub fn materialize_snapshot(
 
 /// Verify all snapshots recorded in `<out_dir>/mirror/index.json` and stamp `verified_at`.
 pub fn verify_all(out_dir: &Path) -> anyhow::Result<VerifyReport> {
-    let mut index = load_mirror_index(out_dir);
+    let mut index = load_mirror_index(out_dir)?;
     let mut report = VerifyReport::default();
     let now = utc_now_rfc3339();
     for (key, entry) in &mut index.snapshots {
@@ -417,13 +425,12 @@ pub fn verify_all(out_dir: &Path) -> anyhow::Result<VerifyReport> {
 }
 
 /// Inspect named gap states across mirrored snapshots and manifest entries.
-#[must_use]
 pub fn compute_gaps(
     out_dir: &Path,
     roots: &BTreeMap<String, PathBuf>,
     manifest: Option<&Manifest>,
-) -> GapReport {
-    let index = load_mirror_index(out_dir);
+) -> anyhow::Result<GapReport> {
+    let index = load_mirror_index(out_dir)?;
     let mut report = GapReport::default();
 
     struct Tracked {
@@ -510,7 +517,7 @@ pub fn compute_gaps(
         });
     }
 
-    report
+    Ok(report)
 }
 
 /// Move a copy of a corrupt input or derived asset into `<out_dir>/quarantine/` with metadata.
@@ -631,7 +638,7 @@ pub fn plan_forget(
         .with_context(|| format!("invalid glob pattern '{glob_pattern}'"))?
         .compile_matcher();
 
-    let mut index = load_mirror_index(out_dir);
+    let mut index = load_mirror_index(out_dir)?;
     let manifest_path = out_dir.join("manifest.json");
     let mut manifest = load_manifest(&manifest_path);
 
@@ -676,6 +683,18 @@ pub fn plan_forget(
     let matched_sources: Vec<String> = matched_set.iter().cloned().collect();
     let matched_sessions: Vec<String> = sessions_set.iter().cloned().collect();
 
+    let mut plan = PrunePlan {
+        kind: "forget".to_string(),
+        created_at: utc_now_rfc3339(),
+        applied: false,
+        criteria: format!("glob={glob_pattern}"),
+        matched_sources: matched_sources.clone(),
+        matched_sessions: matched_sessions.clone(),
+        orphan_chunks: orphan_chunks.clone(),
+        reclaimable_bytes,
+    };
+    let plan_path = write_prune_plan(out_dir, &plan, plan_out)?;
+
     if apply {
         let db_path = out_dir.join("agentgraph.duckdb");
         if db_path.exists() && !matched_sessions.is_empty() {
@@ -698,19 +717,10 @@ pub fn plan_forget(
                 let _ = std::fs::remove_file(path);
             }
         }
+        plan.applied = true;
+        write_prune_plan(out_dir, &plan, Some(&plan_path))?;
     }
 
-    let plan = PrunePlan {
-        kind: "forget".to_string(),
-        created_at: utc_now_rfc3339(),
-        applied: apply,
-        criteria: format!("glob={glob_pattern}"),
-        matched_sources,
-        matched_sessions,
-        orphan_chunks,
-        reclaimable_bytes,
-    };
-    let plan_path = write_prune_plan(out_dir, &plan, plan_out)?;
     Ok((plan, plan_path))
 }
 
@@ -745,7 +755,7 @@ pub fn plan_mirror_prune_bytes(
     apply: bool,
     plan_out: Option<&Path>,
 ) -> anyhow::Result<(PrunePlan, PathBuf)> {
-    let mut index = load_mirror_index(out_dir);
+    let mut index = load_mirror_index(out_dir)?;
     let disk_chunks = collect_disk_chunks(out_dir);
     let cutoff = older_than_days
         .and_then(|d| i64::try_from(d).ok())
@@ -809,6 +819,24 @@ pub fn plan_mirror_prune_bytes(
         .sum();
 
     let matched_sources: Vec<String> = remove_keys.iter().cloned().collect();
+    let criteria = match (older_than_days, max_size_bytes) {
+        (Some(d), Some(b)) => format!("older_than_days={d}, max_size_bytes={b}"),
+        (Some(d), None) => format!("older_than_days={d}"),
+        (None, Some(b)) => format!("max_size_bytes={b}"),
+        (None, None) => "orphans_only".to_string(),
+    };
+    let mut plan = PrunePlan {
+        kind: "mirror_prune".to_string(),
+        created_at: utc_now_rfc3339(),
+        applied: false,
+        criteria,
+        matched_sources: matched_sources.clone(),
+        matched_sessions: matched_sessions.into_iter().collect(),
+        orphan_chunks: orphan_chunks.clone(),
+        reclaimable_bytes,
+    };
+    let plan_path = write_prune_plan(out_dir, &plan, plan_out)?;
+
     if apply {
         for key in &matched_sources {
             index.snapshots.remove(key);
@@ -821,25 +849,10 @@ pub fn plan_mirror_prune_bytes(
                 let _ = std::fs::remove_file(path);
             }
         }
+        plan.applied = true;
+        write_prune_plan(out_dir, &plan, Some(&plan_path))?;
     }
 
-    let criteria = match (older_than_days, max_size_bytes) {
-        (Some(d), Some(b)) => format!("older_than_days={d}, max_size_bytes={b}"),
-        (Some(d), None) => format!("older_than_days={d}"),
-        (None, Some(b)) => format!("max_size_bytes={b}"),
-        (None, None) => "orphans_only".to_string(),
-    };
-    let plan = PrunePlan {
-        kind: "mirror_prune".to_string(),
-        created_at: utc_now_rfc3339(),
-        applied: apply,
-        criteria,
-        matched_sources,
-        matched_sessions: matched_sessions.into_iter().collect(),
-        orphan_chunks,
-        reclaimable_bytes,
-    };
-    let plan_path = write_prune_plan(out_dir, &plan, plan_out)?;
     Ok((plan, plan_path))
 }
 
@@ -865,7 +878,7 @@ pub fn compute_storage_footprint(out_dir: &Path) -> anyhow::Result<StorageFootpr
     let wal_path = PathBuf::from(format!("{}.wal", db_path.display()));
     let database_bytes = file_bytes(&db_path) + file_bytes(&wal_path);
 
-    let index = load_mirror_index(out_dir);
+    let index = load_mirror_index(out_dir)?;
     let disk_chunks = collect_disk_chunks(out_dir);
     let mirror = MirrorFootprint {
         snapshots: index.snapshots.len(),
@@ -1006,7 +1019,7 @@ mod tests {
             ("codex".to_string(), root_ok),
             ("claude_code".to_string(), root_missing),
         ]);
-        let gaps = compute_gaps(&out, &roots, None);
+        let gaps = compute_gaps(&out, &roots, None).unwrap();
         let state_for = |p: &Path| -> GapState {
             let k = manifest_key(p);
             gaps.items.iter().find(|i| i.source_key == k).unwrap().state
@@ -1052,22 +1065,50 @@ mod tests {
         assert!(!dry_plan.applied);
         assert_eq!(dry_plan.matched_sessions, vec!["s1".to_string()]);
         assert!(dry_path.exists());
-        assert_eq!(load_mirror_index(&out).snapshots.len(), 2);
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 2);
 
         // Apply forget deletes matched snapshot & orphan chunk.
         let (apply_plan, _) = plan_forget(&out, "**/proj-a/*", true, None).unwrap();
         assert!(apply_plan.applied);
-        assert_eq!(load_mirror_index(&out).snapshots.len(), 1);
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 1);
         assert_eq!(compute_storage_footprint(&out).unwrap().mirror.chunk_files, 1);
 
         // Dry-run mirror prune with 0 byte limit leaves surviving snapshot, then apply cleans it.
         let (mp_dry, _) = plan_mirror_prune_bytes(&out, None, Some(0), false, None).unwrap();
         assert!(!mp_dry.applied);
-        assert_eq!(load_mirror_index(&out).snapshots.len(), 1);
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 1);
 
         let (mp_apply, _) = plan_mirror_prune_bytes(&out, None, Some(0), true, None).unwrap();
         assert!(mp_apply.applied);
-        assert_eq!(load_mirror_index(&out).snapshots.len(), 0);
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 0);
         assert_eq!(compute_storage_footprint(&out).unwrap().mirror.chunk_files, 0);
+    }
+
+    #[test]
+    fn corrupt_mirror_index_errors_without_clobbering_and_unwritable_plan_aborts_prune() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let f1 = tmp.path().join("s1.jsonl");
+        std::fs::write(&f1, b"precious archived bytes").unwrap();
+        capture_file(&out, "codex", &f1, &["s1".to_string()]).unwrap();
+        assert_eq!(compute_storage_footprint(&out).unwrap().mirror.chunk_files, 1);
+
+        // Unwritable --plan-out (directory passed where file is expected) aborts before deleting snapshot/chunks.
+        let bad_plan_dest = tmp.path().join("dir_as_plan");
+        std::fs::create_dir_all(&bad_plan_dest).unwrap();
+        assert!(plan_forget(&out, "*", true, Some(&bad_plan_dest)).is_err());
+        assert!(plan_mirror_prune_bytes(&out, None, Some(0), true, Some(&bad_plan_dest)).is_err());
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 1);
+        assert_eq!(compute_storage_footprint(&out).unwrap().mirror.chunk_files, 1);
+
+        // Corrupt existing mirror/index.json must fail loudly and never orphan-delete chunks.
+        let idx_path = mirror_index_path(&out);
+        let corrupt_body = b"{corrupt json";
+        std::fs::write(&idx_path, corrupt_body).unwrap();
+        assert!(verify_all(&out).is_err());
+        assert!(plan_forget(&out, "*", true, None).is_err());
+        assert!(plan_mirror_prune_bytes(&out, None, Some(0), true, None).is_err());
+        assert_eq!(std::fs::read(&idx_path).unwrap(), corrupt_body);
+        assert_eq!(collect_disk_chunks(&out).len(), 1);
     }
 }

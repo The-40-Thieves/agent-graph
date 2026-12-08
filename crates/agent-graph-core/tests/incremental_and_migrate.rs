@@ -316,7 +316,7 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
     // Delete p1 from disk and verify GapState::SourcePruned is reported.
     std::fs::remove_file(&p1).unwrap();
     let roots = BTreeMap::from([("codex".to_string(), codex_root)]);
-    let gaps = compute_gaps(&out, &roots, None);
+    let gaps = compute_gaps(&out, &roots, None).unwrap();
     let k1 = manifest_key(&p1);
     assert_eq!(
         gaps.items.iter().find(|i| i.source_key == k1).unwrap().state,
@@ -324,7 +324,7 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
     );
 
     // Rebuild a brand-new DuckDB purely from mirrored snapshots without touching live dirs.
-    let index = load_mirror_index(&out);
+    let index = load_mirror_index(&out).unwrap();
     let mat_dir = tmp.path().join("mat");
     let mut archived_emits = Vec::new();
     for (idx, snap) in index.snapshots.values().enumerate() {

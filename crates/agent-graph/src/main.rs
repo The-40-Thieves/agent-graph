@@ -225,6 +225,36 @@ fn refuse_rebuild(at_risk: &[(String, Option<String>)], reason: &str, where_str:
     true
 }
 
+fn backfill_unchanged_mirror(
+    out_dir: &Path,
+    mirror_idx: &mut MirrorIndex,
+    plan: &Plan,
+    prior_files: &BTreeMap<String, FileEntry>,
+    quiet: bool,
+) -> bool {
+    let mut dirty = false;
+    for key in &plan.seen_paths {
+        if plan.todo_paths.contains(key) || mirror_idx.snapshots.contains_key(key) {
+            continue;
+        }
+        let Some(entry) = prior_files.get(key) else {
+            continue;
+        };
+        let path = PathBuf::from(key);
+        if !path.exists() {
+            continue;
+        }
+        match capture_file_into_index(mirror_idx, out_dir, &entry.agent, &path, &entry.sessions) {
+            Ok(_) => dirty = true,
+            Err(err) if !quiet => {
+                eprintln!("  warning: mirror backfill failed for {key}: {err}");
+            }
+            Err(_) => {}
+        }
+    }
+    dirty
+}
+
 fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -301,6 +331,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         .flat_map(|e| e.sessions.iter().cloned())
         .collect();
 
+    let mut mirror_idx: Option<MirrorIndex> = if args.no_mirror {
+        None
+    } else {
+        Some(load_mirror_index(&out_dir)?)
+    };
+
     if !plan.full && plan.n_files() == 0 && plan.stale_sessions.is_empty() {
         let restored_sessions: Vec<String> = plan
             .seen_paths
@@ -311,6 +347,11 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             .collect();
         if !args.schema_v1 {
             mark_pruned_flags(&db_path, &newly_pruned_sessions, &restored_sessions)?;
+        }
+        if let Some(ref mut m_idx) = mirror_idx
+            && backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet)
+        {
+            save_mirror_index(&out_dir, m_idx)?;
         }
         let next_manifest = Manifest {
             version: 1,
@@ -344,11 +385,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         Some(IncrementalStreamLoader::new(&db_path, args.schema_v1)?)
     };
 
-    let mut mirror_idx: Option<MirrorIndex> = if args.no_mirror {
-        None
-    } else {
-        Some(load_mirror_index(&out_dir))
-    };
+    if let Some(ref mut m_idx) = mirror_idx {
+        backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet);
+    }
 
     let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
     let mut batch_steps = 0usize;
@@ -378,14 +417,16 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         for (idx, path) in files.iter().enumerate() {
             let fresh = stat_entry(path);
             let key = manifest_key(path);
-            if let Some(ref mut m_idx) = mirror_idx
-                && let Err(err) = capture_file_into_index(m_idx, &out_dir, agent, path, &[])
-                && !args.quiet
-            {
-                eprintln!("  warning: mirror capture failed for {}: {err}", path.display());
-            }
             match parse_agent_file(agent, path, text_mode) {
                 Ok(emit) => {
+                    if emit.bad_lines > 0 {
+                        let _ = quarantine_file(
+                            &out_dir,
+                            path,
+                            "input",
+                            &format!("malformed JSONL lines: {}", emit.bad_lines),
+                        );
+                    }
                     sessions_c += emit.sessions.len();
                     steps_c += emit.steps.len();
                     calls_c += emit.tool_calls.len();
@@ -399,9 +440,14 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     let sess_ids: Vec<String> =
                         emit.sessions.iter().map(|s| s.session_id.clone()).collect();
                     if let Some(ref mut m_idx) = mirror_idx
-                        && let Some(snap) = m_idx.snapshots.get_mut(&key)
+                        && (emit.bad_lines == 0
+                            || !emit.steps.is_empty()
+                            || !m_idx.snapshots.contains_key(&key))
+                        && let Err(err) =
+                            capture_file_into_index(m_idx, &out_dir, agent, path, &sess_ids)
+                        && !args.quiet
                     {
-                        snap.sessions = sess_ids.clone();
+                        eprintln!("  warning: mirror capture failed for {}: {err}", path.display());
                     }
                     if let Some((size, mtime_ns)) = fresh {
                         parsed_files.insert(
@@ -642,7 +688,7 @@ fn run_extract_from_archive(
     let started = Instant::now();
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
     let fingerprint = current_fingerprint(args.schema_v1);
-    let index = load_mirror_index(out_dir);
+    let index = load_mirror_index(out_dir)?;
     if index.snapshots.is_empty() {
         bail!("no mirrored snapshots found under {}", out_dir.display());
     }
@@ -786,7 +832,7 @@ fn run_status(args: OutArgs) -> anyhow::Result<ExitCode> {
         println!("manifest: (none)");
     }
 
-    let gaps = compute_gaps(&out_dir, &BTreeMap::new(), manifest.as_ref());
+    let gaps = compute_gaps(&out_dir, &BTreeMap::new(), manifest.as_ref())?;
     if gaps.items.is_empty() {
         println!("gaps: (none tracked)");
     } else {
