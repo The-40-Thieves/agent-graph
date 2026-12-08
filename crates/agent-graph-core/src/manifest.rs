@@ -172,7 +172,7 @@ pub fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
 
-fn system_time_to_ns(ts: std::time::SystemTime) -> Option<i128> {
+pub(crate) fn system_time_to_ns(ts: std::time::SystemTime) -> Option<i128> {
     match ts.duration_since(UNIX_EPOCH) {
         Ok(d) => i128::try_from(d.as_nanos()).ok(),
         Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),

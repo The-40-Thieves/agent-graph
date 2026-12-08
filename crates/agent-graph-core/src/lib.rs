@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod manifest;
+pub mod mirror;
 pub mod model;
 pub mod paths;
 pub mod redact;
