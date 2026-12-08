@@ -117,6 +117,7 @@ struct ListSessionsParams {
     credential: Option<String>,
     root_id: Option<String>,
     agent: Option<String>,
+    source_id: Option<String>,
     include_subagents: Option<bool>,
     include_pruned: Option<bool>,
     limit: Option<usize>,
@@ -148,6 +149,7 @@ struct FileHistoryParams {
     #[serde(default)]
     include_inferred: bool,
     agent: Option<String>,
+    source_id: Option<String>,
     limit: Option<usize>,
     max_tokens: Option<usize>,
     fields: Option<Vec<String>>,
@@ -160,6 +162,7 @@ struct PackParams {
     path: String,
     #[serde(default)]
     include_inferred: bool,
+    source_id: Option<String>,
     max_touches: Option<usize>,
     max_steps_per_session: Option<usize>,
     max_tokens: Option<usize>,
@@ -173,6 +176,7 @@ struct SearchParams {
     query: String,
     mode: Option<String>,
     agent: Option<String>,
+    source_id: Option<String>,
     role: Option<String>,
     session_id: Option<String>,
     #[serde(default)]
@@ -188,6 +192,7 @@ struct AnalyticsParams {
     credential: Option<String>,
     root_id: Option<String>,
     agent: Option<String>,
+    source_id: Option<String>,
     #[serde(default)]
     include_pruned: bool,
     since: Option<String>,
@@ -257,6 +262,7 @@ impl AgentGraphMcp {
             credential: p.credential,
             root_id: p.root_id,
             agent: p.agent,
+            source_id: p.source_id,
             include_subagents: p.include_subagents,
             include_pruned: p.include_pruned,
             limit: p.limit,
@@ -295,6 +301,7 @@ impl AgentGraphMcp {
             path: p.path,
             include_inferred: p.include_inferred,
             agent: p.agent,
+            source_id: p.source_id,
             limit: p.limit,
             budget: BudgetOptions {
                 max_tokens: p.max_tokens,
@@ -310,6 +317,7 @@ impl AgentGraphMcp {
             root_id: p.root_id,
             path: p.path,
             include_inferred: p.include_inferred,
+            source_id: p.source_id,
             max_touches: p.max_touches,
             max_steps_per_session: p.max_steps_per_session,
             budget: BudgetOptions {
@@ -327,6 +335,7 @@ impl AgentGraphMcp {
             query: p.query,
             mode: p.mode,
             agent: p.agent,
+            source_id: p.source_id,
             role: p.role,
             session_id: p.session_id,
             include_pruned: p.include_pruned,
@@ -345,6 +354,7 @@ impl AgentGraphMcp {
             credential: p.credential,
             root_id: p.root_id,
             agent: p.agent,
+            source_id: p.source_id,
             include_pruned: p.include_pruned,
             since: p.since,
             until: p.until,

@@ -350,6 +350,7 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         format!("{orig} {v}")
     });
 
+    let workspace_original = project.clone();
     emit.sessions.push(SessionRow {
         session_id,
         thread_id,
@@ -368,6 +369,9 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         n_tool_calls: n_tools,
         cli_version,
         source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
     });
 
     Ok(emit)

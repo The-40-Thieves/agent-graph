@@ -7,6 +7,7 @@ pub mod mcp_service;
 pub mod mirror;
 pub mod model;
 pub mod paths;
+pub mod provenance;
 pub mod redact;
 pub mod store;
 pub mod timestamp;

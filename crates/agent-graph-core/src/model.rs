@@ -11,8 +11,8 @@ pub const DERIVATION_VERSION: i64 = 1;
 /// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
 pub const SCHEMA_VERSION_PARITY: u32 = 1;
 
-/// Current Rust schema version adding `source_pruned` and per-step token usage columns.
-pub const SCHEMA_VERSION_CURRENT: u32 = 2;
+/// Current Rust schema version adding `source_pruned`, per-step token usage, and provenance columns.
+pub const SCHEMA_VERSION_CURRENT: u32 = 3;
 
 /// Controls how much step/tool text is stored and whether credentials are redacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +85,9 @@ pub struct SessionRow {
     pub n_tool_calls: i64,
     pub cli_version: Option<String>,
     pub source_pruned: bool,
+    pub source_id: Option<String>,
+    pub source_kind: Option<String>,
+    pub workspace_original: Option<String>,
 }
 
 /// One row in the `steps` table.

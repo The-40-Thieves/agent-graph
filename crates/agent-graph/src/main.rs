@@ -2,11 +2,12 @@
 
 use agent_graph_core::adapters::{ALL_AGENTS, default_root, home_dir, parse_agent_file};
 use agent_graph_core::host::{
-    ConfigRootRegistry, HostContext, RegisteredRoot,
+    ConfigRootRegistry, FileHistoryQuery, HostContext, LocalDuckDbStore, RegisteredRoot,
+    SessionFilter, Store,
 };
 use agent_graph_core::manifest::{
-    FileEntry, Manifest, Plan, build_plan, default_agents, history_at_risk, load_manifest,
-    manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
+    FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
+    load_manifest, manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
@@ -14,9 +15,14 @@ use agent_graph_core::mirror::{
     list_quarantine, load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune,
     quarantine_file, save_mirror_index, verify_all,
 };
+use agent_graph_core::paths::{normalize_path, path_key};
+use agent_graph_core::provenance::{
+    ProvenanceConfig, apply_provenance, pull_remote_db_via_rsync, read_source_stats,
+    sync_pull_additive,
+};
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    mark_pruned_flags, migrate_in_place, print_report, read_counts,
+    default_local_source_id, mark_pruned_flags, migrate_in_place, print_report, read_counts,
 };
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use anyhow::{Context, bail};
@@ -55,6 +61,14 @@ enum Commands {
     Quarantine(QuarantineArgs),
     /// Return a windowed, redacted Markdown/JSON slice of a session (used by post-compaction hooks).
     SessionSlice(SessionSliceArgs),
+    /// Show multi-machine source breakdown and timeline statistics.
+    Stats(StatsArgs),
+    /// Additively pull sessions from another machine's DuckDB store (never deletes local rows).
+    SyncPull(SyncPullArgs),
+    #[command(hide = true)]
+    FileHistoryJson(FileHistoryJsonArgs),
+    #[command(hide = true)]
+    SessionsJson(SessionsJsonArgs),
 }
 
 #[derive(Debug, Args)]
@@ -83,6 +97,10 @@ struct ExtractArgs {
     no_mirror: bool,
     #[arg(long)]
     from_archive: bool,
+    #[arg(long)]
+    source_id: Option<String>,
+    #[arg(long)]
+    machines_config: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -180,6 +198,70 @@ struct SessionSliceArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct StatsArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    by_source: bool,
+    #[arg(long)]
+    timeline: bool,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SyncPullArgs {
+    #[arg(long)]
+    source_id: String,
+    #[arg(long)]
+    from_db: Option<PathBuf>,
+    #[arg(long)]
+    remote: Option<String>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    machines_config: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, default_value = "30")]
+    timeout_secs: u64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct FileHistoryJsonArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    path: String,
+    #[arg(long)]
+    include_inferred: bool,
+    #[arg(long, default_value = "50")]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct SessionsJsonArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    project_prefix: Option<String>,
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    include_subagents: bool,
+    #[arg(long)]
+    include_pruned: bool,
+    #[arg(long, default_value = "50")]
+    limit: usize,
+    #[arg(long, default_value = "0")]
+    offset: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -304,8 +386,22 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         eprintln!("WARNING: --text raw keeps unredacted credentials in the database.");
     }
 
+    let (prov_cfg, local_source_id) = load_provenance_and_source(
+        &out_dir,
+        args.machines_config.as_deref(),
+        args.source_id.as_deref(),
+    )?;
+
     if args.from_archive {
-        return run_extract_from_archive(&args, &out_dir, &db_path, &manifest_path, text_mode);
+        return run_extract_from_archive(
+            &args,
+            &out_dir,
+            &db_path,
+            &manifest_path,
+            text_mode,
+            &prov_cfg,
+            &local_source_id,
+        );
     }
 
     let agents = match args.agents {
@@ -321,9 +417,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     };
     let roots = parse_roots(&args.roots)?;
     let fingerprint = current_fingerprint(args.schema_v1);
+    let prov_fp = prov_cfg.fingerprint(&local_source_id);
     let prior_manifest = load_manifest(&manifest_path);
 
-    let plan: Plan = build_plan(
+    let plan: Plan = build_plan_with_provenance(
         &agents,
         &roots,
         args.incremental,
@@ -332,6 +429,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         text_mode.as_manifest_str(),
         &fingerprint,
         DERIVATION_VERSION,
+        Some(&prov_fp),
         args.limit,
     );
 
@@ -388,6 +486,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             text_mode: text_mode.as_manifest_str().to_string(),
             schema_fingerprint: fingerprint,
             derivation_version: DERIVATION_VERSION,
+            provenance_fingerprint: Some(prov_fp),
             built_at: now.clone(),
             files: merge_files(&prior_files, &BTreeMap::new(), &plan, &now),
         };
@@ -448,7 +547,8 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             let fresh = stat_entry(path);
             let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
-                Ok(emit) => {
+                Ok(mut emit) => {
+                    apply_provenance(&mut emit, &prov_cfg, &local_source_id, "local");
                     if emit.bad_lines > 0 {
                         let _ = quarantine_file(
                             &out_dir,
@@ -582,6 +682,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         text_mode: text_mode.as_manifest_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
+        provenance_fingerprint: Some(prov_fp),
         built_at: now,
         files: next_files,
     };
@@ -683,6 +784,11 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
                 mark_pruned_flags(&db_path, &pruned_sessions, &[])?;
                 let fp = current_fingerprint(false);
                 m.schema_fingerprint = fp.clone();
+                if m.provenance_fingerprint.is_none()
+                    && let Ok((cfg, src_id)) = load_provenance_and_source(parent, None, None)
+                {
+                    m.provenance_fingerprint = Some(cfg.fingerprint(&src_id));
+                }
                 m.built_at = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
                 write_manifest(&manifest_path, &m)?;
                 println!(
@@ -708,12 +814,32 @@ fn stage_archive_path(root: &Path, idx: usize, source_key: &str) -> PathBuf {
     dest
 }
 
+fn load_provenance_and_source(
+    out_dir: &Path,
+    explicit_cfg: Option<&Path>,
+    explicit_source: Option<&str>,
+) -> anyhow::Result<(ProvenanceConfig, String)> {
+    let cfg_path = explicit_cfg
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("machines.json"));
+    let cfg = ProvenanceConfig::load_or_default(&cfg_path)?;
+    let source_id = explicit_source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| cfg.local_source_id.clone())
+        .unwrap_or_else(default_local_source_id);
+    Ok((cfg, source_id))
+}
+
 fn run_extract_from_archive(
     args: &ExtractArgs,
     out_dir: &Path,
     db_path: &Path,
     manifest_path: &Path,
     text_mode: TextMode,
+    prov_cfg: &ProvenanceConfig,
+    local_source_id: &str,
 ) -> anyhow::Result<ExitCode> {
     let started = Instant::now();
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
@@ -775,6 +901,7 @@ fn run_extract_from_archive(
                         s.source_pruned = !on_disk;
                     }
                 }
+                apply_provenance(&mut emit, prov_cfg, local_source_id, "local");
                 for (rk, rv) in &emit.redactions {
                     *total_redactions.entry(rk.clone()).or_insert(0) += rv;
                 }
@@ -819,11 +946,13 @@ fn run_extract_from_archive(
         return Ok(ExitCode::from(3));
     }
     let counts = loader.finish()?;
+    let prov_fp = prov_cfg.fingerprint(local_source_id);
     let next_manifest = Manifest {
         version: 1,
         text_mode: text_mode.as_manifest_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
+        provenance_fingerprint: Some(prov_fp),
         built_at: now,
         files: next_files,
     };
@@ -1075,6 +1204,119 @@ fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_stats(args: StatsArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let show_timeline = args.timeline;
+    let _ = args.by_source;
+    let report = read_source_stats(&db_path, args.source.as_deref(), show_timeline)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Sources ({}):", db_path.display());
+    if report.by_source.is_empty() {
+        println!("  (none)");
+    } else {
+        for r in &report.by_source {
+            println!(
+                "  {:<14} kind={:<7} sessions={:>5} steps={:>7} calls={:>6} agents=[{}] last={}",
+                r.source_id,
+                r.source_kind,
+                r.sessions,
+                r.steps,
+                r.tool_calls,
+                r.agents.join(","),
+                r.last_at.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if show_timeline {
+        println!("\nTimeline by source:");
+        for t in &report.timeline {
+            println!(
+                "  {}  {:<14} sessions={:>4} steps={:>6} calls={:>5}",
+                t.day, t.source_id, t.sessions, t.steps, t.tool_calls
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let local_db = out_dir.join("agentgraph.duckdb");
+    let (cfg, _) = load_provenance_and_source(
+        &out_dir,
+        args.machines_config.as_deref(),
+        None,
+    )?;
+
+    let staging = tempfile::tempdir()?;
+    let remote_db = match (&args.from_db, &args.remote) {
+        (Some(p), None) => p.clone(),
+        (None, Some(remote_id)) => {
+            let spec = cfg
+                .remotes
+                .iter()
+                .find(|r| r.source_id == *remote_id)
+                .with_context(|| format!("unknown remote '{remote_id}' in machines.json"))?;
+            pull_remote_db_via_rsync(spec, staging.path(), args.timeout_secs)?
+        }
+        _ => bail!("specify exactly one of --from-db <PATH> or --remote <SOURCE_ID>"),
+    };
+
+    let report = sync_pull_additive(&local_db, &remote_db, &cfg, &args.source_id, args.dry_run)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{} source='{}': added={}, updated={}, kept_local_only={}, steps_added={}, touches_added={}",
+            if report.dry_run { "DRY-RUN" } else { "SYNCED" },
+            report.source_id,
+            report.sessions_added,
+            report.sessions_updated,
+            report.sessions_kept_local_only,
+            report.steps_added,
+            report.file_touches_added
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_file_history_json(args: FileHistoryJsonArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let store = LocalDuckDbStore::new(db_path);
+    let norm = normalize_path(Some(&args.path)).unwrap_or(args.path);
+    let touches = store.file_history(&FileHistoryQuery {
+        path_key: path_key(&norm),
+        observed_only: !args.include_inferred,
+        agent: None,
+        source_id: None,
+        limit: args.limit,
+    })?;
+    println!("{}", serde_json::to_string(&touches)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_sessions_json(args: SessionsJsonArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let store = LocalDuckDbStore::new(db_path);
+    let sessions = store.list_sessions(&SessionFilter {
+        project_prefix: args.project_prefix,
+        agent: args.agent,
+        source_id: None,
+        include_subagents: args.include_subagents,
+        include_pruned: args.include_pruned,
+        limit: args.limit,
+        offset: args.offset,
+    })?;
+    println!("{}", serde_json::to_string(&sessions)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -1092,6 +1334,10 @@ fn main() -> ExitCode {
         Commands::Mirror(args) => run_mirror(args),
         Commands::Quarantine(args) => run_quarantine(args),
         Commands::SessionSlice(args) => run_session_slice(args),
+        Commands::Stats(args) => run_stats(args),
+        Commands::SyncPull(args) => run_sync_pull(args),
+        Commands::FileHistoryJson(args) => run_file_history_json(args),
+        Commands::SessionsJson(args) => run_sessions_json(args),
     };
     match res {
         Ok(code) => code,

@@ -30,6 +30,8 @@ pub struct Manifest {
     pub text_mode: String,
     pub schema_fingerprint: String,
     pub derivation_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_fingerprint: Option<String>,
     pub built_at: String,
     #[serde(default)]
     pub files: BTreeMap<String, FileEntry>,
@@ -297,6 +299,60 @@ pub fn build_plan(
         }
     }
 
+    plan
+}
+
+/// Build an extraction plan while invalidating incremental reuse when provenance settings change.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_plan_with_provenance(
+    agents: &[String],
+    roots: &BTreeMap<String, PathBuf>,
+    incremental: bool,
+    db_exists: bool,
+    manifest: Option<&Manifest>,
+    text_mode: &str,
+    fingerprint: &str,
+    derivation: i64,
+    provenance_fingerprint: Option<&str>,
+    limit: Option<usize>,
+) -> Plan {
+    let mut plan = build_plan(
+        agents,
+        roots,
+        incremental,
+        db_exists,
+        manifest,
+        text_mode,
+        fingerprint,
+        derivation,
+        limit,
+    );
+    if plan.full {
+        return plan;
+    }
+    let prior_fp = manifest.and_then(|m| m.provenance_fingerprint.as_deref());
+    if prior_fp != provenance_fingerprint {
+        let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for agent in agents {
+            let root = roots
+                .get(agent)
+                .cloned()
+                .unwrap_or_else(|| default_root(agent));
+            let mut files = iter_agent_files(agent, &root);
+            if let Some(lim) = limit {
+                files.truncate(lim);
+            }
+            listed.insert(agent.clone(), files);
+        }
+        plan = Plan {
+            agent_files: listed,
+            roots: roots.clone(),
+            full: true,
+            reason: "provenance settings changed".to_string(),
+            ..Plan::default()
+        };
+    }
     plan
 }
 

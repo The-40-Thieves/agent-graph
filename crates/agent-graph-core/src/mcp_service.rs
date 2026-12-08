@@ -216,7 +216,7 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 10] = [
+const COLLECTION_KEYS: [&str; 11] = [
     "projects",
     "sessions",
     "steps",
@@ -224,6 +224,7 @@ const COLLECTION_KEYS: [&str; 10] = [
     "hits",
     "memories",
     "by_agent",
+    "by_source",
     "top_tools",
     "roots",
     "tools",
@@ -416,11 +417,36 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
                 arr.truncate(target_len);
                 truncated_fields.insert(k);
             }
+        } else if let Some(drop_sess_key) = map
+            .get("session")
+            .and_then(Value::as_object)
+            .and_then(|sess_map| {
+                sess_map
+                    .iter()
+                    .filter(|(k, _)| {
+                        !matches!(k.as_str(), "session_id" | "agent" | "trust_tier")
+                    })
+                    .max_by_key(|(_, v)| {
+                        if v.is_null() {
+                            usize::MAX
+                        } else {
+                            serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)
+                        }
+                    })
+                    .map(|(k, _)| k.clone())
+            })
+        {
+            if let Some(Value::Object(sess_map)) = map.get_mut("session") {
+                sess_map.remove(&drop_sess_key);
+                truncated_fields.insert("session".to_string());
+            }
         } else {
-            // Next drop the largest top-level field (preserving `window` & `session` until last).
+            // Next drop the largest top-level field (preserving `window`, `steps`, & `session` until last).
             let candidate_key = map
                 .iter()
-                .filter(|(k, _)| k.as_str() != "window" && k.as_str() != "session")
+                .filter(|(k, _)| {
+                    !matches!(k.as_str(), "window" | "session" | "steps")
+                })
                 .max_by_key(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
                 .or_else(|| {
                     map.iter()
@@ -485,6 +511,8 @@ pub struct ListSessionsRequest {
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
     pub include_subagents: Option<bool>,
     #[serde(default)]
     pub include_pruned: Option<bool>,
@@ -531,6 +559,8 @@ pub struct FileHistoryRequest {
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
     pub budget: BudgetOptions,
@@ -545,6 +575,8 @@ pub struct McpPackRequest {
     pub path: String,
     #[serde(default)]
     pub include_inferred: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
     #[serde(default)]
     pub max_touches: Option<usize>,
     #[serde(default)]
@@ -564,6 +596,8 @@ pub struct SearchRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -586,6 +620,8 @@ pub struct AnalyticsRequest {
     pub root_id: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     #[serde(default)]
     pub include_pruned: bool,
     #[serde(default)]
@@ -873,12 +909,12 @@ impl McpService {
                 {"name": "describe_surface", "description": "Self-description of the agent-graph MCP surface, parameters, and contracts."},
                 {"name": "graph_status", "description": "Health, table counts, schema fingerprint, freshness, and caller-authorized roots."},
                 {"name": "list_projects", "description": "List indexed projects strictly inside the caller's authorized registered roots."},
-                {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier per session."},
+                {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier and source_id provenance/filtering."},
                 {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination)."},
-                {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default)."},
-                {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff."},
-                {"name": "search", "description": "Search session steps strictly inside authorized roots (exact/lexical baseline)."},
-                {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots."},
+                {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
+                {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
+                {"name": "search", "description": "Search session steps strictly inside authorized roots (exact/lexical baseline; supports source_id filter)."},
+                {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots with by_source & source_id filtering."},
                 {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."}
             ]
         });
@@ -1075,6 +1111,7 @@ impl McpService {
             let batch = match self.ctx.store.list_sessions(&SessionFilter {
                 project_prefix: None,
                 agent: req.agent.clone(),
+                source_id: req.source_id.clone(),
                 include_subagents,
                 include_pruned,
                 limit: batch_size,
@@ -1149,11 +1186,18 @@ impl McpService {
                     .project
                     .as_deref()
                     .map(|p| self.redact_str(p, &mut redaction_hits));
+                let workspace_original = s
+                    .workspace_original
+                    .as_deref()
+                    .map(|w| self.redact_str(w, &mut redaction_hits));
                 json!({
                     "session_id": s.session_id,
                     "thread_id": s.thread_id,
                     "root_id": root_id_matched,
                     "agent": s.agent,
+                    "source_id": s.source_id,
+                    "source_kind": s.source_kind,
+                    "workspace_original": workspace_original,
                     "title": title,
                     "started_at": s.started_at,
                     "ended_at": s.ended_at,
@@ -1521,6 +1565,12 @@ impl McpService {
                 "session_id": sess.session_id,
                 "root_id": matched_root_id,
                 "agent": sess.agent,
+                "source_id": sess.source_id,
+                "source_kind": sess.source_kind,
+                "workspace_original": sess
+                    .workspace_original
+                    .as_deref()
+                    .map(|w| self.redact_str(w, &mut redaction_hits)),
                 "title": red_title,
                 "started_at": sess.started_at,
                 "ended_at": sess.ended_at,
@@ -1679,6 +1729,7 @@ impl McpService {
             path_key: path_key(&resolved.canonical_path),
             observed_only,
             agent: req.agent.clone(),
+            source_id: req.source_id.clone(),
             limit: (limit * 4).clamp(50, 1000),
         }) {
             Ok(t) => t,
@@ -1752,6 +1803,7 @@ impl McpService {
                 "step_id": t.step_id,
                 "session_id": t.session_id,
                 "agent": t.agent,
+                "source_id": t.source_id,
                 "path": red_path,
                 "op": t.op,
                 "collection_method": t.collection_method,
@@ -1815,7 +1867,7 @@ impl McpService {
                 &req.budget,
             );
         }
-        let pack = match crate::host::build_signed_pack(
+        let pack = match crate::host::build_signed_pack_for_source(
             &self.ctx,
             &PackRequest {
                 credential: req.credential.as_deref(),
@@ -1825,6 +1877,7 @@ impl McpService {
                 max_touches: req.max_touches.unwrap_or(50).clamp(1, 200),
                 max_steps_per_session: req.max_steps_per_session.unwrap_or(20).clamp(1, 100),
             },
+            req.source_id.as_deref(),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -1976,6 +2029,7 @@ impl McpService {
                 mode: mode_applied.to_string(),
                 project_prefix: None,
                 agent: req.agent.clone(),
+                source_id: req.source_id.clone(),
                 role: req.role.clone(),
                 session_id: req.session_id.clone(),
                 include_pruned: req.include_pruned,
@@ -2072,6 +2126,7 @@ impl McpService {
                     "session_id": h.session_id,
                     "root_id": matched_root,
                     "agent": h.agent,
+                    "source_id": h.source_id,
                     "seq": h.seq,
                     "role": h.role,
                     "kind": h.kind,
@@ -2142,6 +2197,7 @@ impl McpService {
             let batch = match self.ctx.store.list_sessions(&SessionFilter {
                 project_prefix: None,
                 agent: req.agent.clone(),
+                source_id: req.source_id.clone(),
                 include_subagents: true,
                 include_pruned: req.include_pruned,
                 limit: batch_size,
@@ -2188,6 +2244,7 @@ impl McpService {
         let summary = match self.ctx.store.analytics(&AnalyticsFilter {
             project_prefix: None,
             agent: req.agent.clone(),
+            source_id: req.source_id.clone(),
             include_pruned: req.include_pruned,
             since: req.since.clone(),
             until: req.until.clone(),
@@ -2217,6 +2274,7 @@ impl McpService {
                 "cache_read_tokens": summary.total_cache_read_tokens,
             },
             "by_agent": summary.by_agent,
+            "by_source": summary.by_source,
             "top_tools": summary.top_tools,
             "skill_counts": [],
         });

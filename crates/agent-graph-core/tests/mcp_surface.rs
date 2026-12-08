@@ -93,6 +93,9 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 n_tool_calls: 2,
                 cli_version: Some("1.0".to_string()),
                 source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             },
             SessionRow {
                 session_id: "sess-a-older".to_string(),
@@ -112,6 +115,9 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 n_tool_calls: 0,
                 cli_version: None,
                 source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             },
             SessionRow {
                 session_id: "sess-a-pruned-newest".to_string(),
@@ -131,6 +137,9 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 n_tool_calls: 0,
                 cli_version: None,
                 source_pruned: true,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             },
             SessionRow {
                 session_id: "sess-b-repo2".to_string(),
@@ -150,6 +159,9 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 n_tool_calls: 1,
                 cli_version: None,
                 source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             },
             SessionRow {
                 session_id: "sess-cross-leak".to_string(),
@@ -169,6 +181,9 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                 n_tool_calls: 1,
                 cli_version: None,
                 source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             },
         ],
         steps: vec![
@@ -454,6 +469,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
         derivation_version: DERIVATION_VERSION,
         built_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
         files: BTreeMap::new(),
+        ..Default::default()
     };
     write_manifest(&out_dir.join("manifest.json"), &manifest).unwrap();
 
@@ -884,6 +900,9 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
                 n_tool_calls: 0,
                 cli_version: None,
                 source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
             });
         }
     }
@@ -905,6 +924,9 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
         n_tool_calls: 0,
         cli_version: None,
         source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original: None,
     });
 
     let mut steps = Vec::with_capacity(20_050);
