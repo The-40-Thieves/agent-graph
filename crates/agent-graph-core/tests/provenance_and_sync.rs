@@ -7,7 +7,7 @@ use agent_graph_core::mcp_service::{
     AnalyticsRequest, FileHistoryRequest, ListSessionsRequest, McpService, SearchRequest,
 };
 use agent_graph_core::model::{FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow};
-use agent_graph_core::paths::path_key;
+use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::provenance::{
     PathMappingRule, ProvenanceConfig, RemoteMachineSpec, RemoteQueryClient, WorktreeMappingRule,
     apply_provenance, federated_file_history, federated_list_sessions, read_source_stats,
@@ -101,6 +101,19 @@ fn test_v2_to_v3_migration_backfills_provenance() {
 #[test]
 fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     let tmp = TempDir::new().unwrap();
+    let local_projects = tmp.path().join("local-projects");
+    let local_demo = local_projects.join("demo");
+    std::fs::create_dir_all(local_demo.join("src")).unwrap();
+    let canonical_projects = std::fs::canonicalize(&local_projects).unwrap();
+    let raw_projects = canonical_projects.to_string_lossy().replace('\\', "/");
+    let stripped_projects = raw_projects.strip_prefix("//?/").unwrap_or(&raw_projects);
+    let local_projects_str =
+        normalize_path(Some(stripped_projects)).unwrap_or_else(|| stripped_projects.to_string());
+    let local_demo_str = format!("{local_projects_str}/demo");
+    let local_demo_key = path_key(&local_demo_str);
+    let local_lib_str = format!("{local_demo_str}/src/lib.rs");
+    let local_lib_key = path_key(&local_lib_str);
+
     let pc_db = tmp.path().join("pc.duckdb");
     let cave_db = tmp.path().join("cave.duckdb");
     let t_pc = Utc::now().naive_utc();
@@ -112,7 +125,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
             source_id: "cave-oci".to_string(),
             agent: None,
             from_prefix: "/home/ubuntu/projects".to_string(),
-            to_prefix: "E:/Projects".to_string(),
+            to_prefix: local_projects_str.clone(),
         }],
         worktree_mappings: Vec::new(),
         remotes: Vec::new(),
@@ -124,12 +137,12 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 session_id: "pc-sess-1".to_string(),
                 thread_id: None,
                 agent: "claude".to_string(),
-                source_path: "E:/logs/pc1.jsonl".to_string(),
+                source_path: format!("{local_projects_str}/logs/pc1.jsonl"),
                 title: Some("PC session".to_string()),
                 started_at: Some(t_pc),
                 ended_at: Some(t_pc),
-                project: Some("E:/Projects/demo".to_string()),
-                project_key: Some("e:/projects/demo".to_string()),
+                project: Some(local_demo_str.clone()),
+                project_key: Some(local_demo_key.clone()),
                 git_branch: Some("main".to_string()),
                 model: None,
                 parent_session_id: None,
@@ -146,12 +159,12 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 session_id: "pc-local-only".to_string(),
                 thread_id: None,
                 agent: "codex".to_string(),
-                source_path: "E:/logs/pc2.jsonl".to_string(),
+                source_path: format!("{local_projects_str}/logs/pc2.jsonl"),
                 title: Some("Local only".to_string()),
                 started_at: Some(t_pc),
                 ended_at: Some(t_pc),
-                project: Some("E:/Projects/demo".to_string()),
-                project_key: Some("e:/projects/demo".to_string()),
+                project: Some(local_demo_str.clone()),
+                project_key: Some(local_demo_key.clone()),
                 git_branch: None,
                 model: None,
                 parent_session_id: None,
@@ -221,8 +234,8 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
             step_id: Some("pc-st-1".to_string()),
             session_id: "pc-sess-1".to_string(),
             agent: "claude".to_string(),
-            path: "E:/Projects/demo/src/lib.rs".to_string(),
-            path_key: "e:/projects/demo/src/lib.rs".to_string(),
+            path: local_lib_str,
+            path_key: local_lib_key,
             op: "edit".to_string(),
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
@@ -360,13 +373,13 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     assert_eq!(pull2.sessions_updated, 0);
     assert!(read_counts(&pc_db).unwrap().sessions >= 4);
 
-    // Query through McpService rooted at E:/Projects/demo
+    // Query through McpService rooted at local_demo_str
     let ctx = HostContext::standalone(tmp.path())
         .unwrap()
         .with_store(Arc::new(LocalDuckDbStore::new(pc_db.clone())))
         .with_roots(Arc::new(ConfigRootRegistry::from_roots(vec![RegisteredRoot {
             id: "demo".to_string(),
-            path: "E:/Projects/demo".to_string(),
+            path: local_demo_str,
             label: Some("Demo".to_string()),
             allow_subjects: Vec::new(),
             allow_inferred: true,
