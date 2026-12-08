@@ -3,6 +3,9 @@ use agent_graph_core::manifest::{
     FileEntry, Manifest, build_plan, history_at_risk, load_manifest, manifest_key, merge_files,
     stat_entry, write_manifest,
 };
+use agent_graph_core::mirror::{
+    GapState, capture_file, compute_gaps, load_mirror_index, materialize_snapshot,
+};
 use agent_graph_core::store::{
     FullStreamLoader, TableCounts, current_fingerprint, is_schema_v1, load_full, load_incremental,
     migrate_in_place, read_counts,
@@ -275,4 +278,71 @@ fn full_stream_loader_aborts_cleanly_and_batches_match_full_load() {
     let ref_counts = load_full(&ref_db, &[em1, em2], false).unwrap();
     assert_eq!(streamed_counts, ref_counts);
     assert!(identical(&db_path, &ref_db).is_empty());
+}
+
+#[test]
+fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
+    let tmp = TempDir::new().unwrap();
+    let out = tmp.path().join("archive-out");
+    let codex_root = tmp.path().join("codex");
+    let sessions_dir = codex_root.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let p1 = sessions_dir.join("roll-1.jsonl");
+    let p2 = sessions_dir.join("roll-2.jsonl");
+    std::fs::write(&p1, make_codex_fixture("r1", "src/a.rs", 2)).unwrap();
+    std::fs::write(&p2, make_codex_fixture("r2", "src/b.rs", 3)).unwrap();
+
+    let e1 = parse_agent_file("codex", &p1, TextMode::TieredRedacted).unwrap();
+    let e2 = parse_agent_file("codex", &p2, TextMode::TieredRedacted).unwrap();
+    capture_file(
+        &out,
+        "codex",
+        &p1,
+        &e1.sessions.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    capture_file(
+        &out,
+        "codex",
+        &p2,
+        &e2.sessions.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let db_orig = out.join("orig.duckdb");
+    load_full(&db_orig, &[e1, e2], false).unwrap();
+
+    // Delete p1 from disk and verify GapState::SourcePruned is reported.
+    std::fs::remove_file(&p1).unwrap();
+    let roots = BTreeMap::from([("codex".to_string(), codex_root)]);
+    let gaps = compute_gaps(&out, &roots, None).unwrap();
+    let k1 = manifest_key(&p1);
+    assert_eq!(
+        gaps.items.iter().find(|i| i.source_key == k1).unwrap().state,
+        GapState::SourcePruned
+    );
+
+    // Rebuild a brand-new DuckDB purely from mirrored snapshots without touching live dirs.
+    let index = load_mirror_index(&out).unwrap();
+    let mat_dir = tmp.path().join("mat");
+    let mut archived_emits = Vec::new();
+    for (idx, snap) in index.snapshots.values().enumerate() {
+        let fname = PathBuf::from(&snap.source_path)
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let dest = mat_dir.join(format!("s{idx}")).join(fname);
+        materialize_snapshot(&out, snap, &dest).unwrap();
+        let mut em = parse_agent_file(&snap.agent, &dest, TextMode::TieredRedacted).unwrap();
+        for s in &mut em.sessions {
+            s.source_path = snap.source_path.clone();
+        }
+        archived_emits.push(em);
+    }
+
+    let db_rebuilt = out.join("rebuilt.duckdb");
+    load_full(&db_rebuilt, &archived_emits, false).unwrap();
+    let diffs = identical(&db_orig, &db_rebuilt);
+    assert!(diffs.is_empty(), "archive rebuild differed from orig: {diffs:?}");
 }

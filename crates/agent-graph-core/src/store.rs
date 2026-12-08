@@ -709,6 +709,20 @@ pub fn load_incremental(
     loader.finish(newly_pruned_sessions, restored_sessions)
 }
 
+/// Delete specific sessions and their dependent rows from an existing DuckDB database.
+pub fn delete_sessions(db_path: &Path, session_ids: &[String]) -> anyhow::Result<TableCounts> {
+    if session_ids.is_empty() {
+        return read_counts(db_path);
+    }
+    let set: BTreeSet<String> = session_ids.iter().cloned().collect();
+    let con = Connection::open(db_path)?;
+    con.execute_batch("BEGIN TRANSACTION")?;
+    delete_stale_sessions(&con, &set)?;
+    assert_unique_keys(&con)?;
+    con.execute_batch("COMMIT")?;
+    query_counts(&con)
+}
+
 /// Update `source_pruned` flags on an existing v2 DB when nothing needed re-parsing.
 pub fn mark_pruned_flags(
     db_path: &Path,

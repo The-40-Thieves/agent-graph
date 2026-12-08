@@ -5,6 +5,11 @@ use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan, default_agents, history_at_risk, load_manifest,
     manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
 };
+use agent_graph_core::mirror::{
+    MirrorIndex, capture_file_into_index, compute_gaps, compute_storage_footprint,
+    list_quarantine, load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune,
+    quarantine_file, save_mirror_index, verify_all,
+};
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
     mark_pruned_flags, migrate_in_place, print_report, read_counts,
@@ -34,8 +39,16 @@ enum Commands {
     Migrate(MigrateArgs),
     /// Print summary stats from an existing DuckDB database.
     Report(DbArgs),
-    /// Show manifest freshness and database row counts.
+    /// Show manifest freshness, gap states, and database row counts.
     Status(OutArgs),
+    /// Show byte footprint across database, mirror chunks, indexes, and quarantine.
+    Storage(StorageArgs),
+    /// Audited forget by path glob (dry-run by default; writes plan manifest).
+    Forget(ForgetArgs),
+    /// Manage the content-addressed raw transcript mirror.
+    Mirror(MirrorArgs),
+    /// Inspect quarantined corrupt inputs and derived assets.
+    Quarantine(QuarantineArgs),
 }
 
 #[derive(Debug, Args)]
@@ -60,6 +73,10 @@ struct ExtractArgs {
     report: bool,
     #[arg(long)]
     schema_v1: bool,
+    #[arg(long)]
+    no_mirror: bool,
+    #[arg(long)]
+    from_archive: bool,
 }
 
 #[derive(Debug, Args)]
@@ -80,6 +97,65 @@ struct DbArgs {
 struct OutArgs {
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct StorageArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ForgetArgs {
+    glob: String,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    apply: bool,
+    #[arg(long)]
+    plan_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct MirrorArgs {
+    #[command(subcommand)]
+    action: MirrorCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum MirrorCommands {
+    /// Verify chunk hashes and full-file integrity for every snapshot in the mirror.
+    Verify(OutArgs),
+    /// Prune old or oversized mirror snapshots with a written dry-run audit plan.
+    Prune(MirrorPruneArgs),
+}
+
+#[derive(Debug, Args)]
+struct MirrorPruneArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    older_than: Option<u64>,
+    #[arg(long)]
+    max_size: Option<u64>,
+    #[arg(long)]
+    apply: bool,
+    #[arg(long)]
+    plan_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct QuarantineArgs {
+    #[command(subcommand)]
+    action: QuarantineCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum QuarantineCommands {
+    /// List quarantined corrupt files and reasons.
+    List(OutArgs),
 }
 
 #[derive(Debug, Serialize)]
@@ -149,8 +225,38 @@ fn refuse_rebuild(at_risk: &[(String, Option<String>)], reason: &str, where_str:
     true
 }
 
+fn backfill_unchanged_mirror(
+    out_dir: &Path,
+    mirror_idx: &mut MirrorIndex,
+    plan: &Plan,
+    prior_files: &BTreeMap<String, FileEntry>,
+    quiet: bool,
+) -> bool {
+    let mut dirty = false;
+    for key in &plan.seen_paths {
+        if plan.todo_paths.contains(key) || mirror_idx.snapshots.contains_key(key) {
+            continue;
+        }
+        let Some(entry) = prior_files.get(key) else {
+            continue;
+        };
+        let path = PathBuf::from(key);
+        if !path.exists() {
+            continue;
+        }
+        match capture_file_into_index(mirror_idx, out_dir, &entry.agent, &path, &entry.sessions) {
+            Ok(_) => dirty = true,
+            Err(err) if !quiet => {
+                eprintln!("  warning: mirror backfill failed for {key}: {err}");
+            }
+            Err(_) => {}
+        }
+    }
+    dirty
+}
+
 fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
-    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
     let manifest_path = out_dir.join("manifest.json");
 
@@ -166,6 +272,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let text_mode = TextMode::parse(&args.text).map_err(anyhow::Error::msg)?;
     if text_mode == TextMode::Raw && !args.quiet {
         eprintln!("WARNING: --text raw keeps unredacted credentials in the database.");
+    }
+
+    if args.from_archive {
+        return run_extract_from_archive(&args, &out_dir, &db_path, &manifest_path, text_mode);
     }
 
     let agents = match args.agents {
@@ -221,6 +331,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         .flat_map(|e| e.sessions.iter().cloned())
         .collect();
 
+    let mut mirror_idx: Option<MirrorIndex> = if args.no_mirror {
+        None
+    } else {
+        Some(load_mirror_index(&out_dir)?)
+    };
+
     if !plan.full && plan.n_files() == 0 && plan.stale_sessions.is_empty() {
         let restored_sessions: Vec<String> = plan
             .seen_paths
@@ -231,6 +347,11 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             .collect();
         if !args.schema_v1 {
             mark_pruned_flags(&db_path, &newly_pruned_sessions, &restored_sessions)?;
+        }
+        if let Some(ref mut m_idx) = mirror_idx
+            && backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet)
+        {
+            save_mirror_index(&out_dir, m_idx)?;
         }
         let next_manifest = Manifest {
             version: 1,
@@ -264,6 +385,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         Some(IncrementalStreamLoader::new(&db_path, args.schema_v1)?)
     };
 
+    if let Some(ref mut m_idx) = mirror_idx {
+        backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet);
+    }
+
     let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
     let mut batch_steps = 0usize;
     let mut batch_stale: BTreeSet<String> = BTreeSet::new();
@@ -291,8 +416,17 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
         for (idx, path) in files.iter().enumerate() {
             let fresh = stat_entry(path);
+            let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
                 Ok(emit) => {
+                    if emit.bad_lines > 0 {
+                        let _ = quarantine_file(
+                            &out_dir,
+                            path,
+                            "input",
+                            &format!("malformed JSONL lines: {}", emit.bad_lines),
+                        );
+                    }
                     sessions_c += emit.sessions.len();
                     steps_c += emit.steps.len();
                     calls_c += emit.tool_calls.len();
@@ -303,10 +437,19 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     for (k, v) in &emit.redactions {
                         *total_redactions.entry(k.clone()).or_insert(0) += v;
                     }
-                    let key = manifest_key(path);
+                    let sess_ids: Vec<String> =
+                        emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    if let Some(ref mut m_idx) = mirror_idx
+                        && (emit.bad_lines == 0
+                            || !emit.steps.is_empty()
+                            || !m_idx.snapshots.contains_key(&key))
+                        && let Err(err) =
+                            capture_file_into_index(m_idx, &out_dir, agent, path, &sess_ids)
+                        && !args.quiet
+                    {
+                        eprintln!("  warning: mirror capture failed for {}: {err}", path.display());
+                    }
                     if let Some((size, mtime_ns)) = fresh {
-                        let sess_ids: Vec<String> =
-                            emit.sessions.iter().map(|s| s.session_id.clone()).collect();
                         parsed_files.insert(
                             key.clone(),
                             FileEntry {
@@ -342,7 +485,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     }
                 }
                 Err(exc) => {
-                    failed_files.push(format!("{}: {exc}", path.display()));
+                    let msg = exc.to_string();
+                    let _ = quarantine_file(&out_dir, path, "input", &msg);
+                    failed_files.push(format!("{}: {msg}", path.display()));
                 }
             }
             if (idx + 1) % 100 == 0 || (idx + 1) == files.len() {
@@ -411,6 +556,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         files: next_files,
     };
     write_manifest(&manifest_path, &next_manifest)?;
+    if let Some(ref m_idx) = mirror_idx {
+        save_mirror_index(&out_dir, m_idx)?;
+    }
 
     let elapsed = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let report = ExtractReport {
@@ -517,13 +665,159 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn stage_archive_path(root: &Path, idx: usize, source_key: &str) -> PathBuf {
+    let mut dest = root.join(format!("s{idx}"));
+    for comp in Path::new(source_key).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            dest.push(seg);
+        }
+    }
+    if dest == root.join(format!("s{idx}")) {
+        dest.push(format!("{idx}.jsonl"));
+    }
+    dest
+}
+
+fn run_extract_from_archive(
+    args: &ExtractArgs,
+    out_dir: &Path,
+    db_path: &Path,
+    manifest_path: &Path,
+    text_mode: TextMode,
+) -> anyhow::Result<ExitCode> {
+    let started = Instant::now();
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let fingerprint = current_fingerprint(args.schema_v1);
+    let index = load_mirror_index(out_dir)?;
+    if index.snapshots.is_empty() {
+        bail!("no mirrored snapshots found under {}", out_dir.display());
+    }
+
+    let agent_filter: Option<BTreeSet<&str>> = args
+        .agents
+        .as_ref()
+        .map(|list| list.iter().map(String::as_str).collect());
+    let mut selected: Vec<(&String, &agent_graph_core::mirror::SnapshotEntry)> = index
+        .snapshots
+        .iter()
+        .filter(|(_, s)| agent_filter.as_ref().is_none_or(|f| f.contains(s.agent.as_str())))
+        .collect();
+    if let Some(lim) = args.limit {
+        selected.truncate(lim);
+    }
+
+    if db_path.exists() && !args.allow_history_loss {
+        let present: Vec<PathBuf> = selected
+            .iter()
+            .map(|(_, s)| PathBuf::from(&s.source_path))
+            .collect();
+        let at_risk = history_at_risk(db_path, &present)?;
+        if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
+            return Ok(ExitCode::from(3));
+        }
+    }
+
+    eprintln!(
+        "archive rebuild: {} snapshots -> {} (text={})",
+        selected.len(),
+        out_dir.display(),
+        args.text
+    );
+    let tmp = tempfile::tempdir()?;
+    let mut loader = FullStreamLoader::new(db_path, args.schema_v1)?;
+    const BATCH_MAX_FILES: usize = 32;
+    const BATCH_MAX_STEPS: usize = 50_000;
+    let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
+    let mut batch_steps = 0usize;
+    let mut next_files: BTreeMap<String, FileEntry> = BTreeMap::new();
+    let mut failed_files = Vec::new();
+    let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (idx, (key, snap)) in selected.into_iter().enumerate() {
+        let staged = stage_archive_path(tmp.path(), idx, key);
+        materialize_snapshot(out_dir, snap, &staged)?;
+        match parse_agent_file(&snap.agent, &staged, text_mode) {
+            Ok(mut emit) => {
+                let on_disk = Path::new(&snap.source_path).exists();
+                for s in &mut emit.sessions {
+                    s.source_path = snap.source_path.clone();
+                    if !args.schema_v1 {
+                        s.source_pruned = !on_disk;
+                    }
+                }
+                for (rk, rv) in &emit.redactions {
+                    *total_redactions.entry(rk.clone()).or_insert(0) += rv;
+                }
+                let sess_ids: Vec<String> =
+                    emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                next_files.insert(
+                    key.clone(),
+                    FileEntry {
+                        agent: snap.agent.clone(),
+                        size: snap.size,
+                        mtime_ns: snap.mtime_ns,
+                        sessions: sess_ids,
+                        pruned: if on_disk { None } else { Some(true) },
+                        pruned_at: if on_disk { None } else { Some(now.clone()) },
+                    },
+                );
+                batch_steps += emit.steps.len();
+                batch.push(emit);
+                if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
+                    loader.append_batch(&batch)?;
+                    batch.clear();
+                    batch_steps = 0;
+                }
+            }
+            Err(exc) => {
+                let msg = exc.to_string();
+                let _ = quarantine_file(out_dir, &staged, "input", &msg);
+                failed_files.push(format!("{key}: {msg}"));
+            }
+        }
+    }
+    if !batch.is_empty() {
+        loader.append_batch(&batch)?;
+        batch.clear();
+    }
+    let counts = loader.finish()?;
+    let next_manifest = Manifest {
+        version: 1,
+        text_mode: text_mode.as_manifest_str().to_string(),
+        schema_fingerprint: fingerprint,
+        derivation_version: DERIVATION_VERSION,
+        built_at: now,
+        files: next_files,
+    };
+    write_manifest(manifest_path, &next_manifest)?;
+    println!(
+        "  ARCHIVE TOTAL rows: sessions={}, steps={}, tool_calls={}, file_touches={} ({:.1}s)",
+        counts.sessions,
+        counts.steps,
+        counts.tool_calls,
+        counts.file_touches,
+        started.elapsed().as_secs_f64()
+    );
+    if !total_redactions.is_empty() {
+        println!("  redacted: {total_redactions:?}");
+    }
+    if !failed_files.is_empty() {
+        println!("  failed_files={}", failed_files.len());
+    }
+    if !args.quiet {
+        print_report(db_path)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_status(args: OutArgs) -> anyhow::Result<ExitCode> {
-    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
     let manifest_path = out_dir.join("manifest.json");
 
     println!("out_dir: {}", out_dir.display());
-    if let Some(m) = load_manifest(&manifest_path) {
+    let manifest = load_manifest(&manifest_path);
+    if let Some(ref m) = manifest {
         let pruned = m.files.values().filter(|f| f.pruned == Some(true)).count();
         println!(
             "manifest: built_at={} text_mode={} derivation={} fingerprint={} files={} pruned={}",
@@ -536,6 +830,13 @@ fn run_status(args: OutArgs) -> anyhow::Result<ExitCode> {
         );
     } else {
         println!("manifest: (none)");
+    }
+
+    let gaps = compute_gaps(&out_dir, &BTreeMap::new(), manifest.as_ref())?;
+    if gaps.items.is_empty() {
+        println!("gaps: (none tracked)");
+    } else {
+        println!("gaps: {:?}", gaps.counts);
     }
 
     if db_path.exists() {
@@ -554,6 +855,109 @@ fn run_status(args: OutArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_storage(args: StorageArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
+    let fp = compute_storage_footprint(&out_dir)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&fp)?);
+    } else {
+        println!("storage: {}", fp.out_dir);
+        println!("  database:    {} bytes", fp.database_bytes);
+        println!(
+            "  mirror:      {} bytes compressed ({} bytes logical, {} snapshots, {} chunks)",
+            fp.mirror.compressed_bytes,
+            fp.mirror.logical_bytes,
+            fp.mirror.snapshots,
+            fp.mirror.chunk_files
+        );
+        println!("  indexes:     {} bytes", fp.indexes_bytes);
+        println!(
+            "  quarantine:  {} bytes ({} entries)",
+            fp.quarantine.bytes, fp.quarantine.entries
+        );
+        println!("  prune_plans: {} bytes", fp.prune_plans_bytes);
+        println!("  TOTAL:       {} bytes", fp.total_bytes);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_forget(args: ForgetArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
+    let (plan, plan_path) =
+        plan_forget(&out_dir, &args.glob, args.apply, args.plan_out.as_deref())?;
+    println!(
+        "{}: {} sources, {} sessions, {} orphan chunks ({} bytes); plan={}",
+        if plan.applied { "APPLIED" } else { "DRY-RUN" },
+        plan.matched_sources.len(),
+        plan.matched_sessions.len(),
+        plan.orphan_chunks.len(),
+        plan.reclaimable_bytes,
+        plan_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_mirror(args: MirrorArgs) -> anyhow::Result<ExitCode> {
+    match args.action {
+        MirrorCommands::Verify(out) => {
+            let out_dir = out.out.unwrap_or_else(default_out_dir);
+            let report = verify_all(&out_dir)?;
+            println!(
+                "mirror verify: {} verified, {} failed",
+                report.verified,
+                report.failed.len()
+            );
+            for (k, err) in &report.failed {
+                eprintln!("  FAILED {k}: {err}");
+            }
+            if report.failed.is_empty() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        MirrorCommands::Prune(args) => {
+            let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
+            let (plan, plan_path) = plan_mirror_prune(
+                &out_dir,
+                args.older_than,
+                args.max_size,
+                args.apply,
+                args.plan_out.as_deref(),
+            )?;
+            println!(
+                "{}: {} snapshots, {} orphan chunks ({} bytes); plan={}",
+                if plan.applied { "APPLIED" } else { "DRY-RUN" },
+                plan.matched_sources.len(),
+                plan.orphan_chunks.len(),
+                plan.reclaimable_bytes,
+                plan_path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_quarantine(args: QuarantineArgs) -> anyhow::Result<ExitCode> {
+    match args.action {
+        QuarantineCommands::List(out) => {
+            let out_dir = out.out.unwrap_or_else(default_out_dir);
+            let items = list_quarantine(&out_dir)?;
+            if items.is_empty() {
+                println!("quarantine: (empty)");
+            } else {
+                for item in items {
+                    println!(
+                        "{}  [{}]  {} bytes  {}  {}",
+                        item.id, item.kind, item.size_bytes, item.original_path, item.reason
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -566,6 +970,10 @@ fn main() -> ExitCode {
             print_report(&db).map(|()| ExitCode::SUCCESS)
         }
         Commands::Status(args) => run_status(args),
+        Commands::Storage(args) => run_storage(args),
+        Commands::Forget(args) => run_forget(args),
+        Commands::Mirror(args) => run_mirror(args),
+        Commands::Quarantine(args) => run_quarantine(args),
     };
     match res {
         Ok(code) => code,
