@@ -15,10 +15,13 @@ repository = "https://github.com/The-40-Thieves/agent-graph"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 duckdb = { version = "~1.20001", features = ["bundled"] }
+ed25519-dalek = "3.0"
 fancy-regex = "0.14"
+getrandom = "0.4"
 globset = "0.4"
 percent-encoding = "2"
 regex = "1"

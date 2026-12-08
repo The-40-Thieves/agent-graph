@@ -1,6 +1,7 @@
 //! Core transcript extraction, path provenance, manifest planning, and DuckDB storage.
 
 pub mod adapters;
+pub mod host;
 pub mod manifest;
 pub mod mirror;
 pub mod model;
