@@ -40,6 +40,11 @@ class Plan:
     # kept. A new file that re-produces an archived session id (a move or a
     # restore) is handled at load time, keyed on what it actually produced.
     stale_sessions: set[str] = field(default_factory=set)
+    # Prior sessions per normalized manifest key for changed files scheduled to
+    # be re-parsed. Only keys that actually stage have their prior rows deleted.
+    stale_by_path: dict[str, list[str]] = field(default_factory=dict)
+    # Normalized keys of transcripts scheduled for parsing in stage().
+    todo_paths: set[str] = field(default_factory=set)
     # Manifest entries whose source vanished since the last run, by source path.
     # They are marked pruned, never dropped.
     pruned_paths: set[str] = field(default_factory=set)
@@ -155,7 +160,7 @@ def build_plan(
     for agent in agents:
         root = roots.get(agent, specs[agent]["default_root"])
         files = list(specs[agent]["iter"](root))
-        if limit:
+        if limit is not None:
             files = files[:limit]
         listed[agent] = files
 
@@ -203,9 +208,12 @@ def build_plan(
                 continue
             if prior:
                 plan.changed += 1
-                plan.stale_sessions.update(prior.get("sessions", []))
+                prior_sessions = list(prior.get("sessions", []))
+                plan.stale_sessions.update(prior_sessions)
+                plan.stale_by_path[key] = prior_sessions
             else:
                 plan.added += 1
+            plan.todo_paths.add(key)
             todo.append(path)
         plan.agent_files[agent] = todo
 
@@ -242,7 +250,7 @@ def merge_files(
             files[key]["pruned"] = True
             files[key]["pruned_at"] = now
     for key in plan.seen_paths:
-        if key in files:
+        if key in files and (key not in plan.todo_paths or key in parsed):
             files[key].pop("pruned", None)
             files[key].pop("pruned_at", None)
     files.update(parsed)

@@ -17,7 +17,7 @@ from pathlib import Path
 import duckdb
 
 from agentgraph.core import DERIVATION_VERSION
-from agentgraph.extract import TABLES, main
+from agentgraph.extract import AGENTS, TABLES, main
 
 HERE = Path(__file__).resolve().parent
 WORK = HERE / ".itest"
@@ -187,6 +187,39 @@ def main_test() -> int:
     if counts(out_inc / "agentgraph.duckdb") != reference:
         print("FAIL: pruning the moved transcript dropped rows")
         return 1
+
+    print("\n=== build 4c (failed parse of returning transcript keeps archived rows) ===")
+    moved.write_bytes(deleted + b"\n")
+    db_inc = out_inc / "agentgraph.duckdb"
+    snapshot_4c = db_inc.with_name("before-failed-parse.duckdb")
+    shutil.copyfile(db_inc, snapshot_4c)
+    orig_parse = AGENTS["codex"]["parse"]
+
+    def failing_parse(path: Path, *, text_mode: str = "redacted"):
+        if path.resolve() == moved.resolve():
+            raise OSError("simulated read error")
+        return orig_parse(path, text_mode=text_mode)
+
+    AGENTS["codex"]["parse"] = failing_parse
+    try:
+        run("--out", out_inc.as_posix(), *base, "--incremental")
+    finally:
+        AGENTS["codex"]["parse"] = orig_parse
+
+    touched_4c = identical(db_inc, snapshot_4c)
+    snapshot_4c.unlink()
+    if touched_4c:
+        print(f"FAIL: failed parse deleted archived rows: {touched_4c}")
+        return 1
+    entries_4c = json.loads((out_inc / "manifest.json").read_text(encoding="utf-8"))[
+        "files"
+    ]
+    moved_entry = entries_4c.get(moved.resolve().as_posix(), {})
+    if not moved_entry.get("pruned"):
+        print(f"FAIL: failed parse cleared pruned mark on archived entry: {moved_entry}")
+        return 1
+    moved.unlink()
+    print("failed parse left archived rows and pruned mark untouched")
 
     print("\n=== build 5 (a derivation bump must force a rebuild) ===")
     # Break the database, then tell the manifest a different extractor built it.

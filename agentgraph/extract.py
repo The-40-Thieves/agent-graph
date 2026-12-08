@@ -566,14 +566,21 @@ def main(argv: list[str] | None = None) -> int:
         counts = load(out_dir, db_path)
         files = stats["files"]
     else:
-        # Replace the sessions of changed transcripts, plus any session id this
-        # run produced that already exists: a transcript that moved, or came
-        # back after being pruned, supersedes its archived copy instead of
-        # colliding with it.
+        # Replace the sessions of changed transcripts that actually staged,
+        # plus any session id this run produced that already exists: a
+        # transcript that moved, or came back after being pruned, supersedes its
+        # archived copy instead of colliding with it. A transcript that failed
+        # to read or parse keeps its existing/archived rows untouched until a
+        # later run succeeds.
+        replaced = {
+            sid
+            for key in stats["files"]
+            for sid in plan.stale_by_path.get(key, ())
+        }
         produced = {
             sid for entry in stats["files"].values() for sid in entry["sessions"]
         }
-        counts = load_incremental(out_dir, db_path, plan.stale_sessions | produced)
+        counts = load_incremental(out_dir, db_path, replaced | produced)
         # Carry forward every entry this run did not touch, so a run scoped to
         # one agent leaves the other agents' tracking intact, and mark vanished
         # sources pruned rather than dropping them.
