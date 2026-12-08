@@ -1,6 +1,6 @@
 use agent_graph_core::host::{
     ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext, LocalDuckDbStore,
-    RegisteredRoot, StaticKeyIdentity, StaticKeySpec, verify_evidence_pack,
+    NoopEmbedder, RegisteredRoot, StaticKeyIdentity, StaticKeySpec, verify_evidence_pack,
 };
 use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
 use agent_graph_core::mcp_service::{
@@ -518,6 +518,7 @@ fn build_service(
         store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
         signer: Arc::new(signer.clone()),
         redactor: Arc::new(agent_graph_core::host::BuiltinRedactionPolicy),
+        embedder: Arc::new(NoopEmbedder),
     };
     (McpService::new(ctx, Some(out_dir.to_path_buf())), signer)
 }
@@ -807,7 +808,7 @@ fn test_budgets_field_selection_and_structured_errors() {
     let bad_mode = svc.search(&SearchRequest {
         credential: Some("alice-secret-cred".to_string()),
         query: "needle_alpha".to_string(),
-        mode: Some("hybrid".to_string()),
+        mode: Some("unsupported_mode".to_string()),
         ..Default::default()
     });
     assert!(!bad_mode.ok);
@@ -827,6 +828,7 @@ fn test_budgets_field_selection_and_structured_errors() {
         store: Arc::clone(&svc.ctx.store),
         signer: Arc::clone(&svc.ctx.signer),
         redactor: Arc::clone(&svc.ctx.redactor),
+        embedder: Arc::clone(&svc.ctx.embedder),
     };
     let strict_svc = McpService::new(strict_ctx, None);
     let fh_denied = strict_svc.file_history(&FileHistoryRequest {
@@ -1058,5 +1060,85 @@ fn test_get_memory_blocks_symlink_escape() {
     assert!(
         marr.iter()
             .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md")
+    );
+}
+
+#[test]
+fn test_mcp_advanced_search_and_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let alice = Some("alice-secret-cred".to_string());
+
+    // 1. Default hybrid mode fails open cleanly to BM25 and filters out repo_a2 hits & aggregations
+    let hyb = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        query: "needle_alpha".to_string(),
+        ..Default::default()
+    });
+    assert!(hyb.ok, "hybrid fail-open failed: {:?}", hyb.error);
+    let data = hyb.data.as_ref().unwrap();
+    assert_eq!(data["mode_requested"], "hybrid");
+    assert_eq!(data["mode_applied"], "bm25_fallback");
+    assert_eq!(data["semantic_fallback"], true);
+    assert_eq!(data["total_matches"], 2);
+    // Aggregations must ONLY include repo_a hits (total_matches=2)
+    assert_eq!(data["aggregations"]["total_matches"], 2);
+
+    // 2. File-scoped search inside authorized root works, and external path is forbidden
+    let fs_ok = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        query: "needle_alpha".to_string(),
+        mode: Some("bm25".to_string()),
+        file_path: Some("src/lib.rs".to_string()),
+        ..Default::default()
+    });
+    assert!(fs_ok.ok);
+    let fs_denied = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        query: "needle_alpha".to_string(),
+        file_path: Some("../repo2/src/secret.rs".to_string()),
+        ..Default::default()
+    });
+    assert!(!fs_denied.ok);
+    assert_eq!(fs_denied.error.as_ref().unwrap().kind, "forbidden");
+
+    // 3. Chained session_ids restricts search results
+    let chained = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        query: "needle_alpha".to_string(),
+        mode: Some("bm25".to_string()),
+        session_ids: Some(vec!["sess-a-older".to_string()]),
+        ..Default::default()
+    });
+    assert!(chained.ok);
+    let c_hits = chained.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    assert_eq!(c_hits.len(), 1);
+    assert_eq!(c_hits[0]["session_id"], "sess-a-older");
+
+    // 4. Related sessions rejects unauthorized root-b anchor and returns only authorized sessions
+    let rel_denied = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        related_to_session: Some("sess-b-repo2".to_string()),
+        ..Default::default()
+    });
+    assert!(!rel_denied.ok);
+    assert_eq!(rel_denied.error.as_ref().unwrap().kind, "forbidden");
+
+    let rel_ok = svc.search(&SearchRequest {
+        credential: alice,
+        related_to_session: Some("sess-a-main".to_string()),
+        include_pruned: true,
+        ..Default::default()
+    });
+    assert!(rel_ok.ok);
+    let rels = rel_ok.data.as_ref().unwrap()["related_sessions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rels.iter()
+            .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2")
     );
 }

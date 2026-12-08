@@ -1,9 +1,9 @@
 use agent_graph_core::adapters::parse_agent_file;
 use agent_graph_core::host::{
     CallerIdentity, ConfigRootRegistry, Ed25519Signer, HostContext, Identity, LocalDuckDbStore,
-    LocalIdentity, NoopSigner, PackRequest, ProvenanceSigner, RedactionOutcome, RedactionPolicy,
-    RegisteredRoot, ResolvedRootPath, RootRegistryAcl, SignatureEnvelope, StaticKeyIdentity,
-    StaticKeySpec, build_signed_pack, verify_evidence_pack,
+    LocalIdentity, NoopEmbedder, NoopSigner, PackRequest, ProvenanceSigner, RedactionOutcome,
+    RedactionPolicy, RegisteredRoot, ResolvedRootPath, RootRegistryAcl, SignatureEnvelope,
+    StaticKeyIdentity, StaticKeySpec, build_signed_pack, verify_evidence_pack,
 };
 use agent_graph_core::paths::normalize_path;
 use agent_graph_core::store::load_full;
@@ -298,6 +298,7 @@ fn same_conformance_suite_passes_with_mock_reliquary_implementations() {
             ed: Ed25519Signer::generate("reliquary-git-ledger-1").unwrap(),
         }),
         redactor: Arc::new(MockReliquaryRedaction),
+        embedder: Arc::new(NoopEmbedder),
     };
 
     run_host_conformance(
@@ -378,6 +379,7 @@ fn cross_root_sessions_do_not_leak_steps_and_path_metadata_is_redacted() {
             ed: Ed25519Signer::generate("k1").unwrap(),
         }),
         redactor: Arc::new(MockReliquaryRedaction),
+        embedder: Arc::new(NoopEmbedder),
     };
 
     let pack = build_signed_pack(

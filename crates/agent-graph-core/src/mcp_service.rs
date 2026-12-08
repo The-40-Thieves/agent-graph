@@ -4,10 +4,13 @@
 
 use crate::host::{
     AnalyticsFilter, CallerIdentity, FileHistoryQuery, HostContext, PackRequest, RegisteredRoot,
-    SearchStepsQuery, SessionFilter, SessionSummaryRecord, StepRecord, path_within_root,
+    SessionFilter, SessionSummaryRecord, StepRecord, path_within_root,
 };
 use crate::manifest::load_manifest;
 use crate::paths::path_key;
+use crate::search::{
+    RelatedSessionsQuery, SearchHit, SearchQuery, compute_aggregations,
+};
 use crate::store::current_fingerprint;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -591,9 +594,12 @@ pub struct SearchRequest {
     pub credential: Option<String>,
     #[serde(default)]
     pub root_id: Option<String>,
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub rank_by: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -602,6 +608,20 @@ pub struct SearchRequest {
     pub role: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub include_inferred: bool,
+    #[serde(default)]
+    pub related_to_session: Option<String>,
+    #[serde(default)]
+    pub failed_tools_only: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub include_aggregations: Option<bool>,
     #[serde(default)]
     pub include_pruned: bool,
     #[serde(default)]
@@ -913,7 +933,7 @@ impl McpService {
                 {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination)."},
                 {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
-                {"name": "search", "description": "Search session steps strictly inside authorized roots (exact/lexical baseline; supports source_id filter)."},
+                {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
                 {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots with by_source & source_id filtering."},
                 {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."}
             ]
@@ -1966,20 +1986,6 @@ impl McpService {
                 return self.finish_err("search", "anonymous", req.root_id.clone(), e, &req.budget);
             }
         };
-        if req.query.trim().is_empty() {
-            return self.finish_err(
-                "search",
-                &caller.subject,
-                req.root_id.clone(),
-                StructuredError::new(
-                    "invalid_argument",
-                    "query must not be empty",
-                    Some("Supply a non-empty query string."),
-                    false,
-                ),
-                &req.budget,
-            );
-        }
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
             Err(e) => {
@@ -1993,12 +1999,232 @@ impl McpService {
             }
         };
 
-        let mode_requested = req.mode.as_deref().unwrap_or("exact").to_string();
-        let mode_applied = if mode_requested.eq_ignore_ascii_case("exact") {
-            "exact"
-        } else if mode_requested.eq_ignore_ascii_case("lexical") {
-            "lexical"
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let offset = req.offset.unwrap_or(0);
+        let now = Utc::now();
+        let mut redaction_hits = 0usize;
+
+        if let Some(ref anchor_sid) = req.related_to_session {
+            let anchor_trimmed = anchor_sid.trim();
+            if anchor_trimmed.is_empty() {
+                return self.finish_err(
+                    "search",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        "invalid_argument",
+                        "related_to_session must not be empty",
+                        Some("Supply a valid session_id."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            match self.ctx.store.get_session(anchor_trimmed) {
+                Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return self.finish_err(
+                            "search",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            StructuredError::new(
+                                "forbidden",
+                                format!("session '{anchor_trimmed}' lies outside authorized roots"),
+                                Some("Select an anchor session within an authorized root."),
+                                false,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                    }
+                },
+                Ok(None) => {
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        StructuredError::new(
+                            "not_found",
+                            format!("session '{anchor_trimmed}' not found"),
+                            None,
+                            false,
+                        ),
+                        &req.budget,
+                    );
+                }
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                }
+            }
+
+            let raw_related = match self.ctx.store.related_sessions(&RelatedSessionsQuery {
+                session_id: anchor_trimmed.to_string(),
+                include_pruned: req.include_pruned,
+                limit: 100,
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                }
+            };
+
+            let mut acl_related = Vec::new();
+            for item in raw_related {
+                let allowed = match self.ctx.store.get_session(&item.session_id) {
+                    Ok(Some(sess)) => self.session_allowed(&roots, &sess).unwrap_or(false),
+                    _ => false,
+                };
+                if allowed {
+                    acl_related.push(item);
+                }
+            }
+            let total_matches = acl_related.len();
+            let has_more = offset.saturating_add(limit) < total_matches;
+            let rel_out: Vec<Value> = acl_related
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|r| {
+                    let matched_root = r
+                        .project
+                        .as_deref()
+                        .and_then(|p| Self::path_matching_root(&roots, p))
+                        .map(|root| root.id.clone());
+                    let tier = compute_trust_tier(
+                        r.started_at.as_deref().or(r.ended_at.as_deref()),
+                        true,
+                        None,
+                        r.source_pruned,
+                        now,
+                    );
+                    let red_title = r
+                        .title
+                        .as_deref()
+                        .map(|t| self.redact_str(t, &mut redaction_hits));
+                    let red_project = r
+                        .project
+                        .as_deref()
+                        .map(|p| self.redact_str(p, &mut redaction_hits));
+                    let red_files: Vec<String> = r
+                        .shared_files
+                        .iter()
+                        .map(|f| self.redact_str(f, &mut redaction_hits))
+                        .collect();
+                    json!({
+                        "session_id": r.session_id,
+                        "root_id": matched_root,
+                        "agent": r.agent,
+                        "source_id": r.source_id,
+                        "title": red_title,
+                        "project": red_project,
+                        "started_at": r.started_at,
+                        "ended_at": r.ended_at,
+                        "source_pruned": r.source_pruned,
+                        "score": r.score,
+                        "reasons": r.reasons,
+                        "shared_files": red_files,
+                        "trust_tier": tier,
+                    })
+                })
+                .collect();
+
+            let data = json!({
+                "related_to_session": anchor_trimmed,
+                "total_matches": total_matches,
+                "count": rel_out.len(),
+                "offset": offset,
+                "has_more": has_more,
+                "related_sessions": rel_out,
+            });
+            return self.finish_ok(
+                "search",
+                &caller,
+                req.root_id.clone(),
+                redaction_hits,
+                data,
+                &req.budget,
+            );
+        }
+
+        if req.query.trim().is_empty() {
+            return self.finish_err(
+                "search",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "query must not be empty",
+                    Some("Supply a non-empty query string or related_to_session."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let resolved_file_path = if let Some(ref raw_path) = req.file_path {
+            let resolved = match self
+                .ctx
+                .roots
+                .resolve_path(&caller, raw_path, req.root_id.as_deref())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let kind = if msg.contains("unknown registered root") {
+                        "root_not_found"
+                    } else if msg.contains("empty") {
+                        "invalid_argument"
+                    } else {
+                        "forbidden"
+                    };
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        StructuredError::new(
+                            kind,
+                            msg,
+                            Some("Supply a file_path inside an authorized registered root."),
+                            false,
+                        ),
+                        &req.budget,
+                    );
+                }
+            };
+            let matched_root = roots.iter().find(|r| r.id == resolved.root_id);
+            if req.include_inferred
+                && let Some(root) = matched_root
+                && !root.allow_inferred
+            {
+                return self.finish_err(
+                    "search",
+                    &caller.subject,
+                    Some(resolved.root_id),
+                    StructuredError::new(
+                        "forbidden",
+                        format!("inferred touches are disabled for root '{}'", root.id),
+                        Some("Omit include_inferred or use observed file scoping only."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            Some(resolved.canonical_path)
         } else {
+            None
+        };
+
+        let mode_requested = req.mode.as_deref().unwrap_or("hybrid").to_ascii_lowercase();
+        if !matches!(
+            mode_requested.as_str(),
+            "exact" | "lexical" | "bm25" | "semantic" | "hybrid"
+        ) {
             return self.finish_err(
                 "search",
                 &caller.subject,
@@ -2006,71 +2232,73 @@ impl McpService {
                 StructuredError::new(
                     "invalid_argument",
                     format!("unsupported search mode '{mode_requested}'"),
-                    Some("Core v1 supports 'exact' and 'lexical' modes; FTS/hybrid search ships in THE-1831."),
+                    Some("Supported modes: 'hybrid', 'bm25', 'lexical', 'semantic', 'exact'."),
                     false,
                 ),
                 &req.budget,
             );
-        };
-        let limit = req.limit.unwrap_or(20).clamp(1, 100);
-        let offset = req.offset.unwrap_or(0);
+        }
+        if let Some(ref rb) = req.rank_by
+            && !matches!(rb.trim().to_ascii_lowercase().as_str(), "relevance" | "recency" | "balanced")
+        {
+            return self.finish_err(
+                "search",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    format!("unsupported rank_by '{rb}'"),
+                    Some("Supported rank_by values: 'relevance', 'recency', 'balanced'."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
 
-        let now = Utc::now();
-        let mut redaction_hits = 0usize;
-        let mut session_cache = std::collections::HashMap::<String, bool>::new();
-        let mut accepted = Vec::new();
-        let mut scan_offset = 0usize;
-        let batch_size = 200usize;
-        let mut has_more = false;
-
-        'scan: loop {
-            let batch = match self.ctx.store.search_steps(&SearchStepsQuery {
+        let adv_resp = match self.ctx.store.search_advanced(
+            &SearchQuery {
                 query: req.query.clone(),
-                mode: mode_applied.to_string(),
+                mode: mode_requested.clone(),
+                rank_by: req.rank_by.clone(),
                 project_prefix: None,
                 agent: req.agent.clone(),
                 source_id: req.source_id.clone(),
                 role: req.role.clone(),
                 session_id: req.session_id.clone(),
+                session_ids: req.session_ids.clone(),
+                file_path: resolved_file_path,
+                include_inferred: req.include_inferred,
+                failed_tools_only: req.failed_tools_only,
+                case_sensitive: req.case_sensitive,
                 include_pruned: req.include_pruned,
-                limit: batch_size,
-                offset: scan_offset,
-            }) {
-                Ok(b) => b,
-                Err(e) => {
-                    let se = self.map_store_error(e);
-                    return self.finish_err(
-                        "search",
-                        &caller.subject,
-                        req.root_id.clone(),
-                        se,
-                        &req.budget,
-                    );
-                }
-            };
-            if batch.is_empty() {
-                break;
+                include_aggregations: false,
+                limit: 1000,
+                offset: 0,
+            },
+            &*self.ctx.embedder,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "search",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
             }
-            let batch_len = batch.len();
-            for hit in batch {
-                let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
-                    cached
-                } else {
-                    let ok = match self.ctx.store.get_session(&hit.session_id) {
-                        Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let se = self.map_store_error(e);
-                                return self.finish_err(
-                                    "search",
-                                    &caller.subject,
-                                    req.root_id.clone(),
-                                    se,
-                                    &req.budget,
-                                );
-                            }
-                        },
-                        Ok(None) => false,
+        };
+
+        let mut session_cache = std::collections::HashMap::<String, bool>::new();
+        let mut acl_hits: Vec<SearchHit> = Vec::new();
+        for hit in adv_resp.hits {
+            let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
+                cached
+            } else {
+                let ok = match self.ctx.store.get_session(&hit.session_id) {
+                    Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
+                        Ok(v) => v,
                         Err(e) => {
                             let se = self.map_store_error(e);
                             return self.finish_err(
@@ -2081,28 +2309,39 @@ impl McpService {
                                 &req.budget,
                             );
                         }
-                    };
-                    session_cache.insert(hit.session_id.clone(), ok);
-                    ok
+                    },
+                    Ok(None) => false,
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "search",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
+                    }
                 };
-                if !sess_ok {
-                    continue;
-                }
-                if accepted.len() < offset + limit + 1 {
-                    accepted.push(hit);
-                }
-                if accepted.len() > offset + limit {
-                    has_more = true;
-                    break 'scan;
-                }
+                session_cache.insert(hit.session_id.clone(), ok);
+                ok
+            };
+            if sess_ok {
+                acl_hits.push(hit);
             }
-            if batch_len < batch_size {
-                break;
-            }
-            scan_offset += batch_len;
         }
 
-        let hits_out: Vec<Value> = accepted
+        let include_aggs = req.include_aggregations.unwrap_or(true);
+        let aggs_out = include_aggs.then(|| {
+            let mut aggs = compute_aggregations(&acl_hits);
+            for b in &mut aggs.by_project {
+                b.key = self.redact_str(&b.key, &mut redaction_hits);
+            }
+            aggs
+        });
+
+        let total_matches = acl_hits.len();
+        let has_more = offset.saturating_add(limit) < total_matches;
+        let hits_out: Vec<Value> = acl_hits
             .into_iter()
             .skip(offset)
             .take(limit)
@@ -2112,10 +2351,17 @@ impl McpService {
                     .as_deref()
                     .and_then(|p| Self::path_matching_root(&roots, p))
                     .map(|r| r.id.clone());
-                let tier = compute_trust_tier(h.ts.as_deref(), true, None, h.source_pruned, now);
+                let tier = compute_trust_tier(
+                    h.ts.as_deref(),
+                    true,
+                    if h.has_failed_tool { Some(false) } else { None },
+                    h.source_pruned,
+                    now,
+                );
                 let red_snippet = h
-                    .text
+                    .snippet
                     .as_deref()
+                    .or(h.text.as_deref())
                     .map(|txt| self.redact_str(txt, &mut redaction_hits));
                 let red_project = h
                     .project
@@ -2131,9 +2377,17 @@ impl McpService {
                     "role": h.role,
                     "kind": h.kind,
                     "ts": h.ts,
+                    "day": h.day,
                     "project": red_project,
                     "text_len": h.text_len,
                     "snippet": red_snippet,
+                    "score": h.score,
+                    "bm25_score": h.bm25_score,
+                    "semantic_score": h.semantic_score,
+                    "matched_in": h.matched_in,
+                    "tool_names": h.tool_names,
+                    "skill_names": h.skill_names,
+                    "has_failed_tool": h.has_failed_tool,
                     "source_pruned": h.source_pruned,
                     "trust_tier": tier,
                 })
@@ -2142,12 +2396,19 @@ impl McpService {
 
         let data = json!({
             "query": req.query,
-            "mode_requested": mode_requested,
-            "mode_applied": mode_applied,
+            "mode_requested": adv_resp.mode_requested,
+            "mode_applied": adv_resp.mode_applied,
+            "rank_by": adv_resp.rank_by,
+            "fuzzy_fallback": adv_resp.fuzzy_fallback,
+            "fuzzy_rewrites": adv_resp.fuzzy_rewrites,
+            "semantic_fallback": adv_resp.semantic_fallback,
+            "semantic_reason": adv_resp.semantic_reason,
+            "total_matches": total_matches,
             "count": hits_out.len(),
             "offset": offset,
             "has_more": has_more,
             "hits": hits_out,
+            "aggregations": aggs_out,
         });
         self.finish_ok(
             "search",

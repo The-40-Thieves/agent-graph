@@ -402,6 +402,28 @@ passes and then held steady. A full rebuild compacts it.
 
 Chat history cannot stream at all: it comes from periodic manual exports.
 
+## Search & Indexing (`THE-1831`)
+
+`agent-graph` pairs read-only DuckDB storage with an atomically refreshed SQLite FTS5 + embedding sidecar at `~/.agent-graph/indexes/search_index.sqlite` (`index`, `search`, `related`, and `search-eval`, plus the MCP `search` tool):
+
+```powershell
+agent-graph index                       # build/refresh FTS5 index (pass --embed / --embed-url for vectors)
+agent-graph search "WAL checkpoint"     # hybrid (BM25 + RRF, fails open cleanly to BM25 when unembedded)
+agent-graph search "FATAL_WAL" --mode exact --failed-tools-only   # deep 16 KB failed-tool + tool/skill search
+agent-graph search "index" --file crates/agent-graph-core/src/search.rs --aggregations
+agent-graph related --session-id <SESSION_ID>                     # shared files, project, day & agent
+agent-graph search-eval --live                                    # before/after fixed query-set benchmark
+```
+
+- **Query syntax & ranking**: supports `"quoted phrases"`, uppercase `AND`/`OR`/`NOT`, `-term` exclusions, `prefix*` wildcards, automatic `fts5vocab` Damerau-Levenshtein typo fallback (`fuzzy_fallback`), `<mark>...</mark>` snippets, and `relevance` / `recency` / `balanced` ranking.
+- **Embeddings fail-open**: configurable via `AGENT_GRAPH_EMBED_URL` / `AGENT_GRAPH_EMBED_MODEL` (`embeddinggemma` default, loopback HTTP `/api/embed` or `/v1/embeddings`); fails open to BM25 whenever vectors or local model runtimes are absent.
+- **Live corpus build (`lothlorien`)**: 701,601 steps / 1,452 sessions / 42,170 file links indexed in 20.1s (42ms freshness check).
+
+| Eval Suite (`THE-1831`, 7 fixed categories) | Hit@1 | Recall@5 | MRR | Zero-Result | Median Latency |
+|---|---|---|---|---|---|
+| Legacy baseline (`ILIKE` over 2 KB preview) | 0.0% | 0.0% | 0.000 | 100.0% | 3.49 ms |
+| New engine (`exact` + `bm25` + `hybrid RRF`) | 100.0% | 100.0% | 1.000 | 0.0% | 31.19 ms |
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under

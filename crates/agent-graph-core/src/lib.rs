@@ -9,6 +9,7 @@ pub mod model;
 pub mod paths;
 pub mod provenance;
 pub mod redact;
+pub mod search;
 pub mod store;
 pub mod timestamp;
 
