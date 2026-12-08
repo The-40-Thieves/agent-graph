@@ -247,15 +247,20 @@ impl RedactionPolicy for MockReliquaryRedaction {
     fn redact_text(&self, input: &str) -> RedactionOutcome {
         let mut counts = BTreeMap::new();
         let mut text = input.to_string();
-        if text.contains("VAULT_SECRET_MARKER") {
-            counts.insert("vault_dlp".to_string(), 1);
-            text = text.replace("VAULT_SECRET_MARKER", "[VAULT_REDACTED]");
+        let mut hits = 0usize;
+        for marker in ["VAULT_SECRET_MARKER", "vault_secret_marker"] {
+            if text.contains(marker) {
+                hits += 1;
+                text = text.replace(marker, "[VAULT_REDACTED]");
+            }
         }
-        let total = counts.values().sum();
+        if hits > 0 {
+            counts.insert("vault_dlp".to_string(), hits);
+        }
         RedactionOutcome {
             text,
             redactions: counts,
-            total_hits: total,
+            total_hits: hits,
         }
     }
 }
@@ -302,4 +307,100 @@ fn same_conformance_suite_passes_with_mock_reliquary_implementations() {
         true,
         "VAULT_SECRET_MARKER",
     );
+}
+
+#[test]
+fn cross_root_sessions_do_not_leak_steps_and_path_metadata_is_redacted() {
+    let tmp = TempDir::new().unwrap();
+    let allowed_repo = tmp.path().join("allowed-repo");
+    let denied_repo = tmp.path().join("denied-repo");
+    std::fs::create_dir_all(allowed_repo.join("src")).unwrap();
+    std::fs::create_dir_all(&denied_repo).unwrap();
+
+    let allowed_norm = normalize_path(Some(&allowed_repo.to_string_lossy())).unwrap();
+    let denied_norm = normalize_path(Some(&denied_repo.to_string_lossy())).unwrap();
+    let secret_file = format!("{allowed_norm}/src/VAULT_SECRET_MARKER.rs");
+    let denied_file = format!("{denied_norm}/secret.rs");
+
+    // Cross-root session touches BOTH an authorized path (with secret token in filename)
+    // and a denied root path.
+    let lines = [
+        serde_json::json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "ordinal": 0,
+            "payload": {"session_id": "thread-cross", "cwd": allowed_norm, "cli_version": "0.1.0", "originator": "codex"}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-08T10:00:01Z",
+            "ordinal": 1,
+            "payload": {"type": "function_call", "name": "apply_patch", "call_id": "c1", "status": "completed", "input": format!("*** Update File: {secret_file}\n@@\n+1")}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-08T10:00:02Z",
+            "ordinal": 2,
+            "payload": {"type": "function_call", "name": "apply_patch", "call_id": "c2", "status": "completed", "input": format!("*** Update File: {denied_file}\n@@\n+2")}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-08T10:00:03Z",
+            "ordinal": 3,
+            "payload": {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "touched denied-repo confidential details"}]}
+        }),
+    ];
+    let body = lines
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let raw = tmp.path().join("cross.jsonl");
+    std::fs::write(&raw, body).unwrap();
+
+    let emit = parse_agent_file("codex", &raw, TextMode::TieredRedacted).unwrap();
+    let db_path = tmp.path().join("cross.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let registry = ConfigRootRegistry::from_roots(vec![RegisteredRoot {
+        id: "allowed".to_string(),
+        path: allowed_repo.to_string_lossy().into_owned(),
+        label: None,
+        allow_subjects: vec!["user:alice@reliquary".to_string()],
+        allow_inferred: true,
+    }]);
+    let ctx = HostContext {
+        identity: Arc::new(MockReliquaryIdentity),
+        roots: Arc::new(MockReliquaryVaultAcl { inner: registry }),
+        store: Arc::new(LocalDuckDbStore::new(db_path)),
+        signer: Arc::new(MockReliquarySigner {
+            ed: Ed25519Signer::generate("k1").unwrap(),
+        }),
+        redactor: Arc::new(MockReliquaryRedaction),
+    };
+
+    let pack = build_signed_pack(
+        &ctx,
+        &PackRequest {
+            credential: Some("jwt:reliquary-user"),
+            root_id: Some("allowed"),
+            path: "src/VAULT_SECRET_MARKER.rs",
+            observed_only: false,
+            max_touches: 20,
+            max_steps_per_session: 50,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(pack.touches.len(), 1);
+    assert!(
+        pack.steps.is_empty(),
+        "cross-root session steps must not be exported when session touched a denied root"
+    );
+    assert!(!pack.subject_path.contains("VAULT_SECRET_MARKER"));
+    assert!(!pack.touches[0].path.contains("VAULT_SECRET_MARKER"));
+    assert!(!pack.touches[0].path_key.contains("vault_secret_marker"));
+    assert!(pack.redaction_hits > 0);
+    assert!(verify_evidence_pack(ctx.signer.as_ref(), &pack).unwrap());
 }

@@ -250,11 +250,14 @@ fn clean_canonical(path: &Path) -> PathBuf {
     out
 }
 
-fn contains_path(root: &Path, candidate: &Path) -> Option<String> {
+fn contains_path_with_case(root: &Path, candidate: &Path, case_insensitive: bool) -> Option<String> {
     let r_str = normalize_path(Some(&root.to_string_lossy()))?;
     let c_str = normalize_path(Some(&candidate.to_string_lossy()))?;
-    let rk = path_key(&r_str);
-    let ck = path_key(&c_str);
+    let (rk, ck) = if case_insensitive {
+        (path_key(&r_str), path_key(&c_str))
+    } else {
+        (r_str.clone(), c_str.clone())
+    };
     if ck == rk {
         return Some(".".to_string());
     }
@@ -265,6 +268,10 @@ fn contains_path(root: &Path, candidate: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn contains_path(root: &Path, candidate: &Path) -> Option<String> {
+    contains_path_with_case(root, candidate, cfg!(windows))
 }
 
 impl RootRegistryAcl for ConfigRootRegistry {
@@ -459,6 +466,7 @@ pub trait Store: Send + Sync {
         start_seq: i64,
         limit: usize,
     ) -> anyhow::Result<Vec<StepRecord>>;
+    fn session_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>>;
     fn file_history(&self, query: &FileHistoryQuery) -> anyhow::Result<Vec<FileTouchRecord>>;
 }
 
@@ -696,6 +704,18 @@ impl Store for LocalDuckDbStore {
                 text_len: r.get(9)?,
                 text: r.get(10)?,
             });
+        }
+        Ok(out)
+    }
+
+    fn session_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
+        let con = self.open_ro()?;
+        let mut stmt =
+            con.prepare("SELECT DISTINCT path FROM file_touches WHERE session_id = ?")?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(r.get(0)?);
         }
         Ok(out)
     }
@@ -1047,6 +1067,25 @@ impl EvidencePack {
     }
 }
 
+fn session_fully_authorized(
+    ctx: &HostContext,
+    caller: &CallerIdentity,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    if let Some(sess) = ctx.store.get_session(session_id)?
+        && let Some(ref proj) = sess.project
+        && ctx.roots.resolve_path(caller, proj, None).is_err()
+    {
+        return Ok(false);
+    }
+    for p in ctx.store.session_paths(session_id)? {
+        if ctx.roots.resolve_path(caller, &p, None).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Build a redacted and optionally cryptographically signed `EvidencePack` through [`HostContext`].
 pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Result<EvidencePack> {
     let caller = ctx.identity.resolve_caller(req.credential)?;
@@ -1054,7 +1093,7 @@ pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Re
     let v1 = ctx.store.is_schema_v1()?;
     let schema_fingerprint = current_fingerprint(v1);
 
-    let touches = ctx.store.file_history(&FileHistoryQuery {
+    let mut touches = ctx.store.file_history(&FileHistoryQuery {
         path_key: path_key(&resolved.canonical_path),
         observed_only: req.observed_only,
         agent: None,
@@ -1065,8 +1104,25 @@ pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Re
     let mut steps = Vec::new();
     let mut total_hits = 0usize;
 
-    for t in &touches {
+    for t in &mut touches {
+        let red_p = ctx.redactor.redact_text(&t.path);
+        total_hits += red_p.total_hits;
+        t.path = red_p.text;
+
+        let red_pk = ctx.redactor.redact_text(&t.path_key);
+        total_hits += red_pk.total_hits;
+        t.path_key = red_pk.text;
+
+        if let Some(ref raw_tool) = t.raw_tool {
+            let red_rt = ctx.redactor.redact_text(raw_tool);
+            total_hits += red_rt.total_hits;
+            t.raw_tool = Some(red_rt.text);
+        }
+
         if !seen_sessions.insert(t.session_id.clone()) {
+            continue;
+        }
+        if !session_fully_authorized(ctx, &caller, &t.session_id)? {
             continue;
         }
         let session_steps =
@@ -1082,9 +1138,12 @@ pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Re
         }
     }
 
+    let red_subject = ctx.redactor.redact_text(&resolved.relative_path);
+    total_hits += red_subject.total_hits;
+
     let raw_summary = format!(
         "path={} ({} touch(es) across {} session(s))",
-        resolved.relative_path,
+        red_subject.text,
         touches.len(),
         seen_sessions.len()
     );
@@ -1096,7 +1155,7 @@ pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Re
         created_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
         issuer_subject: caller.subject,
         root_id: resolved.root_id,
-        subject_path: resolved.relative_path,
+        subject_path: red_subject.text,
         redaction_policy: ctx.redactor.policy_name().to_string(),
         redaction_hits: total_hits,
         schema_fingerprint,
@@ -1122,4 +1181,26 @@ pub fn verify_evidence_pack(
     };
     let payload = pack.canonical_unsigned_bytes()?;
     signer.verify_bytes(&payload, env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_sensitive_containment_rejects_case_mismatched_sibling_root() {
+        let root = Path::new("/srv/Repo");
+        let sibling = Path::new("/srv/repo/private.txt");
+        let valid = Path::new("/srv/Repo/src/lib.rs");
+        assert!(contains_path_with_case(root, sibling, false).is_none());
+        assert_eq!(
+            contains_path_with_case(root, valid, false).as_deref(),
+            Some("src/lib.rs")
+        );
+        // Case-insensitive mode (Windows) allows differing casing within the same volume path.
+        assert_eq!(
+            contains_path_with_case(root, sibling, true).as_deref(),
+            Some("private.txt")
+        );
+    }
 }
