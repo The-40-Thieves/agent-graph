@@ -4,7 +4,9 @@
 use crate::model::DERIVATION_VERSION;
 use crate::paths::{normalize_path, path_key};
 use crate::redact::redact;
-use crate::store::{TableCounts, current_fingerprint, is_schema_v1, read_counts};
+use crate::store::{
+    TableCounts, current_fingerprint, has_provenance_columns, is_schema_v1, read_counts,
+};
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -378,6 +380,8 @@ pub struct SessionFilter {
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
     pub include_subagents: bool,
     #[serde(default)]
     pub include_pruned: bool,
@@ -390,6 +394,7 @@ impl Default for SessionFilter {
         Self {
             project_prefix: None,
             agent: None,
+            source_id: None,
             include_subagents: true,
             include_pruned: true,
             limit: 50,
@@ -415,6 +420,12 @@ pub struct SessionSummaryRecord {
     pub n_steps: i64,
     pub n_tool_calls: i64,
     pub source_pruned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_original: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +448,8 @@ pub struct FileHistoryQuery {
     pub path_key: String,
     pub observed_only: bool,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub limit: usize,
 }
 
@@ -446,6 +459,8 @@ pub struct FileTouchRecord {
     pub step_id: Option<String>,
     pub session_id: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub path: String,
     pub path_key: String,
     pub op: String,
@@ -463,6 +478,8 @@ pub struct SearchStepsQuery {
     pub mode: String,
     pub project_prefix: Option<String>,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub role: Option<String>,
     pub session_id: Option<String>,
     pub include_pruned: bool,
@@ -475,6 +492,8 @@ pub struct SearchHitRecord {
     pub step_id: String,
     pub session_id: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub seq: i64,
     pub role: String,
     pub kind: String,
@@ -490,6 +509,8 @@ pub struct SearchHitRecord {
 pub struct AnalyticsFilter {
     pub project_prefix: Option<String>,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub include_pruned: bool,
     pub since: Option<String>,
     pub until: Option<String>,
@@ -518,6 +539,19 @@ pub struct AgentAnalyticsRow {
     pub cache_read_tokens: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAnalyticsRow {
+    pub source_id: String,
+    pub source_kind: String,
+    pub sessions: i64,
+    pub steps: i64,
+    pub tool_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_read_tokens: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyticsSummary {
     pub total_sessions: i64,
@@ -528,6 +562,8 @@ pub struct AnalyticsSummary {
     pub total_cache_write_tokens: i64,
     pub total_cache_read_tokens: i64,
     pub by_agent: Vec<AgentAnalyticsRow>,
+    #[serde(default)]
+    pub by_source: Vec<SourceAnalyticsRow>,
     pub top_tools: Vec<ToolCountRow>,
 }
 
@@ -678,6 +714,7 @@ impl Store for LocalDuckDbStore {
     fn list_sessions(&self, filter: &SessionFilter) -> anyhow::Result<Vec<SessionSummaryRecord>> {
         let con = self.open_ro()?;
         let v1 = is_schema_v1(&self.db_path)?;
+        let has_prov = has_provenance_columns(&self.db_path)?;
         let pruned_expr = if v1 {
             "FALSE"
         } else {
@@ -693,18 +730,29 @@ impl Store for LocalDuckDbStore {
         } else {
             "NOT coalesce(is_subagent, FALSE)"
         };
+        let prov_cols = if has_prov {
+            "coalesce(source_id, 'local'), coalesce(source_kind, 'local'), coalesce(workspace_original, project)"
+        } else {
+            "'local', 'local', project"
+        };
+        let src_expr = if has_prov {
+            "coalesce(source_id, 'local')"
+        } else {
+            "'local'"
+        };
         let norm_prefix = filter.project_prefix.as_deref().map(normalized_key);
 
         let sql = format!(
             "SELECT session_id, thread_id, agent, source_path, title, \
                     started_at::VARCHAR, ended_at::VARCHAR, project, git_branch, model, \
                     parent_session_id, coalesce(is_subagent, FALSE), \
-                    coalesce(n_steps, 0), coalesce(n_tool_calls, 0), {pruned_expr} \
+                    coalesce(n_steps, 0), coalesce(n_tool_calls, 0), {pruned_expr}, {prov_cols} \
              FROM sessions \
              WHERE ({pruned_guard}) \
                AND ({subagent_guard}) \
                AND (? IS NULL OR starts_with(lower(coalesce(project_key, project, '')), ?)) \
                AND (? IS NULL OR agent = ?) \
+               AND (? IS NULL OR {src_expr} = ?) \
              ORDER BY coalesce(ended_at, started_at) DESC NULLS LAST, session_id ASC \
              LIMIT ? OFFSET ?"
         );
@@ -714,6 +762,8 @@ impl Store for LocalDuckDbStore {
             opt_str_val(norm_prefix.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             opt_str_val(filter.agent.as_deref()),
+            opt_str_val(filter.source_id.as_deref()),
+            opt_str_val(filter.source_id.as_deref()),
             DuckValue::BigInt(clamp_limit(filter.limit)),
             DuckValue::BigInt(i64::try_from(filter.offset).unwrap_or(0)),
         ];
@@ -736,6 +786,9 @@ impl Store for LocalDuckDbStore {
                 n_steps: r.get(12)?,
                 n_tool_calls: r.get(13)?,
                 source_pruned: r.get(14)?,
+                source_id: r.get(15)?,
+                source_kind: r.get(16)?,
+                workspace_original: r.get(17)?,
             });
         }
         Ok(out)
@@ -744,16 +797,22 @@ impl Store for LocalDuckDbStore {
     fn get_session(&self, session_id: &str) -> anyhow::Result<Option<SessionSummaryRecord>> {
         let con = self.open_ro()?;
         let v1 = is_schema_v1(&self.db_path)?;
+        let has_prov = has_provenance_columns(&self.db_path)?;
         let pruned_expr = if v1 {
             "FALSE"
         } else {
             "coalesce(source_pruned, FALSE)"
         };
+        let prov_cols = if has_prov {
+            "coalesce(source_id, 'local'), coalesce(source_kind, 'local'), coalesce(workspace_original, project)"
+        } else {
+            "'local', 'local', project"
+        };
         let sql = format!(
             "SELECT session_id, thread_id, agent, source_path, title, \
                     started_at::VARCHAR, ended_at::VARCHAR, project, git_branch, model, \
                     parent_session_id, coalesce(is_subagent, FALSE), \
-                    coalesce(n_steps, 0), coalesce(n_tool_calls, 0), {pruned_expr} \
+                    coalesce(n_steps, 0), coalesce(n_tool_calls, 0), {pruned_expr}, {prov_cols} \
              FROM sessions WHERE session_id = ? LIMIT 1"
         );
         let mut stmt = con.prepare(&sql)?;
@@ -775,6 +834,9 @@ impl Store for LocalDuckDbStore {
                 n_steps: r.get(12)?,
                 n_tool_calls: r.get(13)?,
                 source_pruned: r.get(14)?,
+                source_id: r.get(15)?,
+                source_kind: r.get(16)?,
+                workspace_original: r.get(17)?,
             }))
         } else {
             Ok(None)
@@ -868,21 +930,29 @@ impl Store for LocalDuckDbStore {
 
     fn file_history(&self, query: &FileHistoryQuery) -> anyhow::Result<Vec<FileTouchRecord>> {
         let con = self.open_ro()?;
+        let has_prov = has_provenance_columns(&self.db_path)?;
         let fid_clause = if query.observed_only {
             "f.fidelity = 'observed'"
         } else {
             "TRUE"
         };
+        let src_expr = if has_prov {
+            "coalesce(s.source_id, 'local')"
+        } else {
+            "'local'"
+        };
         let key_lower = normalized_key(&query.path_key);
         let sql = format!(
-            "SELECT f.call_id, f.step_id, f.session_id, f.agent, f.path, f.path_key, \
-                    f.op, f.collection_method, f.fidelity, f.ts::VARCHAR, \
+            "SELECT f.call_id, f.step_id, f.session_id, f.agent, {src_expr}, \
+                    f.path, f.path_key, f.op, f.collection_method, f.fidelity, f.ts::VARCHAR, \
                     tc.raw_tool, tc.tool_class, tc.ok \
              FROM file_touches f \
+             LEFT JOIN sessions s ON f.session_id = s.session_id \
              LEFT JOIN tool_calls tc ON f.call_id = tc.call_id \
              WHERE lower(f.path_key) = ? \
                AND ({fid_clause}) \
                AND (? IS NULL OR f.agent = ?) \
+               AND (? IS NULL OR {src_expr} = ?) \
              ORDER BY f.ts DESC NULLS LAST, f.session_id ASC, f.step_id ASC \
              LIMIT ?"
         );
@@ -891,6 +961,8 @@ impl Store for LocalDuckDbStore {
             DuckValue::Text(key_lower),
             opt_str_val(query.agent.as_deref()),
             opt_str_val(query.agent.as_deref()),
+            opt_str_val(query.source_id.as_deref()),
+            opt_str_val(query.source_id.as_deref()),
             DuckValue::BigInt(clamp_limit(query.limit)),
         ];
         let mut rows = stmt.query(params_from_iter(vals))?;
@@ -901,15 +973,16 @@ impl Store for LocalDuckDbStore {
                 step_id: r.get(1)?,
                 session_id: r.get(2)?,
                 agent: r.get(3)?,
-                path: r.get(4)?,
-                path_key: r.get(5)?,
-                op: r.get(6)?,
-                collection_method: r.get(7)?,
-                fidelity: r.get(8)?,
-                ts: r.get(9)?,
-                raw_tool: r.get(10)?,
-                tool_class: r.get(11)?,
-                ok: r.get(12)?,
+                source_id: r.get(4)?,
+                path: r.get(5)?,
+                path_key: r.get(6)?,
+                op: r.get(7)?,
+                collection_method: r.get(8)?,
+                fidelity: r.get(9)?,
+                ts: r.get(10)?,
+                raw_tool: r.get(11)?,
+                tool_class: r.get(12)?,
+                ok: r.get(13)?,
             });
         }
         Ok(out)
@@ -936,6 +1009,7 @@ impl Store for LocalDuckDbStore {
         }
         let con = self.open_ro()?;
         let v1 = is_schema_v1(&self.db_path)?;
+        let has_prov = has_provenance_columns(&self.db_path)?;
         let pruned_expr = if v1 {
             "FALSE"
         } else {
@@ -946,6 +1020,11 @@ impl Store for LocalDuckDbStore {
         } else {
             "NOT coalesce(s.source_pruned, FALSE)"
         };
+        let src_expr = if has_prov {
+            "coalesce(s.source_id, 'local')"
+        } else {
+            "'local'"
+        };
         let case_sensitive = query.mode.eq_ignore_ascii_case("exact");
         let match_expr = if case_sensitive {
             "strpos(coalesce(st.text, ''), ?) > 0"
@@ -955,7 +1034,7 @@ impl Store for LocalDuckDbStore {
         let norm_prefix = query.project_prefix.as_deref().map(normalized_key);
 
         let sql = format!(
-            "SELECT st.step_id, st.session_id, st.agent, st.seq, st.role, st.kind, \
+            "SELECT st.step_id, st.session_id, st.agent, {src_expr}, st.seq, st.role, st.kind, \
                     st.ts::VARCHAR, s.project, s.source_path, coalesce(st.text_len, 0), st.text, \
                     {pruned_expr} \
              FROM steps st \
@@ -964,6 +1043,7 @@ impl Store for LocalDuckDbStore {
                AND {match_expr} \
                AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR st.agent = ?) \
+               AND (? IS NULL OR {src_expr} = ?) \
                AND (? IS NULL OR st.role = ?) \
                AND (? IS NULL OR st.session_id = ?) \
              ORDER BY coalesce(st.ts, s.ended_at, s.started_at) DESC NULLS LAST, \
@@ -977,6 +1057,8 @@ impl Store for LocalDuckDbStore {
             opt_str_val(norm_prefix.as_deref()),
             opt_str_val(query.agent.as_deref()),
             opt_str_val(query.agent.as_deref()),
+            opt_str_val(query.source_id.as_deref()),
+            opt_str_val(query.source_id.as_deref()),
             opt_str_val(query.role.as_deref()),
             opt_str_val(query.role.as_deref()),
             opt_str_val(query.session_id.as_deref()),
@@ -991,15 +1073,16 @@ impl Store for LocalDuckDbStore {
                 step_id: r.get(0)?,
                 session_id: r.get(1)?,
                 agent: r.get(2)?,
-                seq: r.get(3)?,
-                role: r.get(4)?,
-                kind: r.get(5)?,
-                ts: r.get(6)?,
-                project: r.get(7)?,
-                source_path: r.get(8)?,
-                text_len: r.get(9)?,
-                text: r.get(10)?,
-                source_pruned: r.get(11)?,
+                source_id: r.get(3)?,
+                seq: r.get(4)?,
+                role: r.get(5)?,
+                kind: r.get(6)?,
+                ts: r.get(7)?,
+                project: r.get(8)?,
+                source_path: r.get(9)?,
+                text_len: r.get(10)?,
+                text: r.get(11)?,
+                source_pruned: r.get(12)?,
             });
         }
         Ok(out)
@@ -1018,10 +1101,21 @@ impl Store for LocalDuckDbStore {
 
         let con = self.open_ro()?;
         let v1 = is_schema_v1(&self.db_path)?;
+        let has_prov = has_provenance_columns(&self.db_path)?;
         let pruned_guard = if v1 || filter.include_pruned {
             "TRUE"
         } else {
             "NOT coalesce(s.source_pruned, FALSE)"
+        };
+        let src_cols = if has_prov {
+            "coalesce(s.source_id, 'local'), coalesce(s.source_kind, 'local')"
+        } else {
+            "'local', 'local'"
+        };
+        let src_expr = if has_prov {
+            "coalesce(s.source_id, 'local')"
+        } else {
+            "'local'"
         };
         let norm_prefix = filter.project_prefix.as_deref().map(normalized_key);
 
@@ -1047,12 +1141,13 @@ impl Store for LocalDuckDbStore {
 
         let sess_sql = format!(
             "SELECT s.session_id, s.agent, coalesce(s.n_steps, 0)::BIGINT, \
-                    coalesce(s.n_tool_calls, 0)::BIGINT, {token_select} \
+                    coalesce(s.n_tool_calls, 0)::BIGINT, {token_select}, {src_cols} \
              FROM sessions s \
              {token_join}\
              WHERE ({pruned_guard}) \
                AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR s.agent = ?) \
+               AND (? IS NULL OR {src_expr} = ?) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP))"
         );
@@ -1062,6 +1157,8 @@ impl Store for LocalDuckDbStore {
             opt_str_val(norm_prefix.as_deref()),
             opt_str_val(filter.agent.as_deref()),
             opt_str_val(filter.agent.as_deref()),
+            opt_str_val(filter.source_id.as_deref()),
+            opt_str_val(filter.source_id.as_deref()),
             opt_str_val(filter.since.as_deref()),
             opt_str_val(filter.since.as_deref()),
             opt_str_val(filter.until.as_deref()),
@@ -1070,6 +1167,7 @@ impl Store for LocalDuckDbStore {
 
         let mut summary = AnalyticsSummary::default();
         let mut by_agent_map: BTreeMap<String, AgentAnalyticsRow> = BTreeMap::new();
+        let mut by_source_map: BTreeMap<String, SourceAnalyticsRow> = BTreeMap::new();
 
         {
             let mut stmt = con.prepare(&sess_sql)?;
@@ -1088,6 +1186,8 @@ impl Store for LocalDuckDbStore {
                 let out_tok: i64 = r.get(5)?;
                 let cw_tok: i64 = r.get(6)?;
                 let cr_tok: i64 = r.get(7)?;
+                let source_id: String = r.get(8)?;
+                let source_kind: String = r.get(9)?;
 
                 summary.total_sessions += 1;
                 summary.total_steps += steps;
@@ -1114,6 +1214,27 @@ impl Store for LocalDuckDbStore {
                 entry.output_tokens += out_tok;
                 entry.cache_write_tokens += cw_tok;
                 entry.cache_read_tokens += cr_tok;
+
+                let src_entry = by_source_map
+                    .entry(source_id.clone())
+                    .or_insert(SourceAnalyticsRow {
+                        source_id,
+                        source_kind,
+                        sessions: 0,
+                        steps: 0,
+                        tool_calls: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_write_tokens: 0,
+                        cache_read_tokens: 0,
+                    });
+                src_entry.sessions += 1;
+                src_entry.steps += steps;
+                src_entry.tool_calls += tool_calls;
+                src_entry.input_tokens += in_tok;
+                src_entry.output_tokens += out_tok;
+                src_entry.cache_write_tokens += cw_tok;
+                src_entry.cache_read_tokens += cr_tok;
             }
         }
 
@@ -1125,6 +1246,7 @@ impl Store for LocalDuckDbStore {
              WHERE ({pruned_guard}) \
                AND (? IS NULL OR starts_with(lower(coalesce(s.project_key, s.project, '')), ?)) \
                AND (? IS NULL OR s.agent = ?) \
+               AND (? IS NULL OR {src_expr} = ?) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
                AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP)) \
              GROUP BY tc.session_id, coalesce(tc.raw_tool, ''), coalesce(tc.tool_class, '')"
@@ -1162,6 +1284,10 @@ impl Store for LocalDuckDbStore {
         let mut by_agent: Vec<AgentAnalyticsRow> = by_agent_map.into_values().collect();
         by_agent.sort_by(|a, b| b.sessions.cmp(&a.sessions).then(a.agent.cmp(&b.agent)));
         summary.by_agent = by_agent;
+
+        let mut by_source: Vec<SourceAnalyticsRow> = by_source_map.into_values().collect();
+        by_source.sort_by(|a, b| b.sessions.cmp(&a.sessions).then(a.source_id.cmp(&b.source_id)));
+        summary.by_source = by_source;
 
         let mut top_tools: Vec<ToolCountRow> = tool_map.into_values().collect();
         top_tools.sort_by(|a, b| {
@@ -1495,6 +1621,15 @@ fn session_fully_authorized(
 
 /// Build a redacted and optionally cryptographically signed `EvidencePack` through [`HostContext`].
 pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Result<EvidencePack> {
+    build_signed_pack_for_source(ctx, req, None)
+}
+
+/// Variant of [`build_signed_pack`] filtering touches/steps by an optional `source_id`.
+pub fn build_signed_pack_for_source(
+    ctx: &HostContext,
+    req: &PackRequest<'_>,
+    source_id: Option<&str>,
+) -> anyhow::Result<EvidencePack> {
     let caller = ctx.identity.resolve_caller(req.credential)?;
     let resolved = ctx.roots.resolve_path(&caller, req.path, req.root_id)?;
     let v1 = ctx.store.is_schema_v1()?;
@@ -1504,6 +1639,7 @@ pub fn build_signed_pack(ctx: &HostContext, req: &PackRequest<'_>) -> anyhow::Re
         path_key: path_key(&resolved.canonical_path),
         observed_only: req.observed_only,
         agent: None,
+        source_id: source_id.map(ToString::to_string),
         limit: req.max_touches,
     })?;
 

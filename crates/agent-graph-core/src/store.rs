@@ -84,6 +84,9 @@ pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'stat
     ]);
     if !schema_v1 {
         sessions.insert("source_pruned", "BOOLEAN");
+        sessions.insert("source_id", "VARCHAR");
+        sessions.insert("source_kind", "VARCHAR");
+        sessions.insert("workspace_original", "VARCHAR");
     }
 
     let mut steps = BTreeMap::from([
@@ -153,7 +156,7 @@ fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
     let sessions_extra = if schema_v1 {
         ""
     } else {
-        ",\n            source_pruned BOOLEAN DEFAULT FALSE"
+        ",\n            source_pruned BOOLEAN DEFAULT FALSE,\n            source_id VARCHAR DEFAULT 'local',\n            source_kind VARCHAR DEFAULT 'local',\n            workspace_original VARCHAR"
     };
     let steps_extra = if schema_v1 {
         ""
@@ -231,7 +234,17 @@ fn create_indexes_and_views(con: &Connection, schema_v1: bool) -> anyhow::Result
     let pruned_col = if schema_v1 {
         ""
     } else {
-        ", s.source_pruned"
+        ", s.source_pruned, s.source_id, s.source_kind, s.workspace_original"
+    };
+    let history_prov_cols = if schema_v1 {
+        ""
+    } else {
+        ", s.source_id, s.source_kind, s.workspace_original"
+    };
+    let source_idx = if schema_v1 {
+        ""
+    } else {
+        "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source_id);"
     };
     let sql = format!(
         r"
@@ -241,11 +254,12 @@ fn create_indexes_and_views(con: &Connection, schema_v1: bool) -> anyhow::Result
         CREATE INDEX IF NOT EXISTS idx_calls_session ON tool_calls(session_id);
         CREATE INDEX IF NOT EXISTS idx_touch_path ON file_touches(path_key);
         CREATE INDEX IF NOT EXISTS idx_touch_session ON file_touches(session_id);
+        {source_idx}
 
         CREATE OR REPLACE VIEW file_history AS
         SELECT f.path, f.path_key, f.op, f.collection_method, f.fidelity, f.agent,
                f.ts, s.session_id, s.project, s.git_branch, s.model,
-               s.title, t.raw_tool, t.tool_class, t.ok
+               s.title, t.raw_tool, t.tool_class, t.ok{history_prov_cols}
         FROM file_touches f
         JOIN sessions s USING (session_id)
         LEFT JOIN tool_calls t USING (call_id);
@@ -263,15 +277,59 @@ fn create_indexes_and_views(con: &Connection, schema_v1: bool) -> anyhow::Result
     Ok(())
 }
 
+pub(crate) fn con_has_provenance(con: &Connection) -> anyhow::Result<bool> {
+    let count: i64 = con.query_row(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Check whether `db_path` has the v3 multi-machine provenance columns (`sessions.source_id`).
+pub fn has_provenance_columns(db_path: &Path) -> anyhow::Result<bool> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    con_has_provenance(&con)
+}
+
+/// Resolve canonical local `source_id` (`AGENT_GRAPH_SOURCE_ID` env override or device canonical name).
+#[must_use]
+pub fn default_local_source_id() -> String {
+    if let Ok(explicit) = std::env::var("AGENT_GRAPH_SOURCE_ID")
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_string();
+    }
+    if cfg!(windows) {
+        return "pc-desktop".to_string();
+    }
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if host.contains("cave") {
+        "cave-oci".to_string()
+    } else if !host.is_empty() {
+        host
+    } else {
+        "local".to_string()
+    }
+}
+
 fn append_sessions(
     con: &Connection,
     emits: &[Emit],
     schema_v1: bool,
+    has_provenance: bool,
 ) -> anyhow::Result<()> {
     let mut app = con.appender("sessions")?;
     for emit in emits {
         for r in &emit.sessions {
-            append_session_row(&mut app, r, schema_v1)?;
+            append_session_row(&mut app, r, schema_v1, has_provenance)?;
         }
     }
     app.flush()?;
@@ -282,6 +340,7 @@ fn append_session_row(
     app: &mut duckdb::Appender<'_>,
     r: &SessionRow,
     schema_v1: bool,
+    has_provenance: bool,
 ) -> anyhow::Result<()> {
     let mut vals = vec![
         DuckValue::Text(r.session_id.clone()),
@@ -303,6 +362,25 @@ fn append_session_row(
     ];
     if !schema_v1 {
         vals.push(DuckValue::Boolean(r.source_pruned));
+        if has_provenance {
+            vals.push(DuckValue::Text(
+                r.source_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local")
+                    .to_string(),
+            ));
+            vals.push(DuckValue::Text(
+                r.source_kind
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local")
+                    .to_string(),
+            ));
+            vals.push(opt_str_value(
+                r.workspace_original.as_deref().or(r.project.as_deref()),
+            ));
+        }
     }
     app.append_row(duckdb::appender_params_from_iter(vals))?;
     Ok(())
@@ -572,7 +650,7 @@ impl FullStreamLoader {
             return Ok(());
         }
         let con = self.con.as_ref().context("staging connection already closed")?;
-        append_sessions(con, emits, self.schema_v1)?;
+        append_sessions(con, emits, self.schema_v1, !self.schema_v1)?;
         append_steps(con, emits, self.schema_v1)?;
         append_tool_calls(con, emits)?;
         append_file_touches(con, emits)?;
@@ -622,6 +700,7 @@ impl Drop for FullStreamLoader {
 pub struct IncrementalStreamLoader {
     con: Option<Connection>,
     schema_v1: bool,
+    has_provenance: bool,
     finished: bool,
 }
 
@@ -629,10 +708,16 @@ impl IncrementalStreamLoader {
     /// Open `db_path` and begin a single transaction across all incremental batches.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
         let con = Connection::open(db_path)?;
+        let has_provenance = if schema_v1 {
+            false
+        } else {
+            con_has_provenance(&con)?
+        };
         con.execute_batch("BEGIN TRANSACTION")?;
         Ok(Self {
             con: Some(con),
             schema_v1,
+            has_provenance,
             finished: false,
         })
     }
@@ -649,7 +734,7 @@ impl IncrementalStreamLoader {
         let con = self.con.as_ref().context("incremental connection closed")?;
         delete_stale_sessions(con, stale_sessions)?;
         if !emits.is_empty() {
-            append_sessions(con, emits, self.schema_v1)?;
+            append_sessions(con, emits, self.schema_v1, self.has_provenance)?;
             append_steps(con, emits, self.schema_v1)?;
             append_tool_calls(con, emits)?;
             append_file_touches(con, emits)?;
@@ -773,6 +858,21 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
     if !sess_cols.contains("source_pruned") {
         con.execute_batch("ALTER TABLE sessions ADD COLUMN source_pruned BOOLEAN DEFAULT FALSE")?;
     }
+    if !sess_cols.contains("source_id") {
+        con.execute_batch("ALTER TABLE sessions ADD COLUMN source_id VARCHAR DEFAULT 'local'")?;
+    }
+    if !sess_cols.contains("source_kind") {
+        con.execute_batch("ALTER TABLE sessions ADD COLUMN source_kind VARCHAR DEFAULT 'local'")?;
+    }
+    if !sess_cols.contains("workspace_original") {
+        con.execute_batch("ALTER TABLE sessions ADD COLUMN workspace_original VARCHAR")?;
+    }
+    con.execute_batch(
+        "UPDATE sessions SET \
+            source_id = coalesce(source_id, 'local'), \
+            source_kind = coalesce(source_kind, 'local'), \
+            workspace_original = coalesce(workspace_original, project)",
+    )?;
     for col in [
         "input_tokens",
         "output_tokens",

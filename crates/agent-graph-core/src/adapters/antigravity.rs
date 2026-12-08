@@ -338,6 +338,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     let project = best.map(|(k, _)| k);
 
     resolve_relative(&mut emit, project.as_deref());
+    let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
 
     emit.sessions.push(SessionRow {
@@ -358,6 +359,9 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         n_tool_calls: n_tools,
         cli_version: variant,
         source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
     });
 
     Ok(emit)
