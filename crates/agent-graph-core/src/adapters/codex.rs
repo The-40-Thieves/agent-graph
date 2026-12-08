@@ -130,14 +130,14 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             {
                 thread_id = Some(reported);
             }
-            if cwd.is_none() {
-                cwd = value_to_opt_str(payload.get("cwd"));
+            if let Some(v) = value_to_opt_str(payload.get("cwd")) {
+                cwd = Some(v);
             }
-            if version.is_none() {
-                version = value_to_opt_str(payload.get("cli_version"));
+            if let Some(v) = value_to_opt_str(payload.get("cli_version")) {
+                version = Some(v);
             }
-            if originator.is_none() {
-                originator = value_to_opt_str(payload.get("originator"));
+            if let Some(v) = value_to_opt_str(payload.get("originator")) {
+                originator = Some(v);
             }
         } else if kind == "turn_context" {
             if let Some(m) = value_to_opt_str(payload.get("model")) {
@@ -172,18 +172,37 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 }
             });
 
-        let body = if inner == "message" {
-            blocks_text(payload.get("content"))
-        } else if inner == "reasoning" {
-            blocks_text(payload.get("summary").or_else(|| payload.get("content")))
+        let output_info = if inner == "custom_tool_call_output" || inner == "function_call_output" {
+            let txt = match payload.get("output") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => py_json_dumps(other),
+                None => "null".to_string(),
+            };
+            let failed = looks_failed(Some(&txt));
+            Some((txt, failed))
         } else {
-            String::new()
+            None
+        };
+
+        let (body, is_failed) = if inner == "message" {
+            (blocks_text(payload.get("content")), false)
+        } else if inner == "reasoning" {
+            (
+                blocks_text(payload.get("summary").or_else(|| payload.get("content"))),
+                false,
+            )
+        } else if let Some((ref txt, failed)) = output_info
+            && text_mode != TextMode::CompatPreview
+        {
+            (txt.clone(), failed)
+        } else {
+            (String::new(), false)
         };
         let (stored, length) = apply_text_policy(
             if body.is_empty() { None } else { Some(&body) },
             text_mode,
             &role,
-            false,
+            is_failed,
             emit,
         );
         let usage = if inner == "token_count" {
@@ -219,16 +238,11 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             native_seen.insert(nk);
         }
 
-        if inner == "custom_tool_call_output" || inner == "function_call_output" {
+        if let Some((_, failed)) = output_info {
             if let Some(cid) = value_to_opt_str(payload.get("call_id"))
                 && let Some(&target) = call_index.get(&cid)
             {
-                let text = match payload.get("output") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => py_json_dumps(other),
-                    None => "null".to_string(),
-                };
-                emit.tool_calls[target].ok = Some(!looks_failed(Some(&text)));
+                emit.tool_calls[target].ok = Some(!failed);
             }
             return;
         }
@@ -357,4 +371,56 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     });
 
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn failed_codex_tool_output_retains_head_and_tail_in_tiered_mode() {
+        let mut f = NamedTempFile::new().unwrap();
+        let head = "Exit code 1\nFAIL_HEAD_".repeat(200);
+        let mid = "X".repeat(18_000);
+        let tail = "_FAIL_TAIL".repeat(20);
+        let out = format!("{head}{mid}{tail}");
+
+        let call = serde_json::json!({
+            "ordinal": 0,
+            "timestamp": "2026-12-08T10:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "c1",
+                "input": {"cmd": "cargo test"}
+            }
+        });
+        let output = serde_json::json!({
+            "ordinal": 1,
+            "timestamp": "2026-12-08T10:00:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": out
+            }
+        });
+        writeln!(f, "{call}").unwrap();
+        writeln!(f, "{output}").unwrap();
+
+        let red = parse_codex(f.path(), TextMode::TieredRedacted).unwrap();
+        assert_eq!(red.tool_calls[0].ok, Some(false));
+        let stored = red.steps[1].text.as_deref().unwrap();
+        assert!(stored.starts_with("Exit code 1\nFAIL_HEAD_"));
+        assert!(stored.contains("\n...[truncated]...\n"));
+        assert!(stored.ends_with("_FAIL_TAIL"));
+
+        let compat = parse_codex(f.path(), TextMode::CompatPreview).unwrap();
+        assert_eq!(compat.tool_calls[0].ok, Some(false));
+        assert!(compat.steps[1].text.is_none());
+        assert_eq!(compat.steps[1].text_len, 0);
+    }
 }

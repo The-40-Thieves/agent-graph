@@ -141,14 +141,14 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             last_ts = Some(t);
         }
 
-        if cwd.is_none() {
-            cwd = value_to_opt_str(rec.get("cwd"));
+        if let Some(v) = value_to_opt_str(rec.get("cwd")) {
+            cwd = Some(v);
         }
-        if branch.is_none() {
-            branch = value_to_opt_str(rec.get("gitBranch"));
+        if let Some(v) = value_to_opt_str(rec.get("gitBranch")) {
+            branch = Some(v);
         }
-        if version.is_none() {
-            version = value_to_opt_str(rec.get("version"));
+        if let Some(v) = value_to_opt_str(rec.get("version")) {
+            version = Some(v);
         }
         if let Some(sid) = value_to_opt_str(rec.get("sessionId")) {
             thread_id = Some(sid);
@@ -421,4 +421,38 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     });
 
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn uses_latest_cwd_for_project_and_relative_touches() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u1","timestamp":"2026-12-08T10:00:00Z","cwd":"E:/Projects/first-repo","gitBranch":"main","version":"1.0","sessionId":"s1","message":{{"role":"user","content":"hi"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-08T10:00:01Z","cwd":"E:/Projects/second-repo","gitBranch":"feat/new","version":"1.1","sessionId":"s1","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"c1","name":"Edit","input":{{"file_path":"src/lib.rs"}}}}]}}}}"#
+        )
+        .unwrap();
+        let emit = parse_claude_code(f.path(), TextMode::TieredRedacted).unwrap();
+        assert_eq!(
+            emit.sessions[0].project.as_deref(),
+            Some("E:/Projects/second-repo")
+        );
+        assert_eq!(emit.sessions[0].git_branch.as_deref(), Some("feat/new"));
+        assert_eq!(emit.sessions[0].cli_version.as_deref(), Some("1.1"));
+        assert_eq!(emit.file_touches.len(), 1);
+        assert_eq!(
+            emit.file_touches[0].path,
+            "E:/Projects/second-repo/src/lib.rs"
+        );
+    }
 }

@@ -4,8 +4,8 @@ use agent_graph_core::manifest::{
     stat_entry, write_manifest,
 };
 use agent_graph_core::store::{
-    TableCounts, current_fingerprint, is_schema_v1, load_full, load_incremental, migrate_in_place,
-    read_counts,
+    FullStreamLoader, TableCounts, current_fingerprint, is_schema_v1, load_full, load_incremental,
+    migrate_in_place, read_counts,
 };
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use duckdb::{AccessMode, Config, Connection};
@@ -233,4 +233,46 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
         .query_row("SELECT count(*) FROM sessions WHERE source_pruned = FALSE", [], |r| r.get(0))
         .unwrap();
     assert_eq!(pruned_default, 3);
+}
+
+#[test]
+fn full_stream_loader_aborts_cleanly_and_batches_match_full_load() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("out/agentgraph.duckdb");
+    let first = make_codex_fixture("s-a", "a.rs", 2);
+    let second = make_codex_fixture("s-b", "b.rs", 3);
+    let p1 = tmp.path().join("s-a.jsonl");
+    let p2 = tmp.path().join("s-b.jsonl");
+    std::fs::write(&p1, first).unwrap();
+    std::fs::write(&p2, second).unwrap();
+    let em1 = parse_agent_file("codex", &p1, TextMode::TieredRedacted).unwrap();
+    let em2 = parse_agent_file("codex", &p2, TextMode::TieredRedacted).unwrap();
+
+    // Baseline single-session DB.
+    let init_counts = load_full(&db_path, std::slice::from_ref(&em1), false).unwrap();
+    assert_eq!(init_counts.sessions, 1);
+
+    // Dropping FullStreamLoader without finish() must leave existing DB untouched and leave no staging file.
+    {
+        let mut aborted = FullStreamLoader::new(&db_path, false).unwrap();
+        aborted.append_batch(std::slice::from_ref(&em2)).unwrap();
+    }
+    assert_eq!(read_counts(&db_path).unwrap(), init_counts);
+    let leftovers: Vec<_> = std::fs::read_dir(db_path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("staging"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+
+    // Multi-batch streaming finish() must produce the same counts as single-batch load_full.
+    let mut loader = FullStreamLoader::new(&db_path, false).unwrap();
+    loader.append_batch(std::slice::from_ref(&em1)).unwrap();
+    loader.append_batch(std::slice::from_ref(&em2)).unwrap();
+    let streamed_counts = loader.finish().unwrap();
+
+    let ref_db = tmp.path().join("ref/agentgraph.duckdb");
+    let ref_counts = load_full(&ref_db, &[em1, em2], false).unwrap();
+    assert_eq!(streamed_counts, ref_counts);
+    assert!(identical(&db_path, &ref_db).is_empty());
 }

@@ -163,6 +163,16 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         let replay = native_key
             .as_ref()
             .is_some_and(|k| native_seen.contains(k));
+        let is_tool = is_ag_tool(&kind);
+        let ok = if is_tool {
+            rec.get("status")
+                .and_then(Value::as_str)
+                .map(|s| s == "success")
+        } else {
+            None
+        };
+        let is_failed = ok == Some(false);
+
         let step_id = format!("{session_id}:{seq}");
         let role = ag_role(&kind).to_string();
         let (stored, length) = apply_text_policy(
@@ -173,7 +183,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             },
             text_mode,
             &role,
-            false,
+            is_failed,
             emit,
         );
 
@@ -198,7 +208,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             native_seen.insert(nk);
         }
 
-        if !is_ag_tool(&kind) {
+        if !is_tool {
             return;
         }
 
@@ -213,11 +223,6 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             Some(c) if !c.is_empty() => c,
             _ => take_chars(&content, 2000),
         };
-        let ok = rec
-            .get("status")
-            .and_then(Value::as_str)
-            .map(|s| s == "success");
-        let is_failed = ok == Some(false);
         let (arg_preview, _) = apply_text_policy(
             if preview_input.is_empty() {
                 None
@@ -356,4 +361,42 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     });
 
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn failed_tool_step_retains_head_and_tail_in_redacted_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("sess-1/.system_generated/logs");
+        std::fs::create_dir_all(&brain).unwrap();
+        let transcript = brain.join("transcript.jsonl");
+        let head = "HEAD_AG_".repeat(200);
+        let mid = "M".repeat(18_000);
+        let tail = "_TAIL_AG_ERR".repeat(20);
+        let content = format!("{head}{mid}{tail}");
+        let rec = serde_json::json!({
+            "step_index": 0,
+            "type": "RUN_COMMAND",
+            "status": "error",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": content,
+        });
+        {
+            let mut f = std::fs::File::create(&transcript).unwrap();
+            writeln!(f, "{rec}").unwrap();
+        }
+        let red = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        let text = red.steps[0].text.as_deref().unwrap();
+        assert!(text.starts_with("HEAD_AG_"));
+        assert!(text.contains("\n...[truncated]...\n"));
+        assert!(text.ends_with("_TAIL_AG_ERR"));
+
+        let compat = parse_antigravity(&transcript, TextMode::CompatPreview).unwrap();
+        let compat_text = compat.steps[0].text.as_deref().unwrap();
+        assert!(compat_text.chars().count() <= 2000);
+    }
 }

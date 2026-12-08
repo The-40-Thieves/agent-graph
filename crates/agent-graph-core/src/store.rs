@@ -9,7 +9,7 @@ use duckdb::types::{TimeUnit, Value as DuckValue};
 use duckdb::{AccessMode, Config, Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const TABLES: [&str; 4] = ["sessions", "steps", "tool_calls", "file_touches"];
 
@@ -389,16 +389,9 @@ fn append_file_touches(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
             append_file_touch_row(&mut app, r)?;
         }
     }
-    app.append_row_clear_check();
     app.flush()?;
     Ok(())
 }
-
-trait AppenderExt {
-    fn append_row_clear_check(&mut self) {}
-}
-
-impl AppenderExt for duckdb::Appender<'_> {}
 
 fn append_file_touch_row(
     app: &mut duckdb::Appender<'_>,
@@ -471,119 +464,38 @@ pub fn read_counts(db_path: &Path) -> anyhow::Result<TableCounts> {
     query_counts(&con)
 }
 
-/// Build a fresh DuckDB database at `db_path` from `emits`.
-pub fn load_full(db_path: &Path, emits: &[Emit], schema_v1: bool) -> anyhow::Result<TableCounts> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if db_path.exists() {
-        std::fs::remove_file(db_path)?;
-    }
-    let wal = db_path.with_extension("duckdb.wal");
-    if wal.exists() {
-        let _ = std::fs::remove_file(&wal);
-    }
-
-    let con = Connection::open(db_path)?;
-    create_tables(&con, schema_v1)?;
-    con.execute_batch("BEGIN TRANSACTION")?;
-    append_sessions(&con, emits, schema_v1)?;
-    append_steps(&con, emits, schema_v1)?;
-    append_tool_calls(&con, emits)?;
-    append_file_touches(&con, emits)?;
-    assert_unique_keys(&con)?;
-    con.execute_batch("COMMIT")?;
-
-    create_indexes_and_views(&con, schema_v1)?;
-    query_counts(&con)
+fn wal_path(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.wal", db_path.display()))
 }
 
-/// Replace affected sessions in an existing DuckDB database and mark newly pruned sessions.
-pub fn load_incremental(
-    db_path: &Path,
-    emits: &[Emit],
+fn delete_stale_sessions(
+    con: &Connection,
     stale_sessions: &BTreeSet<String>,
-    newly_pruned_sessions: &[String],
-    restored_sessions: &[String],
-    schema_v1: bool,
-) -> anyhow::Result<TableCounts> {
-    let con = Connection::open(db_path)?;
-    con.execute_batch("BEGIN TRANSACTION")?;
-
-    if !stale_sessions.is_empty() {
-        con.execute_batch("CREATE OR REPLACE TEMP TABLE _stale (session_id VARCHAR)")?;
-        {
-            let mut app = con.appender("_stale")?;
-            for sid in stale_sessions {
-                app.append_row(params![sid])?;
-            }
-            app.flush()?;
-        }
-        for table in TABLES {
-            con.execute_batch(&format!(
-                "DELETE FROM {table} WHERE session_id IN (SELECT session_id FROM _stale)"
-            ))?;
-        }
+) -> anyhow::Result<()> {
+    if stale_sessions.is_empty() {
+        return Ok(());
     }
-
-    append_sessions(&con, emits, schema_v1)?;
-    append_steps(&con, emits, schema_v1)?;
-    append_tool_calls(&con, emits)?;
-    append_file_touches(&con, emits)?;
-
-    if !schema_v1 {
-        if !newly_pruned_sessions.is_empty() {
-            con.execute_batch("CREATE OR REPLACE TEMP TABLE _pruned (session_id VARCHAR)")?;
-            {
-                let mut app = con.appender("_pruned")?;
-                for sid in newly_pruned_sessions {
-                    app.append_row(params![sid])?;
-                }
-                app.flush()?;
-            }
-            con.execute_batch(
-                "UPDATE sessions SET source_pruned = TRUE WHERE session_id IN (SELECT session_id FROM _pruned)",
-            )?;
+    con.execute_batch("CREATE OR REPLACE TEMP TABLE _stale (session_id VARCHAR)")?;
+    {
+        let mut app = con.appender("_stale")?;
+        for sid in stale_sessions {
+            app.append_row(params![sid])?;
         }
-        if !restored_sessions.is_empty() {
-            con.execute_batch("CREATE OR REPLACE TEMP TABLE _restored (session_id VARCHAR)")?;
-            {
-                let mut app = con.appender("_restored")?;
-                for sid in restored_sessions {
-                    app.append_row(params![sid])?;
-                }
-                app.flush()?;
-            }
-            con.execute_batch(
-                "UPDATE sessions SET source_pruned = FALSE WHERE session_id IN (SELECT session_id FROM _restored)",
-            )?;
-        }
+        app.flush()?;
     }
-
-    assert_unique_keys(&con)?;
-    con.execute_batch("COMMIT")?;
-    query_counts(&con)
+    for table in TABLES {
+        con.execute_batch(&format!(
+            "DELETE FROM {table} WHERE session_id IN (SELECT session_id FROM _stale)"
+        ))?;
+    }
+    Ok(())
 }
 
-/// Update `source_pruned` flags on an existing v2 DB when nothing needed re-parsing.
-pub fn mark_pruned_flags(
-    db_path: &Path,
+fn apply_pruned_updates(
+    con: &Connection,
     newly_pruned_sessions: &[String],
     restored_sessions: &[String],
 ) -> anyhow::Result<()> {
-    if newly_pruned_sessions.is_empty() && restored_sessions.is_empty() {
-        return Ok(());
-    }
-    let con = Connection::open(db_path)?;
-    let has_col: i64 = con.query_row(
-        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_pruned'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_col == 0 {
-        return Ok(());
-    }
-    con.execute_batch("BEGIN TRANSACTION")?;
     if !newly_pruned_sessions.is_empty() {
         con.execute_batch("CREATE OR REPLACE TEMP TABLE _pruned (session_id VARCHAR)")?;
         {
@@ -610,6 +522,213 @@ pub fn mark_pruned_flags(
             "UPDATE sessions SET source_pruned = FALSE WHERE session_id IN (SELECT session_id FROM _restored)",
         )?;
     }
+    Ok(())
+}
+
+/// Streaming full-rebuild loader backed by a temporary staging DuckDB file.
+///
+/// Dropping without calling [`FullStreamLoader::finish`] removes the staging file
+/// and leaves the destination database untouched.
+pub struct FullStreamLoader {
+    db_path: PathBuf,
+    staging_path: PathBuf,
+    con: Option<Connection>,
+    schema_v1: bool,
+    finished: bool,
+}
+
+impl FullStreamLoader {
+    /// Open a temporary staging database next to `db_path` and begin a transaction.
+    pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let staging_path = parent.join(format!(".agentgraph.staging-{}.duckdb", std::process::id()));
+        if staging_path.exists() {
+            let _ = std::fs::remove_file(&staging_path);
+        }
+        let st_wal = wal_path(&staging_path);
+        if st_wal.exists() {
+            let _ = std::fs::remove_file(&st_wal);
+        }
+
+        let con = Connection::open(&staging_path)?;
+        create_tables(&con, schema_v1)?;
+        con.execute_batch("BEGIN TRANSACTION")?;
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            staging_path,
+            con: Some(con),
+            schema_v1,
+            finished: false,
+        })
+    }
+
+    /// Append a bounded batch of parsed transcripts into the staging database.
+    pub fn append_batch(&mut self, emits: &[Emit]) -> anyhow::Result<()> {
+        if emits.is_empty() {
+            return Ok(());
+        }
+        let con = self.con.as_ref().context("staging connection already closed")?;
+        append_sessions(con, emits, self.schema_v1)?;
+        append_steps(con, emits, self.schema_v1)?;
+        append_tool_calls(con, emits)?;
+        append_file_touches(con, emits)?;
+        Ok(())
+    }
+
+    /// Commit, verify unique keys, create indexes/views, and atomically swap into `db_path`.
+    pub fn finish(mut self) -> anyhow::Result<TableCounts> {
+        let con = self
+            .con
+            .take()
+            .context("staging connection already closed")?;
+        con.execute_batch("COMMIT")?;
+        assert_unique_keys(&con)?;
+        create_indexes_and_views(&con, self.schema_v1)?;
+        let counts = query_counts(&con)?;
+        drop(con);
+
+        if self.db_path.exists() {
+            std::fs::remove_file(&self.db_path)?;
+        }
+        let dst_wal = wal_path(&self.db_path);
+        if dst_wal.exists() {
+            let _ = std::fs::remove_file(&dst_wal);
+        }
+        let st_wal = wal_path(&self.staging_path);
+        if st_wal.exists() {
+            let _ = std::fs::remove_file(&st_wal);
+        }
+        std::fs::rename(&self.staging_path, &self.db_path)?;
+        self.finished = true;
+        Ok(counts)
+    }
+}
+
+impl Drop for FullStreamLoader {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.con.take());
+            let _ = std::fs::remove_file(&self.staging_path);
+            let _ = std::fs::remove_file(wal_path(&self.staging_path));
+        }
+    }
+}
+
+/// Streaming transactional incremental loader operating directly on `db_path`.
+pub struct IncrementalStreamLoader {
+    con: Option<Connection>,
+    schema_v1: bool,
+    finished: bool,
+}
+
+impl IncrementalStreamLoader {
+    /// Open `db_path` and begin a single transaction across all incremental batches.
+    pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
+        let con = Connection::open(db_path)?;
+        con.execute_batch("BEGIN TRANSACTION")?;
+        Ok(Self {
+            con: Some(con),
+            schema_v1,
+            finished: false,
+        })
+    }
+
+    /// Delete `stale_sessions` and append the replacement batch inside the open transaction.
+    pub fn replace_batch(
+        &mut self,
+        emits: &[Emit],
+        stale_sessions: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        if emits.is_empty() && stale_sessions.is_empty() {
+            return Ok(());
+        }
+        let con = self.con.as_ref().context("incremental connection closed")?;
+        delete_stale_sessions(con, stale_sessions)?;
+        if !emits.is_empty() {
+            append_sessions(con, emits, self.schema_v1)?;
+            append_steps(con, emits, self.schema_v1)?;
+            append_tool_calls(con, emits)?;
+            append_file_touches(con, emits)?;
+        }
+        Ok(())
+    }
+
+    /// Apply pruned-session flags, verify unique keys, and commit the transaction.
+    pub fn finish(
+        mut self,
+        newly_pruned_sessions: &[String],
+        restored_sessions: &[String],
+    ) -> anyhow::Result<TableCounts> {
+        let con = self
+            .con
+            .take()
+            .context("incremental connection closed")?;
+        if !self.schema_v1 {
+            apply_pruned_updates(&con, newly_pruned_sessions, restored_sessions)?;
+        }
+        assert_unique_keys(&con)?;
+        con.execute_batch("COMMIT")?;
+        let counts = query_counts(&con)?;
+        self.finished = true;
+        Ok(counts)
+    }
+}
+
+impl Drop for IncrementalStreamLoader {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(con) = self.con.take()
+        {
+            let _ = con.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Build a fresh DuckDB database at `db_path` from `emits`.
+pub fn load_full(db_path: &Path, emits: &[Emit], schema_v1: bool) -> anyhow::Result<TableCounts> {
+    let mut loader = FullStreamLoader::new(db_path, schema_v1)?;
+    loader.append_batch(emits)?;
+    loader.finish()
+}
+
+/// Replace affected sessions in an existing DuckDB database and mark newly pruned sessions.
+pub fn load_incremental(
+    db_path: &Path,
+    emits: &[Emit],
+    stale_sessions: &BTreeSet<String>,
+    newly_pruned_sessions: &[String],
+    restored_sessions: &[String],
+    schema_v1: bool,
+) -> anyhow::Result<TableCounts> {
+    let mut loader = IncrementalStreamLoader::new(db_path, schema_v1)?;
+    loader.replace_batch(emits, stale_sessions)?;
+    loader.finish(newly_pruned_sessions, restored_sessions)
+}
+
+/// Update `source_pruned` flags on an existing v2 DB when nothing needed re-parsing.
+pub fn mark_pruned_flags(
+    db_path: &Path,
+    newly_pruned_sessions: &[String],
+    restored_sessions: &[String],
+) -> anyhow::Result<()> {
+    if newly_pruned_sessions.is_empty() && restored_sessions.is_empty() {
+        return Ok(());
+    }
+    let con = Connection::open(db_path)?;
+    let has_col: i64 = con.query_row(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_pruned'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col == 0 {
+        return Ok(());
+    }
+    con.execute_batch("BEGIN TRANSACTION")?;
+    apply_pruned_updates(&con, newly_pruned_sessions, restored_sessions)?;
     con.execute_batch("COMMIT")?;
     Ok(())
 }

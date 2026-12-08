@@ -16,7 +16,7 @@ pub const MANIFEST_VERSION: u32 = 1;
 pub struct FileEntry {
     pub agent: String,
     pub size: u64,
-    pub mtime_ns: u128,
+    pub mtime_ns: i128,
     pub sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pruned: Option<bool>,
@@ -172,16 +172,18 @@ pub fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
 
-/// Stat `(size, mtime_ns)` for a transcript path.
+fn system_time_to_ns(ts: std::time::SystemTime) -> Option<i128> {
+    match ts.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).ok(),
+        Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+/// Stat `(size, mtime_ns)` for a transcript path (supports pre-1970 mtimes).
 #[must_use]
-pub fn stat_entry(path: &Path) -> Option<(u64, u128)> {
+pub fn stat_entry(path: &Path) -> Option<(u64, i128)> {
     let meta = std::fs::metadata(path).ok()?;
-    let mtime_ns = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
+    let mtime_ns = system_time_to_ns(meta.modified().ok()?)?;
     Some((meta.len(), mtime_ns))
 }
 
@@ -347,4 +349,33 @@ pub fn history_at_risk(
 #[must_use]
 pub fn default_agents() -> Vec<String> {
     ALL_AGENTS.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn handles_pre_and_post_epoch_timestamps() {
+        let pre = UNIX_EPOCH - Duration::from_millis(123);
+        let post = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(system_time_to_ns(pre), Some(-123_000_000));
+        assert_eq!(system_time_to_ns(post), Some(1_700_000_000_000_000_000));
+    }
+
+    #[test]
+    fn file_entry_round_trips_negative_mtime_ns() {
+        let entry = FileEntry {
+            agent: "codex".to_string(),
+            size: 42,
+            mtime_ns: -9_876_543_210,
+            sessions: vec!["s1".to_string()],
+            pruned: None,
+            pruned_at: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let parsed: FileEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mtime_ns, -9_876_543_210);
+    }
 }

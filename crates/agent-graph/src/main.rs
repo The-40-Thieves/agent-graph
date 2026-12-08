@@ -6,8 +6,8 @@ use agent_graph_core::manifest::{
     manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
 };
 use agent_graph_core::store::{
-    TableCounts, current_fingerprint, load_full, load_incremental, mark_pruned_flags,
-    migrate_in_place, print_report, read_counts,
+    FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
+    mark_pruned_flags, migrate_in_place, print_report, read_counts,
 };
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use anyhow::{Context, bail};
@@ -250,9 +250,26 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let mut emits: Vec<Emit> = Vec::new();
+    const BATCH_MAX_FILES: usize = 32;
+    const BATCH_MAX_STEPS: usize = 50_000;
+
+    let mut full_loader = if plan.full {
+        Some(FullStreamLoader::new(&db_path, args.schema_v1)?)
+    } else {
+        None
+    };
+    let mut inc_loader = if plan.full {
+        None
+    } else {
+        Some(IncrementalStreamLoader::new(&db_path, args.schema_v1)?)
+    };
+
+    let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
+    let mut batch_steps = 0usize;
+    let mut batch_stale: BTreeSet<String> = BTreeSet::new();
     let mut parsed_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut staged_paths: Vec<PathBuf> = Vec::new();
+    let mut staged_keys: BTreeSet<String> = BTreeSet::new();
     let mut per_agent_stats: BTreeMap<String, AgentStageStats> = BTreeMap::new();
     let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
     let mut bad_lines = 0usize;
@@ -286,12 +303,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     for (k, v) in &emit.redactions {
                         *total_redactions.entry(k.clone()).or_insert(0) += v;
                     }
+                    let key = manifest_key(path);
                     if let Some((size, mtime_ns)) = fresh {
-                        let key = manifest_key(path);
                         let sess_ids: Vec<String> =
                             emit.sessions.iter().map(|s| s.session_id.clone()).collect();
                         parsed_files.insert(
-                            key,
+                            key.clone(),
                             FileEntry {
                                 agent: agent.clone(),
                                 size,
@@ -302,8 +319,27 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                             },
                         );
                     }
+                    if let Some(sids) = plan.stale_by_path.get(&key) {
+                        batch_stale.extend(sids.iter().cloned());
+                    }
+                    for s in &emit.sessions {
+                        batch_stale.insert(s.session_id.clone());
+                    }
+                    staged_keys.insert(key);
                     staged_paths.push(path.clone());
-                    emits.push(emit);
+                    batch_steps += emit.steps.len();
+                    batch.push(emit);
+
+                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
+                        if let Some(loader) = full_loader.as_mut() {
+                            loader.append_batch(&batch)?;
+                        } else if let Some(loader) = inc_loader.as_mut() {
+                            loader.replace_batch(&batch, &batch_stale)?;
+                        }
+                        batch.clear();
+                        batch_steps = 0;
+                        batch_stale.clear();
+                    }
                 }
                 Err(exc) => {
                     failed_files.push(format!("{}: {exc}", path.display()));
@@ -328,31 +364,31 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         );
     }
 
+    if !batch.is_empty() || !batch_stale.is_empty() {
+        if let Some(loader) = full_loader.as_mut() {
+            loader.append_batch(&batch)?;
+        } else if let Some(loader) = inc_loader.as_mut() {
+            loader.replace_batch(&batch, &batch_stale)?;
+        }
+        batch.clear();
+        batch_stale.clear();
+    }
+
     if guard {
         let at_risk = history_at_risk(&db_path, &staged_paths)?;
         if refuse_rebuild(&at_risk, &plan.reason, "readable") {
+            drop(full_loader);
             return Ok(ExitCode::from(3));
         }
     }
 
     eprintln!("Loading into DuckDB...");
-    let (counts, next_files) = if plan.full {
-        let counts = load_full(&db_path, &emits, args.schema_v1)?;
+    let (counts, next_files) = if let Some(loader) = full_loader {
+        let counts = loader.finish()?;
         (counts, parsed_files)
     } else {
-        let staged_keys: BTreeSet<String> = staged_paths.iter().map(|p| manifest_key(p)).collect();
-        let mut stale: BTreeSet<String> = BTreeSet::new();
-        for key in &staged_keys {
-            if let Some(sids) = plan.stale_by_path.get(key) {
-                stale.extend(sids.iter().cloned());
-            }
-        }
+        let loader = inc_loader.expect("incremental loader initialized");
         let mut restored_sessions: Vec<String> = Vec::new();
-        for emit in &emits {
-            for s in &emit.sessions {
-                stale.insert(s.session_id.clone());
-            }
-        }
         for key in &plan.seen_paths {
             if (!plan.todo_paths.contains(key) || staged_keys.contains(key))
                 && let Some(entry) = prior_files.get(key)
@@ -361,14 +397,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 restored_sessions.extend(entry.sessions.iter().cloned());
             }
         }
-        let counts = load_incremental(
-            &db_path,
-            &emits,
-            &stale,
-            &newly_pruned_sessions,
-            &restored_sessions,
-            args.schema_v1,
-        )?;
+        let counts = loader.finish(&newly_pruned_sessions, &restored_sessions)?;
         let merged = merge_files(&prior_files, &parsed_files, &plan, &now);
         (counts, merged)
     };
