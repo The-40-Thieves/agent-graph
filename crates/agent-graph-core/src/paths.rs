@@ -183,6 +183,12 @@ pub fn normalize_path(raw: Option<&str>) -> Option<String> {
         text = text.replace("//", "/");
     }
 
+    if let Some(rest) = text.strip_prefix("/?/")
+        && r.win_drive.is_match(rest)
+    {
+        text = rest.to_string();
+    }
+
     if let Some(caps) = r.gitbash_drive.captures(&text)
         && text.len() > 3
     {

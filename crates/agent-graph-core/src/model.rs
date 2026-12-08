@@ -159,6 +159,17 @@ impl Emit {
             *self.redactions.entry(kind).or_insert(0) += count;
         }
     }
+
+    /// Append all extracted sessions, steps, tool calls, file touches, and counters from `other`.
+    pub fn extend(&mut self, other: Emit) {
+        self.sessions.extend(other.sessions);
+        self.steps.extend(other.steps);
+        self.tool_calls.extend(other.tool_calls);
+        self.file_touches.extend(other.file_touches);
+        self.note_redactions(other.redactions);
+        self.skipped_lines += other.skipped_lines;
+        self.bad_lines += other.bad_lines;
+    }
 }
 
 /// Return a prefix of `s` containing at most `max_chars` Unicode scalar values.
