@@ -34,14 +34,20 @@ $RepoDir = $PSScriptRoot
 $LogPath = Join-Path $HOME '.agent-graph\refresh.log'
 
 function Get-Runner {
-    # uv keeps duckdb out of the system Python, which is how the README builds it.
-    $uv = Get-Command uv -ErrorAction SilentlyContinue
-    if ($uv) {
-        return @{ Exe = $uv.Source; Args = @('run', '--with', 'duckdb', 'python', '-m', 'agentgraph.extract') }
+    $candidates = @(
+        (Join-Path $RepoDir 'target\release\agent-graph.exe'),
+        (Join-Path $HOME '.cargo\bin\agent-graph.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) {
+            return @{ Exe = $candidate; Args = @('extract') }
+        }
     }
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $py) { throw 'Neither uv nor python is on PATH.' }
-    return @{ Exe = $py.Source; Args = @('-m', 'agentgraph.extract') }
+    $bin = Get-Command agent-graph -ErrorAction SilentlyContinue
+    if ($bin) {
+        return @{ Exe = $bin.Source; Args = @('extract') }
+    }
+    throw 'agent-graph.exe not found. Build with: cargo build --release --workspace'
 }
 
 function Invoke-Refresh {

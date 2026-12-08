@@ -440,12 +440,10 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
     if !db_path.exists() {
         bail!("database not found: {}", db_path.display());
     }
-    let backup_path = args.backup.unwrap_or_else(|| {
-        db_path.with_file_name(format!(
-            "agentgraph.pre-v2-{}.duckdb",
-            Utc::now().format("%Y%m%dT%H%M%SZ")
-        ))
-    });
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let backup_path = args
+        .backup
+        .unwrap_or_else(|| db_path.with_file_name(format!("agentgraph.pre-v2-{stamp}.duckdb")));
     std::fs::copy(&db_path, &backup_path)
         .with_context(|| format!("creating backup {}", backup_path.display()))?;
     println!("Backup created: {}", backup_path.display());
@@ -459,6 +457,34 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
         counts.tool_calls,
         counts.file_touches
     );
+
+    if let Some(parent) = db_path.parent() {
+        let manifest_path = parent.join("manifest.json");
+        if manifest_path.exists() {
+            let manifest_backup = parent.join(format!("manifest.pre-v2-{stamp}.json"));
+            std::fs::copy(&manifest_path, &manifest_backup)
+                .with_context(|| format!("creating manifest backup {}", manifest_backup.display()))?;
+            println!("Manifest backup created: {}", manifest_backup.display());
+
+            if let Some(mut m) = load_manifest(&manifest_path) {
+                let pruned_sessions: Vec<String> = m
+                    .files
+                    .values()
+                    .filter(|f| f.pruned == Some(true))
+                    .flat_map(|f| f.sessions.iter().cloned())
+                    .collect();
+                mark_pruned_flags(&db_path, &pruned_sessions, &[])?;
+                let fp = current_fingerprint(false);
+                m.schema_fingerprint = fp.clone();
+                m.built_at = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+                write_manifest(&manifest_path, &m)?;
+                println!(
+                    "Updated manifest: {} (fingerprint={fp})",
+                    manifest_path.display()
+                );
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
