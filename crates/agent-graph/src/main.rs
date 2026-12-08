@@ -1,10 +1,14 @@
 //! CLI driver for agent-graph: extraction, incremental refresh, v1->v2 migration, and reporting.
 
 use agent_graph_core::adapters::{ALL_AGENTS, default_root, home_dir, parse_agent_file};
+use agent_graph_core::host::{
+    ConfigRootRegistry, HostContext, RegisteredRoot,
+};
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan, default_agents, history_at_risk, load_manifest,
     manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
 };
+use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
     MirrorIndex, capture_file_into_index, compute_gaps, compute_storage_footprint,
     list_quarantine, load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune,
@@ -49,6 +53,8 @@ enum Commands {
     Mirror(MirrorArgs),
     /// Inspect quarantined corrupt inputs and derived assets.
     Quarantine(QuarantineArgs),
+    /// Return a windowed, redacted Markdown/JSON slice of a session (used by post-compaction hooks).
+    SessionSlice(SessionSliceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -150,6 +156,30 @@ struct MirrorPruneArgs {
 struct QuarantineArgs {
     #[command(subcommand)]
     action: QuarantineCommands,
+}
+
+#[derive(Debug, Args)]
+struct SessionSliceArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long)]
+    tail: Option<usize>,
+    #[arg(long)]
+    around: Option<i64>,
+    #[arg(long)]
+    start_seq: Option<i64>,
+    #[arg(long)]
+    limit: Option<usize>,
+    #[arg(long)]
+    max_tokens: Option<usize>,
+    #[arg(long)]
+    root_id: Option<String>,
+    #[arg(long)]
+    roots_config: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -966,6 +996,85 @@ fn run_quarantine(args: QuarantineArgs) -> anyhow::Result<ExitCode> {
     }
 }
 
+fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let mut ctx = HostContext::standalone(&out_dir)?;
+
+    let roots_file = args
+        .roots_config
+        .clone()
+        .unwrap_or_else(|| out_dir.join("roots.json"));
+    if let Some(ref cfg) = args.roots_config {
+        ctx = ctx.with_roots(std::sync::Arc::new(ConfigRootRegistry::load_or_empty(cfg)?));
+    } else if !roots_file.exists()
+        && args.root_id.is_none()
+        && let Ok(Some(sess)) = ctx.store.get_session(&args.session_id)
+        && let Some(project) = sess.project
+    {
+        // Local CLI convenience fallback when no roots.json exists yet.
+        let root = RegisteredRoot {
+            id: "local-session".to_string(),
+            path: project,
+            label: Some("local CLI fallback".to_string()),
+            allow_subjects: Vec::new(),
+            allow_inferred: true,
+        };
+        ctx = ctx.with_roots(std::sync::Arc::new(ConfigRootRegistry::from_roots(vec![root])));
+    }
+
+    let svc = McpService::new(ctx, Some(out_dir));
+    let resp = svc.get_session(&GetSessionRequest {
+        credential: None,
+        root_id: args.root_id,
+        session_id: args.session_id,
+        start_seq: args.start_seq,
+        around_step: args.around,
+        tail: args.tail,
+        limit: args.limit,
+        max_tool_chars: None,
+        include_markdown: Some(true),
+        budget: BudgetOptions {
+            max_tokens: args.max_tokens,
+            fields: None,
+        },
+    });
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(if resp.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    if !resp.ok {
+        if let Some(err) = resp.error {
+            eprintln!("error [{}]: {}", err.kind, err.message);
+            if let Some(hint) = err.hint {
+                eprintln!("hint: {hint}");
+            }
+        }
+        return Ok(ExitCode::from(1));
+    }
+
+    if let Some(md) = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("markdown"))
+        .and_then(|v| v.as_str())
+    {
+        println!("{md}");
+    }
+    if resp.meta.truncated {
+        eprintln!(
+            "(truncated to ~{} tokens; fields={:?})",
+            resp.meta.estimated_tokens, resp.meta.truncated_fields
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -982,6 +1091,7 @@ fn main() -> ExitCode {
         Commands::Forget(args) => run_forget(args),
         Commands::Mirror(args) => run_mirror(args),
         Commands::Quarantine(args) => run_quarantine(args),
+        Commands::SessionSlice(args) => run_session_slice(args),
     };
     match res {
         Ok(code) => code,

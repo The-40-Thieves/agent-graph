@@ -50,6 +50,7 @@ dependencies = [
  "agent-graph-core",
  "anyhow",
  "rmcp",
+ "schemars",
  "serde",
  "serde_json",
  "tokio",

@@ -1,70 +1,372 @@
-//! Minimal MCP stdio server skeleton for agent-graph (full surface ships in THE-1939 + THE-1832).
+//! Standalone and host-pluggable MCP server surface for agent-graph (`THE-1832`).
 
 use agent_graph_core::adapters::home_dir;
-use agent_graph_core::manifest::load_manifest;
-use agent_graph_core::store::{TableCounts, is_schema_v1, read_counts};
-use rmcp::{ServiceExt, tool, tool_router, transport::stdio};
-use serde::Serialize;
+use agent_graph_core::host::{
+    ConfigRootRegistry, Ed25519Signer, HostContext, StaticKeyIdentity, StaticKeySpec,
+};
+use agent_graph_core::mcp_service::{
+    AnalyticsRequest, BudgetOptions, DescribeSurfaceRequest, FileHistoryRequest, GetMemoryRequest,
+    GetSessionRequest, GraphStatusRequest, ListProjectsRequest, ListSessionsRequest,
+    McpPackRequest, McpService, SearchRequest, ToolResponse,
+};
+use anyhow::Context as _;
+use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router, transport::stdio};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-#[derive(Debug, Clone)]
-struct AgentGraphMcp {
-    out_dir: PathBuf,
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StaticKeyMapEntry {
+    subject: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    persona: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct StatusPayload {
-    out_dir: String,
-    db_path: String,
-    db_exists: bool,
-    schema_v1: Option<bool>,
-    built_at: Option<String>,
-    text_mode: Option<String>,
-    derivation_version: Option<i64>,
-    schema_fingerprint: Option<String>,
-    tracked_files: usize,
-    pruned_files: usize,
-    counts: Option<TableCounts>,
+fn decode_hex_32(raw: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        anyhow::bail!("AGENT_GRAPH_ED25519_SEED_HEX must be 64 hex characters");
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .context("invalid hex character in Ed25519 seed")?;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .context("invalid hex character in Ed25519 seed")?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> {
+    let mut ctx = HostContext::standalone(out_dir)?;
+
+    if let Some(roots_override) = std::env::var_os("AGENT_GRAPH_ROOTS_CONFIG") {
+        let path = PathBuf::from(roots_override);
+        ctx = ctx.with_roots(Arc::new(ConfigRootRegistry::load_or_empty(&path)?));
+    }
+
+    if let Ok(seed_hex) = std::env::var("AGENT_GRAPH_ED25519_SEED_HEX")
+        && !seed_hex.trim().is_empty()
+    {
+        let seed = decode_hex_32(&seed_hex)?;
+        let key_id = std::env::var("AGENT_GRAPH_ED25519_KEY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local-ed25519".to_string());
+        ctx = ctx.with_signer(Arc::new(Ed25519Signer::from_seed_bytes(key_id, seed)));
+    }
+
+    if let Ok(static_json) = std::env::var("AGENT_GRAPH_STATIC_KEYS")
+        && !static_json.trim().is_empty()
+    {
+        let specs: Vec<StaticKeySpec> = if static_json.trim_start().starts_with('[') {
+            serde_json::from_str(&static_json)
+                .context("parsing AGENT_GRAPH_STATIC_KEYS array")?
+        } else {
+            let map: BTreeMap<String, StaticKeyMapEntry> = serde_json::from_str(&static_json)
+                .context("parsing AGENT_GRAPH_STATIC_KEYS object map")?;
+            map.into_iter()
+                .map(|(secret, entry)| StaticKeySpec {
+                    subject: entry.subject,
+                    secret,
+                    scopes: entry.scopes,
+                    persona: entry.persona,
+                })
+                .collect()
+        };
+        ctx = ctx.with_identity(Arc::new(StaticKeyIdentity::from_specs(specs)));
+    }
+
+    Ok(ctx)
+}
+
+fn serialize_response(resp: &ToolResponse) -> String {
+    serde_json::to_string_pretty(resp)
+        .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{{\"kind\":\"internal\",\"message\":\"{e}\",\"retryable\":false}}}}"))
+}
+
+// ---------------------------------------------------------------------------
+// Tool Parameter Schemas (schemars 1.x)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct CommonBudgetParams {
+    credential: Option<String>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct ListProjectsParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    limit: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct ListSessionsParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    agent: Option<String>,
+    include_subagents: Option<bool>,
+    include_pruned: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetSessionParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    session_id: String,
+    start_seq: Option<i64>,
+    around_step: Option<i64>,
+    tail: Option<usize>,
+    limit: Option<usize>,
+    max_tool_chars: Option<usize>,
+    include_markdown: Option<bool>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FileHistoryParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    path: String,
+    #[serde(default)]
+    include_inferred: bool,
+    agent: Option<String>,
+    limit: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PackParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    path: String,
+    #[serde(default)]
+    include_inferred: bool,
+    max_touches: Option<usize>,
+    max_steps_per_session: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SearchParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    query: String,
+    mode: Option<String>,
+    agent: Option<String>,
+    role: Option<String>,
+    session_id: Option<String>,
+    #[serde(default)]
+    include_pruned: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct AnalyticsParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    agent: Option<String>,
+    #[serde(default)]
+    include_pruned: bool,
+    since: Option<String>,
+    until: Option<String>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct GetMemoryParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    include_rules: Option<bool>,
+    limit: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+struct AgentGraphMcp {
+    service: McpService,
 }
 
 #[tool_router(server_handler)]
 impl AgentGraphMcp {
-    fn new(out_dir: PathBuf) -> Self {
-        Self { out_dir }
+    fn new(service: McpService) -> Self {
+        Self { service }
     }
 
-    #[tool(description = "Return agent-graph store path, freshness metadata, and table row counts.")]
-    fn graph_status(&self) -> String {
-        let db_path = self.out_dir.join("agentgraph.duckdb");
-        let manifest = load_manifest(&self.out_dir.join("manifest.json"));
-        let db_exists = db_path.exists();
-        let counts = if db_exists {
-            read_counts(&db_path).ok()
-        } else {
-            None
-        };
-        let schema_v1 = if db_exists {
-            is_schema_v1(&db_path).ok()
-        } else {
-            None
-        };
-        let pruned_files = manifest
-            .as_ref()
-            .map_or(0, |m| m.files.values().filter(|f| f.pruned == Some(true)).count());
-        let payload = StatusPayload {
-            out_dir: self.out_dir.to_string_lossy().into_owned(),
-            db_path: db_path.to_string_lossy().into_owned(),
-            db_exists,
-            schema_v1,
-            built_at: manifest.as_ref().map(|m| m.built_at.clone()),
-            text_mode: manifest.as_ref().map(|m| m.text_mode.clone()),
-            derivation_version: manifest.as_ref().map(|m| m.derivation_version),
-            schema_fingerprint: manifest.as_ref().map(|m| m.schema_fingerprint.clone()),
-            tracked_files: manifest.as_ref().map_or(0, |m| m.files.len()),
-            pruned_files,
-            counts,
-        };
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+    #[tool(description = "Self-describe the agent-graph MCP surface, tools, token budget contract, trust tiers, and error kinds.")]
+    fn describe_surface(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
+        serialize_response(&self.service.describe_surface(&DescribeSurfaceRequest {
+            credential: p.credential,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Return agent-graph store health, table counts, freshness manifest, schema version, and caller-authorized roots.")]
+    fn graph_status(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
+        serialize_response(&self.service.graph_status(&GraphStatusRequest {
+            credential: p.credential,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "List indexed projects strictly contained in the caller's authorized registered roots.")]
+    fn list_projects(&self, Parameters(p): Parameters<ListProjectsParams>) -> String {
+        serialize_response(&self.service.list_projects(&ListProjectsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "List sessions strictly scoped to the caller's authorized registered roots with advisory trust tiers.")]
+    fn list_sessions(&self, Parameters(p): Parameters<ListSessionsParams>) -> String {
+        serialize_response(&self.service.list_sessions(&ListSessionsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            agent: p.agent,
+            include_subagents: p.include_subagents,
+            include_pruned: p.include_pruned,
+            limit: p.limit,
+            offset: p.offset,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Return a windowed, redacted Markdown/JSON slice of a session (supports tail, around_step, start_seq, pagination, and tool payload truncation).")]
+    fn get_session(&self, Parameters(p): Parameters<GetSessionParams>) -> String {
+        serialize_response(&self.service.get_session(&GetSessionRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            session_id: p.session_id,
+            start_seq: p.start_seq,
+            around_step: p.around_step,
+            tail: p.tail,
+            limit: p.limit,
+            max_tool_chars: p.max_tool_chars,
+            include_markdown: p.include_markdown,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Return everything any agent did to a file path inside an authorized root (observed touches by default).")]
+    fn file_history(&self, Parameters(p): Parameters<FileHistoryParams>) -> String {
+        serialize_response(&self.service.file_history(&FileHistoryRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            path: p.path,
+            include_inferred: p.include_inferred,
+            agent: p.agent,
+            limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Build a cited, redacted, token-budgeted, optionally Ed25519-signed EvidencePack for handing work to another agent.")]
+    fn pack(&self, Parameters(p): Parameters<PackParams>) -> String {
+        serialize_response(&self.service.pack(&McpPackRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            path: p.path,
+            include_inferred: p.include_inferred,
+            max_touches: p.max_touches,
+            max_steps_per_session: p.max_steps_per_session,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Search session steps strictly inside authorized roots (exact or lexical substring matching, advisory trust tiers).")]
+    fn search(&self, Parameters(p): Parameters<SearchParams>) -> String {
+        serialize_response(&self.service.search(&SearchRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            query: p.query,
+            mode: p.mode,
+            agent: p.agent,
+            role: p.role,
+            session_id: p.session_id,
+            include_pruned: p.include_pruned,
+            limit: p.limit,
+            offset: p.offset,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Aggregate session, step, token, and tool call analytics scoped strictly to authorized roots.")]
+    fn get_analytics(&self, Parameters(p): Parameters<AnalyticsParams>) -> String {
+        serialize_response(&self.service.get_analytics(&AnalyticsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            agent: p.agent,
+            include_pruned: p.include_pruned,
+            since: p.since,
+            until: p.until,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Read instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots.")]
+    fn get_memory(&self, Parameters(p): Parameters<GetMemoryParams>) -> String {
+        serialize_response(&self.service.get_memory(&GetMemoryRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            include_rules: p.include_rules,
+            limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
     }
 }
 
@@ -73,7 +375,8 @@ async fn main() -> anyhow::Result<()> {
     let out_dir = std::env::var_os("AGENT_GRAPH_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".agent-graph"));
-    let server = AgentGraphMcp::new(out_dir);
+    let ctx = build_host_context(&out_dir)?;
+    let server = AgentGraphMcp::new(McpService::new(ctx, Some(out_dir)));
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
     Ok(())

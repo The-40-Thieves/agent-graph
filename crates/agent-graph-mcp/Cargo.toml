@@ -11,6 +11,7 @@ description = "MCP server surface for agent-graph"
 agent-graph-core = { path = "../agent-graph-core" }
 anyhow.workspace = true
 rmcp.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1,0 +1,1040 @@
+use agent_graph_core::host::{
+    ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext, LocalDuckDbStore,
+    RegisteredRoot, StaticKeyIdentity, StaticKeySpec, verify_evidence_pack,
+};
+use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
+use agent_graph_core::mcp_service::{
+    AnalyticsRequest, BudgetOptions, DescribeSurfaceRequest, FileHistoryRequest, GetMemoryRequest,
+    GetSessionRequest, GraphStatusRequest, ListProjectsRequest, ListSessionsRequest,
+    McpPackRequest, McpService, SearchRequest, TrustTier, compute_trust_tier,
+};
+use agent_graph_core::model::{
+    DERIVATION_VERSION, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow,
+};
+use agent_graph_core::paths::{normalize_path, path_key};
+use agent_graph_core::store::{current_fingerprint, load_full};
+use agent_graph_core::{Emit, TextMode};
+use chrono::{Duration, NaiveDateTime, Utc};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const SYNTHETIC_TOKEN_BODY: &str = "tok_test_fixture_9876543210abcdef";
+
+fn synthetic_secret() -> String {
+    format!("Bearer {SYNTHETIC_TOKEN_BODY}")
+}
+
+fn ts_ago(days: i64, secs: i64) -> NaiveDateTime {
+    (Utc::now() - Duration::days(days) + Duration::seconds(secs)).naive_utc()
+}
+
+fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let out_dir = tmp.join("ag_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let repo_a = tmp.join("repo");
+    let repo_a2 = tmp.join("repo2"); // prefix trap!
+    std::fs::create_dir_all(repo_a.join("src")).unwrap();
+    std::fs::create_dir_all(repo_a.join(".claude/memory")).unwrap();
+    std::fs::create_dir_all(repo_a2.join("src")).unwrap();
+
+    let secret = synthetic_secret();
+    std::fs::write(
+        repo_a.join("AGENTS.md"),
+        format!("# Repo A Rules\nNever leak header {secret}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo_a.join(".claude/memory/notes.md"),
+        "Remember: keep MCP root isolation strict.",
+    )
+    .unwrap();
+    std::fs::write(repo_a2.join("AGENTS.md"), "# Repo2 Secret Rules\n").unwrap();
+
+    let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
+    let proj_a_key = path_key(&proj_a);
+    let proj_a2 = normalize_path(Some(&repo_a2.to_string_lossy())).unwrap();
+    let proj_a2_key = path_key(&proj_a2);
+
+    let file_a = normalize_path(Some(&repo_a.join("src/lib.rs").to_string_lossy())).unwrap();
+    let file_a_key = path_key(&file_a);
+    let file_a2 = normalize_path(Some(&repo_a2.join("src/secret.rs").to_string_lossy())).unwrap();
+    let file_a2_key = path_key(&file_a2);
+
+    let s1_t0 = ts_ago(2, 0);
+    let s1_t1 = ts_ago(2, 10);
+    let s1_t2 = ts_ago(2, 20);
+    let s1_t3 = ts_ago(2, 30);
+    let s1_t4 = ts_ago(2, 40);
+    let s2_t0 = ts_ago(20, 0);
+    let s3_t0 = ts_ago(0, -3600);
+    let s4_t0 = ts_ago(1, 0);
+    let s5_t0 = ts_ago(1, 60);
+
+    let long_tool_output = "X".repeat(250);
+    let emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "sess-a-main".to_string(),
+                thread_id: Some("thread-1".to_string()),
+                agent: "claude".to_string(),
+                source_path: format!("{proj_a}/.jsonl"),
+                title: Some("Refactor lib.rs".to_string()),
+                started_at: Some(s1_t0),
+                ended_at: Some(s1_t4),
+                project: Some(proj_a.clone()),
+                project_key: Some(proj_a_key.clone()),
+                git_branch: Some("main".to_string()),
+                model: Some("claude-sonnet".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 5,
+                n_tool_calls: 2,
+                cli_version: Some("1.0".to_string()),
+                source_pruned: false,
+            },
+            SessionRow {
+                session_id: "sess-a-older".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: format!("{proj_a}/older.jsonl"),
+                title: Some("Older codex task".to_string()),
+                started_at: Some(s2_t0),
+                ended_at: Some(s2_t0),
+                project: Some(proj_a.clone()),
+                project_key: Some(proj_a_key.clone()),
+                git_branch: None,
+                model: Some("gpt-5".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+            },
+            SessionRow {
+                session_id: "sess-a-pruned-newest".to_string(),
+                thread_id: None,
+                agent: "gemini".to_string(),
+                source_path: format!("{proj_a}/pruned.jsonl"),
+                title: Some("Newest pruned session".to_string()),
+                started_at: Some(s3_t0),
+                ended_at: Some(s3_t0),
+                project: Some(proj_a.clone()),
+                project_key: Some(proj_a_key.clone()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: true,
+            },
+            SessionRow {
+                session_id: "sess-b-repo2".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{proj_a2}/s4.jsonl"),
+                title: Some("Repo2 classified session".to_string()),
+                started_at: Some(s4_t0),
+                ended_at: Some(s4_t0),
+                project: Some(proj_a2.clone()),
+                project_key: Some(proj_a2_key.clone()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 1,
+                cli_version: None,
+                source_pruned: false,
+            },
+            SessionRow {
+                session_id: "sess-cross-leak".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{proj_a}/cross.jsonl"),
+                title: Some("Cross-root session".to_string()),
+                started_at: Some(s5_t0),
+                ended_at: Some(s5_t0),
+                project: Some(proj_a.clone()),
+                project_key: Some(proj_a_key.clone()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 1,
+                cli_version: None,
+                source_pruned: false,
+            },
+        ],
+        steps: vec![
+            StepRow {
+                step_id: "st-0".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "user".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s1_t0),
+                text_len: 30,
+                text: Some("Inspect src/lib.rs needle_alpha".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(25),
+                    cache_write_tokens: Some(10),
+                    cache_read_tokens: Some(5),
+                }),
+            },
+            StepRow {
+                step_id: "st-1".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                seq: 1,
+                prev_step_id: Some("st-0".to_string()),
+                native_id: None,
+                replay: false,
+                role: "tool".to_string(),
+                kind: "tool_result".to_string(),
+                ts: Some(s1_t1),
+                text_len: long_tool_output.len() as i64,
+                text: Some(format!("payload={long_tool_output}")),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-2".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                seq: 2,
+                prev_step_id: Some("st-1".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s1_t2),
+                text_len: 80,
+                text: Some(format!("Edited lib.rs center_marker auth={secret}")),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(200),
+                    output_tokens: Some(50),
+                    cache_write_tokens: None,
+                    cache_read_tokens: None,
+                }),
+            },
+            StepRow {
+                step_id: "st-5".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                seq: 5, // sparse gap!
+                prev_step_id: Some("st-2".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s1_t3),
+                text_len: 20,
+                text: Some("Step five after gap".to_string()),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-10".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                seq: 10,
+                prev_step_id: Some("st-5".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s1_t4),
+                text_len: 18,
+                text: Some("Final tail message".to_string()),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-s2-0".to_string(),
+                session_id: "sess-a-older".to_string(),
+                agent: "codex".to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s2_t0),
+                text_len: 24,
+                text: Some("Codex needle_alpha step".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(50),
+                    output_tokens: Some(15),
+                    cache_write_tokens: None,
+                    cache_read_tokens: None,
+                }),
+            },
+            StepRow {
+                step_id: "st-s4-0".to_string(),
+                session_id: "sess-b-repo2".to_string(),
+                agent: "claude".to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s4_t0),
+                text_len: 30,
+                text: Some("Repo2 forbidden needle_alpha".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(900),
+                    output_tokens: Some(300),
+                    cache_write_tokens: None,
+                    cache_read_tokens: None,
+                }),
+            },
+            StepRow {
+                step_id: "st-s5-0".to_string(),
+                session_id: "sess-cross-leak".to_string(),
+                agent: "claude".to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(s5_t0),
+                text_len: 30,
+                text: Some("Cross-root needle_alpha leak".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(400),
+                    output_tokens: Some(100),
+                    cache_write_tokens: None,
+                    cache_read_tokens: None,
+                }),
+            },
+        ],
+        tool_calls: vec![
+            ToolCallRow {
+                call_id: "tc-1".to_string(),
+                native_call_id: None,
+                step_id: "st-1".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                tool_class: "write".to_string(),
+                raw_tool: "Edit".to_string(),
+                ts: Some(s1_t1),
+                ok: Some(true),
+                nested: false,
+                arg_digest: None,
+                arg_preview: None,
+            },
+            ToolCallRow {
+                call_id: "tc-2".to_string(),
+                native_call_id: None,
+                step_id: "st-2".to_string(),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                tool_class: "shell".to_string(),
+                raw_tool: "Bash".to_string(),
+                ts: Some(s1_t2),
+                ok: Some(false),
+                nested: false,
+                arg_digest: None,
+                arg_preview: None,
+            },
+            ToolCallRow {
+                call_id: "tc-b1".to_string(),
+                native_call_id: None,
+                step_id: "st-s4-0".to_string(),
+                session_id: "sess-b-repo2".to_string(),
+                agent: "claude".to_string(),
+                tool_class: "write".to_string(),
+                raw_tool: "SecretTool".to_string(),
+                ts: Some(s4_t0),
+                ok: Some(true),
+                nested: false,
+                arg_digest: None,
+                arg_preview: None,
+            },
+            ToolCallRow {
+                call_id: "tc-cross".to_string(),
+                native_call_id: None,
+                step_id: "st-s5-0".to_string(),
+                session_id: "sess-cross-leak".to_string(),
+                agent: "claude".to_string(),
+                tool_class: "read".to_string(),
+                raw_tool: "CrossTool".to_string(),
+                ts: Some(s5_t0),
+                ok: Some(true),
+                nested: false,
+                arg_digest: None,
+                arg_preview: None,
+            },
+        ],
+        file_touches: vec![
+            FileTouchRow {
+                call_id: Some("tc-1".to_string()),
+                step_id: Some("st-1".to_string()),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                path: file_a.clone(),
+                path_key: file_a_key.clone(),
+                op: "edit".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(s1_t1),
+            },
+            FileTouchRow {
+                call_id: None,
+                step_id: Some("st-2".to_string()),
+                session_id: "sess-a-main".to_string(),
+                agent: "claude".to_string(),
+                path: file_a.clone(),
+                path_key: file_a_key.clone(),
+                op: "mention".to_string(),
+                collection_method: "text_regex".to_string(),
+                fidelity: "inferred".to_string(),
+                ts: Some(s1_t2),
+            },
+            FileTouchRow {
+                call_id: Some("tc-b1".to_string()),
+                step_id: Some("st-s4-0".to_string()),
+                session_id: "sess-b-repo2".to_string(),
+                agent: "claude".to_string(),
+                path: file_a2.clone(),
+                path_key: file_a2_key.clone(),
+                op: "write".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(s4_t0),
+            },
+            // Touch from out-of-root sess-b-repo2 pointing at file_a: file_history for alice must exclude it!
+            FileTouchRow {
+                call_id: Some("tc-b1".to_string()),
+                step_id: Some("st-s4-0".to_string()),
+                session_id: "sess-b-repo2".to_string(),
+                agent: "claude".to_string(),
+                path: file_a.clone(),
+                path_key: file_a_key.clone(),
+                op: "read".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(s4_t0),
+            },
+            FileTouchRow {
+                call_id: Some("tc-cross".to_string()),
+                step_id: Some("st-s5-0".to_string()),
+                session_id: "sess-cross-leak".to_string(),
+                agent: "claude".to_string(),
+                path: file_a2.clone(),
+                path_key: file_a2_key.clone(),
+                op: "read".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(s5_t0),
+            },
+        ],
+        redactions: BTreeMap::new(),
+        skipped_lines: 0,
+        bad_lines: 0,
+    };
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: TextMode::TieredRedacted.as_manifest_str().to_string(),
+        schema_fingerprint: current_fingerprint(false),
+        derivation_version: DERIVATION_VERSION,
+        built_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
+        files: BTreeMap::new(),
+    };
+    write_manifest(&out_dir.join("manifest.json"), &manifest).unwrap();
+
+    (out_dir, repo_a, repo_a2)
+}
+
+fn build_service(
+    out_dir: &Path,
+    repo_a: &Path,
+    repo_a2: &Path,
+) -> (McpService, Ed25519Signer) {
+    let signer = Ed25519Signer::from_seed_bytes("test-key-1", [7u8; 32]);
+    let identity = StaticKeyIdentity::from_specs(vec![
+        StaticKeySpec {
+            subject: "alice".to_string(),
+            secret: "alice-secret-cred".to_string(),
+            scopes: vec!["read".to_string()],
+            persona: None,
+        },
+        StaticKeySpec {
+            subject: "bob".to_string(),
+            secret: "bob-secret-cred".to_string(),
+            scopes: vec!["read".to_string()],
+            persona: None,
+        },
+    ]);
+    let roots = ConfigRootRegistry::from_roots(vec![
+        RegisteredRoot {
+            id: "root-a".to_string(),
+            path: repo_a.to_string_lossy().into_owned(),
+            label: Some("Repo A".to_string()),
+            allow_subjects: vec!["alice".to_string()],
+            allow_inferred: true,
+        },
+        RegisteredRoot {
+            id: "root-b".to_string(),
+            path: repo_a2.to_string_lossy().into_owned(),
+            label: Some("Repo2".to_string()),
+            allow_subjects: vec!["bob".to_string()],
+            allow_inferred: true,
+        },
+    ]);
+    let ctx = HostContext {
+        identity: Arc::new(identity),
+        roots: Arc::new(roots),
+        store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
+        signer: Arc::new(signer.clone()),
+        redactor: Arc::new(agent_graph_core::host::BuiltinRedactionPolicy),
+    };
+    (McpService::new(ctx, Some(out_dir.to_path_buf())), signer)
+}
+
+#[test]
+fn test_all_ten_tools_and_isolation_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let (svc, signer) = build_service(&out_dir, &repo_a, &repo_a2);
+    let alice = Some("alice-secret-cred".to_string());
+
+    // 1. describe_surface
+    let surf = svc.describe_surface(&DescribeSurfaceRequest {
+        credential: alice.clone(),
+        ..Default::default()
+    });
+    assert!(surf.ok);
+    let tools = surf.data.as_ref().unwrap()["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+
+    // 2. graph_status
+    let status = svc.graph_status(&GraphStatusRequest {
+        credential: alice.clone(),
+        ..Default::default()
+    });
+    assert!(status.ok);
+    let sdata = status.data.as_ref().unwrap();
+    assert_eq!(sdata["database_ready"], true);
+    assert_eq!(sdata["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(sdata["roots"][0]["id"], "root-a");
+
+    // 3. list_projects (repo2 MUST NOT leak into alice's view)
+    let projs = svc.list_projects(&ListProjectsRequest {
+        credential: alice.clone(),
+        ..Default::default()
+    });
+    assert!(projs.ok);
+    let parr = projs.data.as_ref().unwrap()["projects"].as_array().unwrap();
+    assert_eq!(parr.len(), 1);
+    assert_eq!(parr[0]["root_id"], "root-a");
+
+    // 4. list_sessions: includes pruned to verify advisory trust_tier ordering preservation
+    let sess = svc.list_sessions(&ListSessionsRequest {
+        credential: alice.clone(),
+        include_pruned: Some(true),
+        ..Default::default()
+    });
+    assert!(sess.ok);
+    let sarr = sess.data.as_ref().unwrap()["sessions"].as_array().unwrap();
+    let ids: Vec<&str> = sarr
+        .iter()
+        .map(|v| v["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["sess-a-pruned-newest", "sess-a-main", "sess-a-older"]);
+    assert_eq!(sarr[0]["trust_tier"], "stale");
+    assert_eq!(sarr[1]["trust_tier"], "trusted");
+    assert_eq!(sarr[2]["trust_tier"], "likely");
+
+    // 5. get_session: tail=2 (sparse seq 5, 10), around_step=2, pagination, tool truncation + redaction
+    let tail_resp = svc.get_session(&GetSessionRequest {
+        credential: alice.clone(),
+        session_id: "sess-a-main".to_string(),
+        tail: Some(2),
+        ..Default::default()
+    });
+    assert!(tail_resp.ok);
+    let tail_seqs: Vec<i64> = tail_resp.data.as_ref().unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![5, 10]);
+
+    let around_resp = svc.get_session(&GetSessionRequest {
+        credential: alice.clone(),
+        session_id: "sess-a-main".to_string(),
+        around_step: Some(2),
+        limit: Some(3),
+        max_tool_chars: Some(40),
+        ..Default::default()
+    });
+    assert!(around_resp.ok);
+    assert!(around_resp.meta.redacted);
+    assert!(around_resp.meta.redaction_hits >= 1);
+    assert!(around_resp.meta.truncated);
+    assert!(around_resp.meta.truncated_fields.contains(&"steps[].text".to_string()));
+    let adata = around_resp.data.as_ref().unwrap();
+    let around_seqs: Vec<i64> = adata["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(around_seqs, vec![1, 2, 5]);
+    assert_eq!(adata["steps"][0]["tool_payload_truncated"], true);
+    assert_eq!(adata["window"]["has_more_before"], true);
+    assert_eq!(adata["window"]["has_more_after"], true);
+    assert_eq!(adata["window"]["next_start_seq"], 6);
+    assert!(!adata["markdown"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY));
+
+    let cross_resp = svc.get_session(&GetSessionRequest {
+        credential: alice.clone(),
+        session_id: "sess-cross-leak".to_string(),
+        ..Default::default()
+    });
+    assert!(!cross_resp.ok);
+    assert_eq!(cross_resp.error.as_ref().unwrap().kind, "forbidden");
+
+    // 6. file_history: observed default vs include_inferred + traversal rejection + cross-root session exclusion
+    let fh_obs = svc.file_history(&FileHistoryRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        path: "src/lib.rs".to_string(),
+        include_inferred: false,
+        ..Default::default()
+    });
+    assert!(fh_obs.ok);
+    let touches_obs = fh_obs.data.as_ref().unwrap()["touches"].as_array().unwrap();
+    assert_eq!(touches_obs.len(), 1);
+    assert_eq!(touches_obs[0]["session_id"], "sess-a-main");
+    assert_eq!(touches_obs[0]["fidelity"], "observed");
+
+    let fh_all = svc.file_history(&FileHistoryRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        path: "src/lib.rs".to_string(),
+        include_inferred: true,
+        ..Default::default()
+    });
+    assert!(fh_all.ok);
+    let touches_all = fh_all.data.as_ref().unwrap()["touches"].as_array().unwrap();
+    assert_eq!(touches_all.len(), 2);
+
+    let traversal = svc.file_history(&FileHistoryRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        path: "../repo2/src/secret.rs".to_string(),
+        ..Default::default()
+    });
+    assert!(!traversal.ok);
+    assert_eq!(traversal.error.as_ref().unwrap().kind, "forbidden");
+
+    // 7. pack: signed & verifiable via verify_evidence_pack
+    let pack_resp = svc.pack(&McpPackRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        path: "src/lib.rs".to_string(),
+        include_inferred: false,
+        budget: BudgetOptions {
+            max_tokens: Some(16_000),
+            fields: None,
+        },
+        ..Default::default()
+    });
+    assert!(pack_resp.ok);
+    let pdata = pack_resp.data.as_ref().unwrap();
+    assert_eq!(pdata["signed"], true);
+    assert_eq!(pdata["signature_intact"], true);
+    let mut parsed_pack: EvidencePack = serde_json::from_value(pdata["pack"].clone()).unwrap();
+    assert!(verify_evidence_pack(&signer, &parsed_pack).unwrap());
+    parsed_pack.summary.push_str(" tampered");
+    assert!(!verify_evidence_pack(&signer, &parsed_pack).unwrap());
+
+    // 8. search: finds needle_alpha inside root-a ONLY
+    let search_resp = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        query: "needle_alpha".to_string(),
+        mode: Some("exact".to_string()),
+        ..Default::default()
+    });
+    assert!(search_resp.ok);
+    let hits = search_resp.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    let hit_sessions: Vec<&str> = hits
+        .iter()
+        .map(|h| h["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(hit_sessions, vec!["sess-a-main", "sess-a-older"]);
+
+    // 9. get_analytics: sums ONLY sess-a-*
+    let analytics = svc.get_analytics(&AnalyticsRequest {
+        credential: alice.clone(),
+        include_pruned: true,
+        ..Default::default()
+    });
+    assert!(analytics.ok);
+    let adata = analytics.data.as_ref().unwrap();
+    assert_eq!(adata["total_sessions"], 3);
+    assert_eq!(adata["tokens"]["input_tokens"], 350);
+    assert_eq!(adata["tokens"]["output_tokens"], 90);
+
+    // 10. get_memory: reads AGENTS.md and .claude/memory/notes.md inside root-a, redacts secret
+    let mem = svc.get_memory(&GetMemoryRequest {
+        credential: alice,
+        ..Default::default()
+    });
+    assert!(mem.ok);
+    assert!(mem.meta.redacted);
+    let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
+    assert_eq!(marr.len(), 2);
+    assert!(!marr[0]["content"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY));
+}
+
+#[test]
+fn test_budgets_field_selection_and_structured_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let (svc, _signer) = build_service(&out_dir, &repo_a, &repo_a2);
+
+    let unauth = svc.list_sessions(&ListSessionsRequest {
+        credential: Some("wrong-cred".to_string()),
+        ..Default::default()
+    });
+    assert!(!unauth.ok);
+    let err = unauth.error.as_ref().unwrap();
+    assert_eq!(err.kind, "unauthorized");
+    assert!(err.hint.is_some());
+    assert!(!err.retryable);
+
+    let unknown_root = svc.list_sessions(&ListSessionsRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        root_id: Some("does-not-exist".to_string()),
+        ..Default::default()
+    });
+    assert!(!unknown_root.ok);
+    assert_eq!(unknown_root.error.as_ref().unwrap().kind, "root_not_found");
+
+    let forb = svc.list_sessions(&ListSessionsRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        root_id: Some("root-b".to_string()),
+        ..Default::default()
+    });
+    assert!(!forb.ok);
+    assert_eq!(forb.error.as_ref().unwrap().kind, "forbidden");
+
+    let projected = svc.list_sessions(&ListSessionsRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        budget: BudgetOptions {
+            max_tokens: None,
+            fields: Some(vec!["session_id".to_string(), "trust_tier".to_string()]),
+        },
+        ..Default::default()
+    });
+    assert!(projected.ok);
+    let first = projected.data.as_ref().unwrap()["sessions"][0]
+        .as_object()
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(first.contains_key("session_id"));
+    assert!(first.contains_key("trust_tier"));
+
+    let budgeted = svc.get_session(&GetSessionRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        session_id: "sess-a-main".to_string(),
+        budget: BudgetOptions {
+            max_tokens: Some(128),
+            fields: None,
+        },
+        ..Default::default()
+    });
+    assert!(budgeted.ok);
+    assert!(budgeted.meta.truncated);
+    assert!(!budgeted.meta.truncated_fields.is_empty());
+    assert!(budgeted.meta.estimated_tokens <= 128);
+    let bdata = budgeted.data.as_ref().unwrap();
+    let b_steps_len = bdata["steps"].as_array().unwrap().len();
+    assert_eq!(bdata["window"]["shown"].as_u64().unwrap() as usize, b_steps_len);
+    if b_steps_len < 5 {
+        assert_eq!(bdata["window"]["has_more_after"], true);
+        assert!(bdata["window"]["next_start_seq"].is_i64());
+    }
+
+    // Tight budget on non-collection describe_surface payload must also stay <= max_tokens
+    let surf_tight = svc.describe_surface(&DescribeSurfaceRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        budget: BudgetOptions {
+            max_tokens: Some(128),
+            fields: None,
+        },
+    });
+    assert!(surf_tight.ok);
+    assert!(surf_tight.meta.truncated);
+    assert!(!surf_tight.meta.truncated_fields.is_empty());
+    assert!(surf_tight.meta.estimated_tokens <= 128);
+
+    // Unsupported search mode -> invalid_argument
+    let bad_mode = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "needle_alpha".to_string(),
+        mode: Some("hybrid".to_string()),
+        ..Default::default()
+    });
+    assert!(!bad_mode.ok);
+    assert_eq!(bad_mode.error.as_ref().unwrap().kind, "invalid_argument");
+
+    // Root with allow_inferred = false blocks include_inferred in file_history and pack
+    let no_inferred_roots = ConfigRootRegistry::from_roots(vec![RegisteredRoot {
+        id: "root-a-strict".to_string(),
+        path: repo_a.to_string_lossy().into_owned(),
+        label: Some("Strict".to_string()),
+        allow_subjects: vec!["alice".to_string()],
+        allow_inferred: false,
+    }]);
+    let strict_ctx = HostContext {
+        identity: Arc::clone(&svc.ctx.identity),
+        roots: Arc::new(no_inferred_roots),
+        store: Arc::clone(&svc.ctx.store),
+        signer: Arc::clone(&svc.ctx.signer),
+        redactor: Arc::clone(&svc.ctx.redactor),
+    };
+    let strict_svc = McpService::new(strict_ctx, None);
+    let fh_denied = strict_svc.file_history(&FileHistoryRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        root_id: Some("root-a-strict".to_string()),
+        path: "src/lib.rs".to_string(),
+        include_inferred: true,
+        ..Default::default()
+    });
+    assert!(!fh_denied.ok);
+    assert_eq!(fh_denied.error.as_ref().unwrap().kind, "forbidden");
+
+    let pack_denied = strict_svc.pack(&McpPackRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        root_id: Some("root-a-strict".to_string()),
+        path: "src/lib.rs".to_string(),
+        include_inferred: true,
+        ..Default::default()
+    });
+    assert!(!pack_denied.ok);
+    assert_eq!(pack_denied.error.as_ref().unwrap().kind, "forbidden");
+}
+
+#[test]
+fn test_large_session_windowing_memory_redaction_and_project_limit() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("ag_big");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let repo_tail = tmp.path().join("z-authorized-repo");
+    std::fs::create_dir_all(repo_tail.join(".claude/rules")).unwrap();
+
+    // Write a >64 KiB memory rule containing a secret key block straddling the 64 KiB boundary.
+    let pad = "a".repeat(65_500);
+    let key_block = [
+        "-----BE",
+        "GIN TEST PRIVATE KEY-----\nMIIFAKEKEYDATA0123456789ABCDEF\n-----EN",
+        "D TEST PRIVATE KEY-----",
+    ]
+    .concat();
+    std::fs::write(
+        repo_tail.join(".claude/rules/large.md"),
+        format!("{pad}\n{key_block}\n"),
+    )
+    .unwrap();
+
+    let proj_auth = normalize_path(Some(&repo_tail.to_string_lossy())).unwrap();
+    let proj_auth_key = path_key(&proj_auth);
+    let base_ts = ts_ago(1, 0);
+
+    // Seed 1,005 unrelated projects with higher session counts ahead of authorized repo_tail
+    let mut sessions = Vec::with_capacity(1006);
+    for i in 0..1005 {
+        let p = normalize_path(Some(&tmp.path().join(format!("unrelated_{i:04}")).to_string_lossy())).unwrap();
+        let pk = path_key(&p);
+        for sub in 0..2 {
+            sessions.push(SessionRow {
+                session_id: format!("u-{i}-{sub}"),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{p}/s{sub}.jsonl"),
+                title: None,
+                started_at: Some(base_ts),
+                ended_at: Some(base_ts),
+                project: Some(p.clone()),
+                project_key: Some(pk.clone()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 0,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+            });
+        }
+    }
+    sessions.push(SessionRow {
+        session_id: "sess-huge".to_string(),
+        thread_id: None,
+        agent: "claude".to_string(),
+        source_path: format!("{proj_auth}/huge.jsonl"),
+        title: Some("20k+ steps".to_string()),
+        started_at: Some(base_ts),
+        ended_at: Some(base_ts),
+        project: Some(proj_auth.clone()),
+        project_key: Some(proj_auth_key),
+        git_branch: None,
+        model: None,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: 20_050,
+        n_tool_calls: 0,
+        cli_version: None,
+        source_pruned: false,
+    });
+
+    let mut steps = Vec::with_capacity(20_050);
+    for seq in 0..20_050i64 {
+        steps.push(StepRow {
+            step_id: format!("huge-{seq}"),
+            session_id: "sess-huge".to_string(),
+            agent: "claude".to_string(),
+            seq,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(base_ts),
+            text_len: 8,
+            text: Some(format!("step {seq}")),
+            usage: None,
+        });
+    }
+
+    let emit = Emit {
+        sessions,
+        steps,
+        tool_calls: Vec::new(),
+        file_touches: Vec::new(),
+        redactions: BTreeMap::new(),
+        skipped_lines: 0,
+        bad_lines: 0,
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let ctx = HostContext::standalone(&out_dir)
+        .unwrap()
+        .with_roots(Arc::new(ConfigRootRegistry::from_roots(vec![
+            RegisteredRoot {
+                id: "tail-root".to_string(),
+                path: repo_tail.to_string_lossy().into_owned(),
+                label: None,
+                allow_subjects: Vec::new(),
+                allow_inferred: true,
+            },
+        ])));
+    let svc = McpService::new(ctx, Some(out_dir));
+
+    // list_projects must NOT be starved by 1,005 unrelated higher-ranked projects
+    let projs = svc.list_projects(&ListProjectsRequest::default());
+    assert!(projs.ok);
+    assert_eq!(projs.data.as_ref().unwrap()["count"], 1);
+    assert_eq!(
+        projs.data.as_ref().unwrap()["projects"][0]["root_id"],
+        "tail-root"
+    );
+
+    // around_step near end of 20,050-step session must center around 20,040, NOT 0..19,999
+    let around = svc.get_session(&GetSessionRequest {
+        session_id: "sess-huge".to_string(),
+        around_step: Some(20_040),
+        limit: Some(5),
+        ..Default::default()
+    });
+    assert!(around.ok);
+    let seqs: Vec<i64> = around.data.as_ref().unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![20_038, 20_039, 20_040, 20_041, 20_042]);
+
+    // tail must return last 3 steps directly
+    let tail = svc.get_session(&GetSessionRequest {
+        session_id: "sess-huge".to_string(),
+        tail: Some(3),
+        ..Default::default()
+    });
+    assert!(tail.ok);
+    let tail_seqs: Vec<i64> = tail.data.as_ref().unwrap()["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![20_047, 20_048, 20_049]);
+
+    // >64 KiB memory rule with straddling PEM private key must be completely redacted
+    let mem = svc.get_memory(&GetMemoryRequest::default());
+    assert!(mem.ok);
+    assert!(mem.meta.redacted);
+    let content = mem.data.as_ref().unwrap()["memories"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!content.contains("MIIFAKEKEYDATA"));
+}
+
+#[test]
+fn test_trust_tier_classification_matrix() {
+    let now = Utc::now();
+    let recent = (now - Duration::days(3)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let medium = (now - Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let old = (now - Duration::days(120)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+
+    assert_eq!(compute_trust_tier(Some(&recent), true, Some(true), false, now), TrustTier::Trusted);
+    assert_eq!(compute_trust_tier(Some(&medium), true, Some(true), false, now), TrustTier::Likely);
+    assert_eq!(compute_trust_tier(Some(&old), true, Some(true), false, now), TrustTier::Stale);
+    assert_eq!(compute_trust_tier(Some(&recent), true, Some(true), true, now), TrustTier::Stale);
+    assert_eq!(compute_trust_tier(Some(&recent), false, Some(true), false, now), TrustTier::Unverified);
+    assert_eq!(compute_trust_tier(None, true, None, false, now), TrustTier::Unverified);
+    assert_eq!(compute_trust_tier(Some(&recent), true, Some(false), false, now), TrustTier::Failed);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_get_memory_blocks_symlink_escape() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let outside = tmp.path().join("outside_secret.md");
+    std::fs::write(&outside, "TOP_SECRET_OUTSIDE_ROOT").unwrap();
+    std::os::unix::fs::symlink(&outside, repo_a.join(".claude/memory/escape.md")).unwrap();
+
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let mem = svc.get_memory(&GetMemoryRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        ..Default::default()
+    });
+    assert!(mem.ok);
+    let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
+    assert!(
+        marr.iter()
+            .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md")
+    );
+}
