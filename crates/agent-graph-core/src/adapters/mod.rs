@@ -1,18 +1,29 @@
-//! Harness adapters turning Claude Code, Codex, and Antigravity transcripts into one schema.
+//! Harness adapters turning transcripts and SQLite stores across 15 harnesses into one unified schema.
 
 pub mod antigravity;
+pub mod chat_export;
 pub mod claude_code;
+pub mod claude_desktop;
 pub mod codex;
+pub mod droid;
+pub mod extra;
+pub mod grok;
+pub mod hermes;
+pub mod muse;
 
 use crate::model::{Emit, FileTouchRow, TextMode, take_chars};
 use crate::paths::{normalize_path, path_key};
+use chrono::{DateTime, NaiveDateTime};
 use regex::Regex;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
+use tempfile::TempDir;
 
 /// Lines larger than 8 MiB are skipped during deep parsing while still counting the step/skip.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
@@ -20,8 +31,46 @@ pub const MAX_LINE: usize = 8 * 1024 * 1024;
 pub const AGENT_CLAUDE: &str = "claude_code";
 pub const AGENT_CODEX: &str = "codex";
 pub const AGENT_ANTIGRAVITY: &str = "antigravity";
+pub const AGENT_HERMES: &str = "hermes";
+pub const AGENT_GROK: &str = "grok";
+pub const AGENT_MUSE: &str = "muse";
+pub const AGENT_DROID: &str = "droid";
+pub const AGENT_CLAUDE_DESKTOP: &str = "claude_desktop";
+pub const AGENT_OPENCODE: &str = "opencode";
+pub const AGENT_COPILOT: &str = "copilot";
+pub const AGENT_GEMINI_CLI: &str = "gemini_cli";
+pub const AGENT_CURSOR: &str = "cursor";
+pub const AGENT_QWEN: &str = "qwen";
+pub const AGENT_JUNIE: &str = "junie";
+pub const AGENT_CHAT_EXPORT: &str = "chat_export";
 
-pub const ALL_AGENTS: &[&str] = &[AGENT_CLAUDE, AGENT_CODEX, AGENT_ANTIGRAVITY];
+pub const ALL_AGENTS: &[&str] = &[
+    AGENT_CLAUDE,
+    AGENT_CODEX,
+    AGENT_ANTIGRAVITY,
+    AGENT_HERMES,
+    AGENT_GROK,
+    AGENT_MUSE,
+    AGENT_DROID,
+    AGENT_CLAUDE_DESKTOP,
+    AGENT_OPENCODE,
+    AGENT_COPILOT,
+    AGENT_GEMINI_CLI,
+    AGENT_CURSOR,
+    AGENT_QWEN,
+    AGENT_JUNIE,
+    AGENT_CHAT_EXPORT,
+];
+
+const FAIL_TEXT_HINTS: &[&str] = &[
+    "command not found",
+    "no such file",
+    "permission denied",
+    "traceback (most recent call last)",
+    "error:",
+    "fatal:",
+    "exit code 1",
+];
 
 fn abs_drive_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -45,6 +94,18 @@ pub fn default_root(agent: &str) -> PathBuf {
         AGENT_CLAUDE => home.join(".claude"),
         AGENT_CODEX => home.join(".codex"),
         AGENT_ANTIGRAVITY => home.join(".gemini"),
+        AGENT_HERMES => home.join(".hermes"),
+        AGENT_GROK => home.join(".grok"),
+        AGENT_MUSE => home.join(".local").join("share").join("muse"),
+        AGENT_DROID => home.join(".factory"),
+        AGENT_CLAUDE_DESKTOP => claude_desktop::default_claude_desktop_root(&home),
+        AGENT_OPENCODE => home.join(".local").join("share").join("opencode"),
+        AGENT_COPILOT => home.join(".copilot"),
+        AGENT_GEMINI_CLI => home.join(".gemini").join("tmp"),
+        AGENT_CURSOR => home.join(".cursor"),
+        AGENT_QWEN => home.join(".qwen"),
+        AGENT_JUNIE => home.join(".junie"),
+        AGENT_CHAT_EXPORT => home.join(".agent-graph").join("exports"),
         other => home.join(format!(".{other}")),
     }
 }
@@ -56,6 +117,18 @@ pub fn iter_agent_files(agent: &str, root: &Path) -> Vec<PathBuf> {
         AGENT_CLAUDE => claude_code::iter_claude_code(root),
         AGENT_CODEX => codex::iter_codex(root),
         AGENT_ANTIGRAVITY => antigravity::iter_antigravity(root),
+        AGENT_HERMES => hermes::iter_hermes(root),
+        AGENT_GROK => grok::iter_grok(root),
+        AGENT_MUSE => muse::iter_muse(root),
+        AGENT_DROID => droid::iter_droid(root),
+        AGENT_CLAUDE_DESKTOP => claude_desktop::iter_claude_desktop(root),
+        AGENT_OPENCODE => extra::iter_opencode(root),
+        AGENT_COPILOT => extra::iter_copilot(root),
+        AGENT_GEMINI_CLI => extra::iter_gemini_cli(root),
+        AGENT_CURSOR => extra::iter_cursor(root),
+        AGENT_QWEN => extra::iter_qwen(root),
+        AGENT_JUNIE => extra::iter_junie(root),
+        AGENT_CHAT_EXPORT => chat_export::iter_chat_exports(root),
         _ => Vec::new(),
     }
 }
@@ -66,6 +139,18 @@ pub fn parse_agent_file(agent: &str, path: &Path, text_mode: TextMode) -> std::i
         AGENT_CLAUDE => claude_code::parse_claude_code(path, text_mode),
         AGENT_CODEX => codex::parse_codex(path, text_mode),
         AGENT_ANTIGRAVITY => antigravity::parse_antigravity(path, text_mode),
+        AGENT_HERMES => hermes::parse_hermes(path, text_mode),
+        AGENT_GROK => grok::parse_grok(path, text_mode),
+        AGENT_MUSE => muse::parse_muse(path, text_mode),
+        AGENT_DROID => droid::parse_droid(path, text_mode),
+        AGENT_CLAUDE_DESKTOP => claude_desktop::parse_claude_desktop(path, text_mode),
+        AGENT_OPENCODE => extra::parse_opencode(path, text_mode),
+        AGENT_COPILOT => extra::parse_copilot(path, text_mode),
+        AGENT_GEMINI_CLI => extra::parse_gemini_cli(path, text_mode),
+        AGENT_CURSOR => extra::parse_cursor(path, text_mode),
+        AGENT_QWEN => extra::parse_qwen(path, text_mode),
+        AGENT_JUNIE => extra::parse_junie(path, text_mode),
+        AGENT_CHAT_EXPORT => chat_export::parse_chat_export(path, text_mode),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("unknown agent '{other}'"),
@@ -200,14 +285,12 @@ pub fn resolve_relative(emit: &mut Emit, project: Option<&str>) {
     emit.file_touches = deduped;
 }
 
-/// Stream a JSONL file line-by-line, handling invalid UTF-8 and oversized lines like Python.
-pub fn read_jsonl_records(
-    path: &Path,
+/// Stream any `BufRead` JSONL source line-by-line with MAX_LINE & invalid-UTF-8 resilience.
+pub fn read_jsonl_from_reader<R: BufRead>(
+    mut reader: R,
     emit: &mut Emit,
     mut on_record: impl FnMut(&mut Emit, &serde_json::Map<String, Value>),
 ) -> std::io::Result<()> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(16 * 1024);
 
     loop {
@@ -230,6 +313,284 @@ pub fn read_jsonl_records(
         }
     }
     Ok(())
+}
+
+/// Stream a JSONL or `.jsonl.zst` file line-by-line, handling invalid UTF-8 and oversized lines.
+pub fn read_jsonl_records(
+    path: &Path,
+    emit: &mut Emit,
+    on_record: impl FnMut(&mut Emit, &serde_json::Map<String, Value>),
+) -> std::io::Result<()> {
+    let file = File::open(path)?;
+    if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+        let dec = zstd::stream::read::Decoder::new(BufReader::new(file))?;
+        read_jsonl_from_reader(BufReader::new(dec), emit, on_record)
+    } else {
+        read_jsonl_from_reader(BufReader::new(file), emit, on_record)
+    }
+}
+
+/// Safe read-only SQLite opener that falls back to copying DB + WAL/SHM into a temporary
+/// directory when a live harness process holds an exclusive or WAL lock.
+pub struct ReadOnlySqlite {
+    _tmp: Option<TempDir>,
+    pub conn: Connection,
+}
+
+impl ReadOnlySqlite {
+    /// Open `path` read-only with bounded busy timeout, copying WAL/SHM if locked.
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = Connection::open_with_flags(path, flags) {
+            let _ = conn.busy_timeout(Duration::from_millis(2_000));
+            if conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .is_ok()
+            {
+                return Ok(Self { _tmp: None, conn });
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("db.sqlite");
+        let dst = tmp.path().join(base_name);
+        std::fs::copy(path, &dst)?;
+        for suffix in ["-wal", "-shm"] {
+            let src_side = PathBuf::from(format!("{}{suffix}", path.to_string_lossy()));
+            if src_side.is_file() {
+                let dst_side = tmp.path().join(format!("{base_name}{suffix}"));
+                let _ = std::fs::copy(&src_side, &dst_side);
+            }
+        }
+        let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&dst, rw_flags)
+            .or_else(|_| Connection::open_with_flags(&dst, flags))
+            .map_err(|e| std::io::Error::other(format!("opening sqlite {}: {e}", path.display())))?;
+        let _ = conn.busy_timeout(Duration::from_millis(2_000));
+        Ok(Self {
+            _tmp: Some(tmp),
+            conn,
+        })
+    }
+}
+
+/// Return `true` when `path` uses a SQLite database extension.
+#[must_use]
+pub fn is_sqlite_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
+}
+
+/// Companion files whose changes affect extraction freshness or mirror reconstruction of `path`.
+#[must_use]
+pub fn dependency_paths(agent: &str, path: &Path) -> Vec<PathBuf> {
+    let mut deps = Vec::new();
+    if is_sqlite_path(path) {
+        let base = path.as_os_str();
+        for suffix in ["-wal", "-shm"] {
+            let mut os = base.to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.is_file() {
+                deps.push(sidecar);
+            }
+        }
+        return deps;
+    }
+
+    let push_if_other = |deps: &mut Vec<PathBuf>, candidate: PathBuf| {
+        if candidate != path && candidate.is_file() {
+            deps.push(candidate);
+        }
+    };
+
+    match agent {
+        AGENT_DROID => {
+            push_if_other(&mut deps, path.with_extension("settings.json"));
+        }
+        AGENT_GROK => {
+            if let Some(parent) = path.parent() {
+                push_if_other(&mut deps, parent.join("summary.json"));
+                push_if_other(&mut deps, parent.join("prompt_context.json"));
+            }
+        }
+        AGENT_COPILOT => {
+            if let Some(parent) = path.parent() {
+                push_if_other(&mut deps, parent.join("workspace.yaml"));
+            }
+        }
+        _ => {}
+    }
+    sort_paths(&mut deps);
+    deps
+}
+
+/// Materialize a self-contained single-file SQLite snapshot of `src` at `dest`, merging any active WAL frames.
+pub fn materialize_sqlite_backup(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let tmp = TempDir::new()?;
+    let stage_out = tmp.path().join("snapshot_vacuum.sqlite");
+    let out_str = stage_out.to_string_lossy().into_owned();
+
+    // Try atomic live VACUUM INTO first so concurrent writers cannot produce a torn copy.
+    let live_ok = ReadOnlySqlite::open(src)
+        .ok()
+        .is_some_and(|ro| ro.conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file());
+
+    let vacuum_ok = if live_ok {
+        true
+    } else {
+        let base_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("source.sqlite");
+        let stage_in = tmp.path().join(base_name);
+        std::fs::copy(src, &stage_in)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut src_os = src.as_os_str().to_os_string();
+            src_os.push(suffix);
+            let src_side = PathBuf::from(src_os);
+            if src_side.is_file() {
+                let mut dst_os = stage_in.as_os_str().to_os_string();
+                dst_os.push(suffix);
+                let _ = std::fs::copy(&src_side, PathBuf::from(dst_os));
+            }
+        }
+        match Connection::open(&stage_in) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(Duration::from_millis(2_000));
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file()
+            }
+            Err(_) => false,
+        }
+    };
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if vacuum_ok {
+        std::fs::copy(&stage_out, dest)?;
+    } else {
+        std::fs::copy(src, dest)?;
+    }
+    Ok(())
+}
+
+/// Inspect existing column names on a SQLite table safely.
+#[must_use]
+pub fn sqlite_table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    if !table
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return HashSet::new();
+    }
+    let mut cols = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+        return cols;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return cols;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if let Ok(name) = row.get::<_, String>(1) {
+            cols.insert(name);
+        }
+    }
+    cols
+}
+
+/// Convert float/integer epoch seconds (or milliseconds when `>= 1e12`) into UTC `NaiveDateTime`.
+#[must_use]
+pub fn epoch_num_to_naive(raw: f64) -> Option<NaiveDateTime> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let secs = if raw >= 1_000_000_000_000_000.0 {
+        raw / 1_000_000.0
+    } else if raw >= 1_000_000_000_000.0 {
+        raw / 1_000.0
+    } else {
+        raw
+    };
+    let whole = secs.trunc() as i64;
+    let nanos = ((secs.fract() * 1_000_000_000.0).round() as u32).min(999_999_999);
+    DateTime::from_timestamp(whole, nanos).map(|dt| dt.naive_utc())
+}
+
+/// Return true if a tool output payload looks like a runtime failure.
+#[must_use]
+pub fn looks_failed_text(text: Option<&str>) -> bool {
+    let Some(text) = text else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let low = take_chars(text, 4000).to_lowercase();
+    FAIL_TEXT_HINTS.iter().any(|hint| low.contains(hint))
+}
+
+/// Strip `.zst` and `.jsonl` / `.json` from filenames to form stable session IDs.
+#[must_use]
+pub fn strip_transcript_ext(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let no_zst = name.strip_suffix(".zst").unwrap_or(&name);
+    no_zst
+        .strip_suffix(".jsonl")
+        .or_else(|| no_zst.strip_suffix(".json"))
+        .or_else(|| no_zst.strip_suffix(".txt"))
+        .unwrap_or(no_zst)
+        .to_string()
+}
+
+/// Extract structured `tool_arg`/`observed` file touches from JSON tool arguments object.
+#[allow(clippy::too_many_arguments)]
+pub fn add_structured_arg_touches(
+    args: &Value,
+    op_hint: &str,
+    call_id: Option<&str>,
+    step_id: Option<&str>,
+    session_id: &str,
+    agent: &str,
+    ts: Option<NaiveDateTime>,
+    emit: &mut Emit,
+    seen: &mut HashSet<(String, String)>,
+) {
+    let Some(obj) = args.as_object() else {
+        return;
+    };
+    for key in [
+        "file_path",
+        "filePath",
+        "path",
+        "notebook_path",
+        "TargetFile",
+        "AbsolutePath",
+        "target_file",
+    ] {
+        if let Some(p) = obj.get(key).and_then(Value::as_str) {
+            add_touch(
+                emit,
+                Some(p),
+                op_hint,
+                "tool_arg",
+                call_id,
+                step_id,
+                session_id,
+                agent,
+                ts,
+                seen,
+            );
+        }
+    }
 }
 
 /// Sort paths using platform-native ordering matching Python's `sorted(Path)` on Windows/POSIX.

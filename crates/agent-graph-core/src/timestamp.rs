@@ -20,7 +20,16 @@ pub fn parse_ts(value: Option<&Value>) -> Option<NaiveDateTime> {
             if !v.is_finite() {
                 return None;
             }
-            let seconds = if v > 1e12 { v / 1000.0 } else { v };
+            let abs = v.abs();
+            let seconds = if abs >= 1e18 {
+                v / 1_000_000_000.0
+            } else if abs >= 1e15 {
+                v / 1_000_000.0
+            } else if abs >= 1e12 {
+                v / 1_000.0
+            } else {
+                v
+            };
             let micros = (seconds * 1_000_000.0).round();
             if !micros.is_finite() || micros < (i64::MIN as f64) || micros > (i64::MAX as f64) {
                 return None;
@@ -91,6 +100,19 @@ mod tests {
         let ms = parse_ts(Some(&json!(1_700_000_000_123_i64))).unwrap();
         assert_eq!(s.and_utc().timestamp(), 1_700_000_000);
         assert_eq!(ms.and_utc().timestamp_millis(), 1_700_000_000_123);
+    }
+
+    #[test]
+    fn parses_epoch_seconds_millis_micros_and_nanos() {
+        let sec = parse_ts(Some(&json!(1_795_794_169))).unwrap();
+        let ms = parse_ts(Some(&json!(1_795_794_169_123i64))).unwrap();
+        let us = parse_ts(Some(&json!(1_795_794_169_123_456i64))).unwrap();
+        let ns = parse_ts(Some(&json!(1_795_794_169_123_456_789i64))).unwrap();
+        assert_eq!(sec.and_utc().timestamp(), 1_795_794_169);
+        assert_eq!(ms.and_utc().timestamp(), 1_795_794_169);
+        assert_eq!(us.and_utc().timestamp(), 1_795_794_169);
+        assert_eq!(ns.and_utc().timestamp(), 1_795_794_169);
+        assert_eq!(us.nanosecond(), 123_456_000);
     }
 
     #[test]

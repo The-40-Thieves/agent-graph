@@ -7,7 +7,7 @@ use agent_graph_core::host::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
-    load_manifest, manifest_key, merge_files, os_path_key, stat_entry, write_manifest,
+    load_manifest, manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
@@ -544,7 +544,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let mut files_c = 0usize;
 
         for (idx, path) in files.iter().enumerate() {
-            let fresh = stat_entry(path);
+            let fresh = stat_entry_for_agent(agent, path);
             let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
                 Ok(mut emit) => {
@@ -802,14 +802,23 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
 }
 
 fn stage_archive_path(root: &Path, idx: usize, source_key: &str) -> PathBuf {
-    let mut dest = root.join(format!("s{idx}"));
+    let mut dest = root.to_path_buf();
     for comp in Path::new(source_key).components() {
         if let std::path::Component::Normal(seg) = comp {
             dest.push(seg);
         }
     }
-    if dest == root.join(format!("s{idx}")) {
-        dest.push(format!("{idx}.jsonl"));
+    if dest == root || dest.exists() {
+        let mut fallback = root.join(format!("s{idx}"));
+        for comp in Path::new(source_key).components() {
+            if let std::path::Component::Normal(seg) = comp {
+                fallback.push(seg);
+            }
+        }
+        if fallback == root.join(format!("s{idx}")) {
+            fallback.push(format!("{idx}.jsonl"));
+        }
+        return fallback;
     }
     dest
 }
@@ -889,49 +898,66 @@ fn run_extract_from_archive(
     let mut failed_files = Vec::new();
     let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
 
+    let mut by_agent: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (idx, (key, snap)) in selected.into_iter().enumerate() {
-        let staged = stage_archive_path(tmp.path(), idx, key);
-        materialize_snapshot(out_dir, snap, &staged)?;
-        match parse_agent_file(&snap.agent, &staged, text_mode) {
-            Ok(mut emit) => {
-                let on_disk = Path::new(&snap.source_path).exists();
-                for s in &mut emit.sessions {
-                    s.source_path = snap.source_path.clone();
-                    if !args.schema_v1 {
-                        s.source_pruned = !on_disk;
+        by_agent
+            .entry(snap.agent.as_str())
+            .or_default()
+            .push((idx, key, snap));
+    }
+
+    for (agent_name, agent_snaps) in by_agent {
+        let agent_stage = tmp.path().join(agent_name);
+        let mut staged_items = Vec::with_capacity(agent_snaps.len());
+        for (idx, key, snap) in agent_snaps {
+            let staged = stage_archive_path(&agent_stage, idx, key);
+            materialize_snapshot(out_dir, snap, &staged)?;
+            staged_items.push((key, snap, staged));
+        }
+
+        for (key, snap, staged) in staged_items {
+            match parse_agent_file(&snap.agent, &staged, text_mode) {
+                Ok(mut emit) => {
+                    let on_disk = Path::new(&snap.source_path).exists();
+                    for s in &mut emit.sessions {
+                        s.source_path = snap.source_path.clone();
+                        if !args.schema_v1 {
+                            s.source_pruned = !on_disk;
+                        }
+                    }
+                    apply_provenance(&mut emit, prov_cfg, local_source_id, "local");
+                    for (rk, rv) in &emit.redactions {
+                        *total_redactions.entry(rk.clone()).or_insert(0) += rv;
+                    }
+                    let sess_ids: Vec<String> =
+                        emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    next_files.insert(
+                        key.to_string(),
+                        FileEntry {
+                            agent: snap.agent.clone(),
+                            size: snap.size,
+                            mtime_ns: snap.mtime_ns,
+                            sessions: sess_ids,
+                            pruned: if on_disk { None } else { Some(true) },
+                            pruned_at: if on_disk { None } else { Some(now.clone()) },
+                        },
+                    );
+                    batch_steps += emit.steps.len();
+                    batch.push(emit);
+                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
+                        loader.append_batch(&batch)?;
+                        batch.clear();
+                        batch_steps = 0;
                     }
                 }
-                apply_provenance(&mut emit, prov_cfg, local_source_id, "local");
-                for (rk, rv) in &emit.redactions {
-                    *total_redactions.entry(rk.clone()).or_insert(0) += rv;
+                Err(exc) => {
+                    let msg = exc.to_string();
+                    let _ = quarantine_file(out_dir, &staged, "input", &msg);
+                    failed_files.push(format!("{key}: {msg}"));
                 }
-                let sess_ids: Vec<String> =
-                    emit.sessions.iter().map(|s| s.session_id.clone()).collect();
-                next_files.insert(
-                    key.clone(),
-                    FileEntry {
-                        agent: snap.agent.clone(),
-                        size: snap.size,
-                        mtime_ns: snap.mtime_ns,
-                        sessions: sess_ids,
-                        pruned: if on_disk { None } else { Some(true) },
-                        pruned_at: if on_disk { None } else { Some(now.clone()) },
-                    },
-                );
-                batch_steps += emit.steps.len();
-                batch.push(emit);
-                if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
-                    loader.append_batch(&batch)?;
-                    batch.clear();
-                    batch_steps = 0;
-                }
-            }
-            Err(exc) => {
-                let msg = exc.to_string();
-                let _ = quarantine_file(out_dir, &staged, "input", &msg);
-                failed_files.push(format!("{key}: {msg}"));
             }
         }
+        let _ = std::fs::remove_dir_all(&agent_stage);
     }
     if !batch.is_empty() {
         loader.append_batch(&batch)?;

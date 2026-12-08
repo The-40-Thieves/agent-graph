@@ -1,17 +1,14 @@
 # agent-graph
 
-Turns Claude Code, Codex and Antigravity session transcripts into one queryable
-graph, so you can ask questions that span all three — above all *"what has ever
-happened to this file, by any agent?"*, which no single vendor's history can
-answer.
+Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
 
 ## Run it
 
 Cargo workspace with three crates:
 
-- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`), harness adapters, path/tool derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) storage, and incremental manifest planning
-- `agent-graph` (`crates/agent-graph`): CLI binary (`extract`, `migrate`, `report`, `status`)
-- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server binary (`graph_status` baseline; domain tools in `THE-1832`)
+- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 15 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
+- `agent-graph` (`crates/agent-graph`): CLI binary (`extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `session-slice`)
+- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`10` root-isolated tools with token budgets and trust tiers)
 
 ```powershell
 cargo build --release --workspace
@@ -22,17 +19,20 @@ cargo build --release --workspace
 .\target\release\agent-graph.exe migrate                # backup + in-place v1 -> v2 upgrade
 ```
 
-Builds `~/.agent-graph/agentgraph.duckdb`. Current corpus on this machine:
+Builds `~/.agent-graph/agentgraph.duckdb`. Current corpus on `lothlorien` (1,451 sessions, 698,627 steps, 107,844 tool calls, 59,511 file touches, zero parse failures):
 
-| agent | transcripts | steps | tool calls | file touches | time |
-|---|---|---|---|---|---|
-| claude_code | 602 | 194,326 | 29,214 | 17,087 | 19.4s |
-| codex | 49 | 11,496 | 2,631 | 3,001 | 1.4s |
-| antigravity | 118 | 22,156 | 4,648 | 3,424 | 9.3s |
-
-3.0 GB of JSONL in, 55 MB database out, 34 seconds, zero parse failures.
-769 transcripts across 164 logical threads, 561 of them subagent runs. The step
-counts drift upward on every run, because extracting is itself a session.
+| agent | sessions | steps | tool calls | date range |
+|---|---:|---:|---:|---|
+| claude_code | 827 | 506,864 | 69,066 | 2026-06-18 .. 2026-12-08 |
+| codex | 289 | 77,561 | 13,670 | 2026-04-24 .. 2026-12-06 |
+| antigravity | 145 | 42,012 | 4,648 | 2026-05-24 .. 2026-12-08 |
+| copilot | 82 | 87 | 0 | 2026-10-29 .. 2026-11-26 |
+| claude_desktop | 70 | 70 | 0 | 2026-05-08 .. 2026-12-05 |
+| droid | 25 | 71,943 | 20,442 | 2026-11-07 .. 2026-12-05 |
+| grok | 6 | 16 | 0 | 2026-12-08 |
+| muse | 4 | 72 | 18 | 2026-10-23 .. 2026-11-27 |
+| opencode | 2 | 2 | 0 | 2026-10-20 |
+| hermes | 1 | 0 | 0 | 2026-11-28 |
 
 Useful `extract` flags:
 
@@ -132,9 +132,21 @@ one conversational root (query 11 checks the invariants).
 
 | agent | store | shape |
 |---|---|---|
-| Claude Code | `~/.claude/projects/<encoded-cwd>/*.jsonl` + `*/subagents/**/*.jsonl` | `uuid` / `parentUuid` / `cwd` / `gitBranch` |
-| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | `{ordinal, type, payload}`; `session_meta` carries `cwd` |
-| Antigravity | `~/.gemini/antigravity*/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `{step_index, type, content}`, content is a prose blob |
+| `claude_code` | `~/.claude/projects/<encoded-cwd>/*.jsonl` + `*/subagents/**/*.jsonl` | `uuid` / `parentUuid` / `cwd` / `gitBranch` |
+| `codex` | `~/.codex/sessions/*.jsonl`, `archived_sessions/*.jsonl[.zst]`, `thread_history_*.sqlite`, `state_*.sqlite`, `sqlite/codex.db` | JSONL/zstd rollouts + SQLite items/state/catalog deduplicated across stores |
+| `antigravity` | `~/.gemini/antigravity*/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `{step_index, type, content}` prose records |
+| `hermes` | `~/.hermes/state.db` + project-local `.hermes/state.db` | Read-only SQLite `sessions` & `messages` (JSON `tool_calls`) |
+| `grok` | `~/.grok/sessions/<encoded-cwd>/<uuid>/` | `updates.jsonl` (chunked JSON-RPC) -> `chat_history.jsonl` -> `summary.json` |
+| `muse` | `~/.local/share/muse/sessions/<Y>/<M>/<D>/<id>/session.jsonl` (+ subagents) | Event envelopes (`runtime.session`, `run.model.configured`, `tool_batch.effect`) |
+| `droid` | `~/.factory/sessions/<slug>/*.jsonl` (+ `.settings.json`) | `session_start`, `message` blocks (`text`/`thinking`/`tool_use`/`tool_result`) |
+| `claude_desktop` | `%APPDATA%/Claude/claude-code-sessions/**/local_*.json` | Sidecar metadata preserving `cliSessionId`, workspace, branches, PRs |
+| `opencode` | `~/.local/share/opencode/opencode.db` | Read-only SQLite `session` / `session_v2` + message/part JSON payloads |
+| `copilot` | `~/.copilot/session-state/<uuid>/events.jsonl` (+ `workspace.yaml`) | Copilot CLI events + `workspace.yaml` metadata fallback |
+| `gemini_cli` | `~/.gemini/tmp/*/chats/*.json` | Gemini CLI session chat JSON (`messages`, `toolCalls`, `tokens`) |
+| `cursor` | `~/.cursor/projects/*/agent-transcripts/*.jsonl` (`.txt` fallback) | Cursor agent transcripts |
+| `qwen` | `~/.qwen/{projects,sessions}/**/*.jsonl` | Qwen Code JSONL transcripts |
+| `junie` | `~/.junie/sessions/**/*.jsonl` | JetBrains Junie JSONL transcripts |
+| `chat_export` | `~/.agent-graph/exports/**/*.json` | ChatGPT `mapping`, claude.ai `chat_messages`, Google Takeout Gemini activity |
 
 Only Claude Code records a real message tree. Codex (`ordinal`) and Antigravity
 (`step_index`) are linear sequences; `prev_step_id` carries both.
@@ -173,23 +185,25 @@ a prose blob (`'prose'`). This is unavoidable, not laziness:
 Query 10 in `queries.sql` prints the per-agent split on both axes. Filter on
 `fidelity = 'observed'` to work with only the paths an agent actually named.
 
-Measured over the 771-session corpus, 23,273 touches:
+Measured over the 1,451-session `lothlorien` corpus (59,511 touches via query 10):
 
-| agent | fidelity | collection_method | touches | files |
-| --- | --- | --- | --- | --- |
-| antigravity | inferred | prose | 2,391 | 1,551 |
+| agent | fidelity | collection_method | touches | distinct_files |
+| --- | --- | --- | ---: | ---: |
+| antigravity | inferred | prose | 2,391 | 1,546 |
 | antigravity | inferred | shell | 176 | 141 |
-| antigravity | observed | header | 823 | 620 |
+| antigravity | observed | header | 823 | 597 |
 | claude_code | inferred | header | 4 | 4 |
-| claude_code | inferred | shell | 9,126 | 4,673 |
-| claude_code | inferred | tool_arg | 15 | 13 |
-| claude_code | observed | tool_arg | 7,691 | 1,732 |
-| codex | inferred | header | 8 | 6 |
-| codex | inferred | prose | 2,920 | 1,196 |
-| codex | observed | header | 119 | 62 |
-
-Observed share: Claude Code 45.7%, Antigravity 24.3%, Codex 3.9%. Overall 8,633
-observed against 14,640 inferred.
+| claude_code | inferred | shell | 25,014 | 12,989 |
+| claude_code | inferred | tool_arg | 25 | 23 |
+| claude_code | observed | tool_arg | 12,605 | 4,765 |
+| codex | inferred | header | 36 | 30 |
+| codex | inferred | prose | 6,053 | 3,509 |
+| codex | observed | header | 192 | 127 |
+| droid | inferred | prose | 9,015 | 5,811 |
+| droid | observed | header | 570 | 478 |
+| droid | observed | tool_arg | 2,585 | 1,973 |
+| grok | inferred | prose | 20 | 20 |
+| muse | inferred | prose | 2 | 2 |
 
 Three rows there are the argument for two columns, and none of them could exist
 under one. `claude_code inferred tool_arg` (15) and `claude_code inferred
@@ -388,19 +402,11 @@ passes and then held steady. A full rebuild compacts it.
 
 Chat history cannot stream at all: it comes from periodic manual exports.
 
-## Not done yet
+## Remaining roadmap notes
 
-- **MCP query surface (`THE-1832`)**: `agent-graph-mcp` now compiles as a workspace
-  binary with `graph_status`; domain search/history/timeline MCP tools come next
-  so any session can query this directly ("what did I do about X three weeks ago").
-- **Chat history.** Claude/Perplexity/Grok desktop apps keep only small
-  evictable IndexedDB caches (4.6 MB and 25 MB here), so chats need official
-  exports — `conversations.json` from Claude.ai, ChatGPT's export, Google
-  Takeout. Those parse more easily than the agent transcripts; the difference is
-  cadence, not difficulty.
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under
-  `/home/ubuntu/.claude/projects`, which dwarfs everything here. Incremental
-  extraction was the prerequisite; that part is done.
+  `/home/ubuntu/.claude/projects`, plus remote DuckLake / Hermes sync (`THE-1941`).
+- **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
 - Antigravity has no `thread_id` grouping beyond one transcript per brain
   session, so resumed Antigravity work is not linked the way Codex threads are.
 

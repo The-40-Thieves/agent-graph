@@ -1,8 +1,10 @@
 //! Archive-first raw mirror (`4 MiB` content-addressed chunks), named gap states,
 //! quarantine, audited prune plans (`forget` / `mirror prune`), and storage footprint.
 
-use crate::adapters::default_root;
-use crate::manifest::{Manifest, load_manifest, manifest_key, stat_entry, write_manifest};
+use crate::adapters::{default_root, dependency_paths, is_sqlite_path, materialize_sqlite_backup};
+use crate::manifest::{
+    Manifest, load_manifest, manifest_key, stat_entry_for_agent, write_manifest,
+};
 use crate::store::delete_sessions;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -97,6 +99,14 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarSnapshot {
+    pub rel_name: String,
+    pub size: u64,
+    pub file_sha256: String,
+    pub chunks: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotEntry {
     pub source_key: String,
@@ -111,6 +121,8 @@ pub struct SnapshotEntry {
     pub verified_at: Option<String>,
     #[serde(default)]
     pub sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SidecarSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,31 +301,28 @@ pub fn capture_file_into_index(
     capture_file_into_index_with_chunk_size(index, out_dir, agent, path, sessions, CHUNK_SIZE)
 }
 
-pub(crate) fn capture_file_into_index_with_chunk_size(
-    index: &mut MirrorIndex,
+fn chunk_file_bytes(
     out_dir: &Path,
-    agent: &str,
-    path: &Path,
-    sessions: &[String],
+    file_path: &Path,
     chunk_size: usize,
-) -> anyhow::Result<(SnapshotEntry, CaptureStats)> {
-    let (size, mtime_ns) = stat_entry(path)
-        .with_context(|| format!("stating transcript {}", path.display()))?;
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    stats: &mut CaptureStats,
+) -> anyhow::Result<(u64, String, Vec<String>)> {
+    let file = File::open(file_path).with_context(|| format!("opening {}", file_path.display()))?;
     let mut reader = BufReader::new(file);
     let mut buf = vec![0u8; chunk_size.max(1)];
     let mut file_hasher = Sha256::new();
     let mut chunks = Vec::new();
-    let mut stats = CaptureStats::default();
+    let mut byte_len = 0u64;
 
     loop {
         let n = read_chunk_slice(&mut reader, &mut buf)
-            .with_context(|| format!("reading chunk from {}", path.display()))?;
+            .with_context(|| format!("reading chunk from {}", file_path.display()))?;
         if n == 0 {
             break;
         }
         let slice = &buf[..n];
         file_hasher.update(slice);
+        byte_len += n as u64;
         stats.bytes_logical += n as u64;
         let chash = sha256_hex(slice);
         let cpath = chunk_path(out_dir, &chash)?;
@@ -327,6 +336,65 @@ pub(crate) fn capture_file_into_index_with_chunk_size(
         }
         chunks.push(chash);
     }
+    Ok((byte_len, format!("{:x}", file_hasher.finalize()), chunks))
+}
+
+fn valid_sidecar_rel_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+}
+
+fn snapshot_chunk_hashes(snap: &SnapshotEntry) -> impl Iterator<Item = &str> {
+    snap.chunks.iter().map(String::as_str).chain(
+        snap.sidecars
+            .iter()
+            .flat_map(|sc| sc.chunks.iter().map(String::as_str)),
+    )
+}
+
+pub(crate) fn capture_file_into_index_with_chunk_size(
+    index: &mut MirrorIndex,
+    out_dir: &Path,
+    agent: &str,
+    path: &Path,
+    sessions: &[String],
+    chunk_size: usize,
+) -> anyhow::Result<(SnapshotEntry, CaptureStats)> {
+    let (size, mtime_ns) = stat_entry_for_agent(agent, path)
+        .with_context(|| format!("stating transcript {}", path.display()))?;
+    let mut stats = CaptureStats::default();
+    let (_tmp_sqlite_dir, main_source_path) = if is_sqlite_path(path) {
+        let tmp = tempfile::tempdir()?;
+        let staged = tmp.path().join("snapshot.sqlite");
+        materialize_sqlite_backup(path, &staged)
+            .with_context(|| format!("snapshotting sqlite {}", path.display()))?;
+        (Some(tmp), staged)
+    } else {
+        (None, path.to_path_buf())
+    };
+    let (_, file_sha256, chunks) = chunk_file_bytes(out_dir, &main_source_path, chunk_size, &mut stats)?;
+
+    let mut sidecars = Vec::new();
+    if !is_sqlite_path(path) {
+        for dep in dependency_paths(agent, path) {
+            if let Some(rel_os) = dep.file_name() {
+                let rel_name = rel_os.to_string_lossy().into_owned();
+                if valid_sidecar_rel_name(&rel_name) {
+                    let (dep_size, dep_sha, dep_chunks) =
+                        chunk_file_bytes(out_dir, &dep, chunk_size, &mut stats)?;
+                    sidecars.push(SidecarSnapshot {
+                        rel_name,
+                        size: dep_size,
+                        file_sha256: dep_sha,
+                        chunks: dep_chunks,
+                    });
+                }
+            }
+        }
+    }
 
     let key = manifest_key(path);
     let entry = SnapshotEntry {
@@ -335,11 +403,12 @@ pub(crate) fn capture_file_into_index_with_chunk_size(
         agent: agent.to_string(),
         size,
         mtime_ns,
-        file_sha256: format!("{:x}", file_hasher.finalize()),
+        file_sha256,
         chunks,
         captured_at: utc_now_rfc3339(),
         verified_at: None,
         sessions: sessions.to_vec(),
+        sidecars,
     };
     index.snapshots.insert(key, entry.clone());
     Ok((entry, stats))
@@ -358,14 +427,19 @@ pub fn capture_file(
     Ok(res)
 }
 
-/// Reconstruct and verify byte-exact file contents from mirrored chunks.
-pub fn read_snapshot_bytes(out_dir: &Path, entry: &SnapshotEntry) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
+fn read_chunks_verified(
+    out_dir: &Path,
+    label: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    chunks: &[String],
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
     let mut whole_hasher = Sha256::new();
-    for chash in &entry.chunks {
+    for chash in chunks {
         let cpath = chunk_path(out_dir, chash)?;
         if !cpath.exists() {
-            bail!("missing chunk {chash} for {}", entry.source_key);
+            bail!("missing chunk {chash} for {label}");
         }
         let compressed = std::fs::read(&cpath)
             .with_context(|| format!("reading chunk {}", cpath.display()))?;
@@ -379,29 +453,56 @@ pub fn read_snapshot_bytes(out_dir: &Path, entry: &SnapshotEntry) -> anyhow::Res
         out.extend_from_slice(&raw);
     }
     let actual_whole = format!("{:x}", whole_hasher.finalize());
-    if actual_whole != entry.file_sha256 {
+    if actual_whole != expected_sha256 {
         bail!(
-            "file hash mismatch for {}: expected {}, got {actual_whole}",
-            entry.source_key,
-            entry.file_sha256
+            "file hash mismatch for {label}: expected {expected_sha256}, got {actual_whole}"
         );
     }
     Ok(out)
 }
 
-/// Verify chunk hashes, byte length, and whole-file hash of one snapshot.
-pub fn verify_snapshot(out_dir: &Path, entry: &SnapshotEntry) -> anyhow::Result<()> {
-    read_snapshot_bytes(out_dir, entry).map(|_| ())
+/// Reconstruct and verify byte-exact file contents from mirrored chunks.
+pub fn read_snapshot_bytes(out_dir: &Path, entry: &SnapshotEntry) -> anyhow::Result<Vec<u8>> {
+    read_chunks_verified(
+        out_dir,
+        &entry.source_key,
+        entry.size,
+        &entry.file_sha256,
+        &entry.chunks,
+    )
 }
 
-/// Materialize a mirrored snapshot onto `dest` so derived builders can parse it cleanly.
+/// Verify chunk hashes, byte length, and whole-file hash of one snapshot and its sidecars.
+pub fn verify_snapshot(out_dir: &Path, entry: &SnapshotEntry) -> anyhow::Result<()> {
+    read_snapshot_bytes(out_dir, entry)?;
+    for sc in &entry.sidecars {
+        let label = format!("{} sidecar {}", entry.source_key, sc.rel_name);
+        read_chunks_verified(out_dir, &label, sc.size, &sc.file_sha256, &sc.chunks)?;
+    }
+    Ok(())
+}
+
+/// Materialize a mirrored snapshot and any companion sidecars onto `dest` so derived builders can parse them cleanly.
 pub fn materialize_snapshot(
     out_dir: &Path,
     entry: &SnapshotEntry,
     dest: &Path,
 ) -> anyhow::Result<()> {
     let bytes = read_snapshot_bytes(out_dir, entry)?;
-    atomic_write_bytes(dest, &bytes)
+    atomic_write_bytes(dest, &bytes)?;
+    if !entry.sidecars.is_empty() {
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        for sc in &entry.sidecars {
+            if !valid_sidecar_rel_name(&sc.rel_name) {
+                bail!("invalid sidecar filename {:?}", sc.rel_name);
+            }
+            let label = format!("{} sidecar {}", entry.source_key, sc.rel_name);
+            let sc_bytes =
+                read_chunks_verified(out_dir, &label, sc.size, &sc.file_sha256, &sc.chunks)?;
+            atomic_write_bytes(&parent.join(&sc.rel_name), &sc_bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Verify all snapshots recorded in `<out_dir>/mirror/index.json` and stamp `verified_at`.
@@ -481,8 +582,17 @@ pub fn compute_gaps(
                 GapState::SourcePruned,
                 "source transcript no longer on disk".to_string(),
             )
-        } else if let Some((disk_size, disk_mtime_ns)) = stat_entry(&item.source_path) {
-            if disk_size < item.size || (disk_size == item.size && disk_mtime_ns < item.mtime_ns) {
+        } else if let Some((disk_size, disk_mtime_ns)) =
+            stat_entry_for_agent(&item.agent, &item.source_path)
+        {
+            let archive_ahead = if is_sqlite_path(&item.source_path) {
+                disk_mtime_ns < item.mtime_ns
+                    || (disk_mtime_ns == item.mtime_ns && disk_size < item.size)
+            } else {
+                disk_size < item.size
+                    || (disk_size == item.size && disk_mtime_ns < item.mtime_ns)
+            };
+            if archive_ahead {
                 (
                     GapState::ArchiveAhead,
                     format!(
@@ -664,7 +774,7 @@ pub fn plan_forget(
     let mut keep_chunks: HashSet<String> = HashSet::new();
     for (key, snap) in &index.snapshots {
         if !matched_set.contains(key) {
-            keep_chunks.extend(snap.chunks.iter().cloned());
+            keep_chunks.extend(snapshot_chunk_hashes(snap).map(str::to_string));
         }
     }
 
@@ -783,7 +893,7 @@ pub fn plan_mirror_prune_bytes(
         let total_for = |slice: &[(&String, &SnapshotEntry)]| -> u64 {
             let refs: HashSet<&str> = slice
                 .iter()
-                .flat_map(|(_, s)| s.chunks.iter().map(String::as_str))
+                .flat_map(|(_, s)| snapshot_chunk_hashes(s))
                 .collect();
             refs.iter()
                 .filter_map(|h| disk_chunks.get(*h).map(|(_, sz)| *sz))
@@ -803,7 +913,7 @@ pub fn plan_mirror_prune_bytes(
         if remove_keys.contains(key) {
             matched_sessions.extend(snap.sessions.iter().cloned());
         } else {
-            keep_chunks.extend(snap.chunks.iter().cloned());
+            keep_chunks.extend(snapshot_chunk_hashes(snap).map(str::to_string));
         }
     }
 
@@ -1006,6 +1116,7 @@ mod tests {
                 captured_at: utc_now_rfc3339(),
                 verified_at: None,
                 sessions: Vec::new(),
+                sidecars: Vec::new(),
             },
         );
         save_mirror_index(&out, &index).unwrap();
