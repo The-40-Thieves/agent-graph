@@ -392,3 +392,11 @@ Chat history cannot stream at all: it comes from periodic manual exports.
   extraction was the prerequisite; that part is done.
 - Antigravity has no `thread_id` grouping beyond one transcript per brain
   session, so resumed Antigravity work is not linked the way Codex threads are.
+
+## License
+
+Licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)). Inbound contributions are covered by The 40 Thieves
+Contributor License Agreement ([CLA.md](CLA.md),
+[CLA-CORPORATE.md](CLA-CORPORATE.md)).
+
