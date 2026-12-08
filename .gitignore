@@ -3,6 +3,7 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
+/target/
 
 # Fixture corpus built by test_incremental.py.
 .itest/

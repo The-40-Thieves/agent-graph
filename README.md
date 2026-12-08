@@ -7,9 +7,19 @@ answer.
 
 ## Run it
 
-```bash
-uv run --with duckdb python -m agentgraph.extract                # full build
-uv run --with duckdb python -m agentgraph.extract --incremental  # just the delta
+Cargo workspace with three crates:
+
+- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`), harness adapters, path/tool derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) storage, and incremental manifest planning
+- `agent-graph` (`crates/agent-graph`): CLI binary (`extract`, `migrate`, `report`, `status`)
+- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server binary (`graph_status` baseline; domain tools in `THE-1832`)
+
+```powershell
+cargo build --release --workspace
+.\target\release\agent-graph.exe extract                # full build
+.\target\release\agent-graph.exe extract --incremental  # just the delta
+.\target\release\agent-graph.exe status                 # manifest + DB counts
+.\target\release\agent-graph.exe report                 # summary tables
+.\target\release\agent-graph.exe migrate                # backup + in-place v1 -> v2 upgrade
 ```
 
 Builds `~/.agent-graph/agentgraph.duckdb`. Current corpus on this machine:
@@ -24,17 +34,19 @@ Builds `~/.agent-graph/agentgraph.duckdb`. Current corpus on this machine:
 769 transcripts across 164 logical threads, 561 of them subagent runs. The step
 counts drift upward on every run, because extracting is itself a session.
 
-Useful flags:
+Useful `extract` flags:
 
 ```bash
---incremental          # re-parse only what changed (see Freshness below)
---text none            # metadata only, store no message text at all
---text raw             # keep text verbatim, including pasted credentials
---agents codex         # subset
---limit 20             # first N files per agent, for a quick check
---root codex=D:/codex  # override a store location
---quiet                # skip the trailing stats report
---report               # re-print stats from an existing database
+--incremental           # re-parse only what changed (see Freshness below)
+--text compat-preview   # store redacted 2 KB preview per step (v1 Python parity)
+--text none             # metadata only, store no message text at all
+--text raw              # keep text verbatim, including pasted credentials
+--schema-v1             # write v1 column layout without v2 source_pruned/token columns
+--agents codex          # subset
+--limit 20              # first N files per agent, for a quick check
+--root codex=D:/codex   # override a store location
+--quiet                 # skip the trailing stats report
+--report                # re-print stats from an existing database
 ```
 
 ## Schema
@@ -220,7 +232,7 @@ already made once and had to correct:
 Existence on disk cannot separate *fabricated* from *no longer there*, so it is a
 floor on precision rather than a measure of it. Treat it accordingly.
 
-`mined_path_is_credible` in `agentgraph/core.py` rejects strings that cannot name
+`mined_path_is_credible` in `crates/agent-graph-core/src/paths.rs` rejects strings that cannot name
 a file at all: elisions, unexpanded `$VAR` and `%VAR%`, characters Windows forbids
 in a filename, drive letters never mounted here, single-character directories, and
 sed fragments, and JS string concatenation. That last rule only
@@ -233,9 +245,9 @@ now spent. The open question is what ephemeral roots are for.
 
 ### Tests
 
-```
-python test_mined_paths.py                        # the credibility gate
-uv run --with duckdb python test_incremental.py   # incremental == full rebuild
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ### Known limits
@@ -262,9 +274,7 @@ connection strings, 5 AWS access keys, 4 OpenAI keys, 2 Google keys.
 That count is per run, so an incremental pass reports only what it found in the
 transcripts it re-read. The corpus total comes from a full build.
 
-`--text redacted` (the default) applies the filter and keeps a 2 KB preview per
-step. `--text none` stores no text at all and is the safest option if you only
-want the graph. `--text raw` disables the filter and warns you.
+`--text redacted` (the default) applies the secret filter with tiered retention (`THE-1827`): user/assistant messages keep full redacted text (64 KB ceiling), failed tool results keep 16 KB (8 KB head + 8 KB tail), and successful/other steps keep a 2 KB preview. `--text compat-preview` stores 2 KB redacted previews across all steps, `--text none` stores no text at all (safest if you only want the graph), and `--text raw` disables the filter and warns you.
 
 Redaction is pattern-based, so treat it as risk reduction, not a guarantee. The
 database is a second copy of everything those transcripts contain — keep it
@@ -340,9 +350,9 @@ which rows to delete before inserting the new ones.
   moved get re-read, leaving one database holding two extractors' output with
   nothing recording that it does. That happened twice, with the credibility gate
   and the `apply_patch` header fix, and both were repaired by hand. The constant
-  lives in `agentgraph/core.py` next to the mining code it describes, and the
-  incremental test breaks a database, bumps the recorded version and asserts the
-  next pass rebuilds it.
+  lives in `crates/agent-graph-core/src/lib.rs`, and the
+  `crates/agent-graph-core/tests/incremental_and_migrate.rs` suite verifies
+  incremental builds keep pruned history and migrate `v1` databases in place.
 - **A vanished transcript keeps its rows.** Agents prune their own history, so
   once a source is gone the graph is the only copy (THE-1827). The manifest
   keeps the entry and marks it `pruned`; the rows stay. A transcript that
@@ -380,8 +390,9 @@ Chat history cannot stream at all: it comes from periodic manual exports.
 
 ## Not done yet
 
-- **MCP server wrapper** so any session can query this directly ("what did I do
-  about X three weeks ago"). This is the real payoff and the obvious next step.
+- **MCP query surface (`THE-1832`)**: `agent-graph-mcp` now compiles as a workspace
+  binary with `graph_status`; domain search/history/timeline MCP tools come next
+  so any session can query this directly ("what did I do about X three weeks ago").
 - **Chat history.** Claude/Perplexity/Grok desktop apps keep only small
   evictable IndexedDB caches (4.6 MB and 25 MB here), so chats need official
   exports — `conversations.json` from Claude.ai, ChatGPT's export, Google

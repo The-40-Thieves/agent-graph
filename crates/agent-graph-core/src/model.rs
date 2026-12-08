@@ -1,0 +1,252 @@
+//! Core schema rows, extraction outputs, and Python-compatible formatting helpers.
+
+use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Derivation version covering what adapters and path miners extract from transcripts.
+pub const DERIVATION_VERSION: i64 = 1;
+
+/// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
+pub const SCHEMA_VERSION_PARITY: u32 = 1;
+
+/// Current Rust schema version adding `source_pruned` and per-step token usage columns.
+pub const SCHEMA_VERSION_CURRENT: u32 = 2;
+
+/// Controls how much step/tool text is stored and whether credentials are redacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextMode {
+    /// Store no text at all (`NULL`), keeping only `text_len`.
+    None,
+    /// Role-tiered redacted retention (THE-1827 Option 1):
+    /// user/assistant up to 64 KB, failed tool outputs up to 16 KB (head+tail),
+    /// successful tool/event outputs up to 2 KB.
+    TieredRedacted,
+    /// Exact 2,000-character redacted preview matching the Python reference build.
+    CompatPreview,
+    /// Unredacted 2,000-character preview.
+    Raw,
+}
+
+impl TextMode {
+    /// Return the manifest identifier string for this text mode.
+    #[must_use]
+    pub fn as_manifest_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TieredRedacted => "redacted",
+            Self::CompatPreview => "compat-preview",
+            Self::Raw => "raw",
+        }
+    }
+
+    /// Parse a CLI or manifest text-mode string.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Self::None),
+            "redacted" => Ok(Self::TieredRedacted),
+            "compat-preview" => Ok(Self::CompatPreview),
+            "raw" => Ok(Self::Raw),
+            other => Err(format!(
+                "unknown text mode '{other}' (expected redacted, compat-preview, none, or raw)"
+            )),
+        }
+    }
+}
+
+/// Optional token counts captured per assistant/turn step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+}
+
+/// One row in the `sessions` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub session_id: String,
+    pub thread_id: Option<String>,
+    pub agent: String,
+    pub source_path: String,
+    pub title: Option<String>,
+    pub started_at: Option<NaiveDateTime>,
+    pub ended_at: Option<NaiveDateTime>,
+    pub project: Option<String>,
+    pub project_key: Option<String>,
+    pub git_branch: Option<String>,
+    pub model: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub is_subagent: bool,
+    pub n_steps: i64,
+    pub n_tool_calls: i64,
+    pub cli_version: Option<String>,
+    pub source_pruned: bool,
+}
+
+/// One row in the `steps` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRow {
+    pub step_id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub seq: i64,
+    pub prev_step_id: Option<String>,
+    pub native_id: Option<String>,
+    pub replay: bool,
+    pub role: String,
+    pub kind: String,
+    pub ts: Option<NaiveDateTime>,
+    pub text_len: i64,
+    pub text: Option<String>,
+    pub usage: Option<TokenUsage>,
+}
+
+/// One row in the `tool_calls` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRow {
+    pub call_id: String,
+    pub native_call_id: Option<String>,
+    pub step_id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub tool_class: String,
+    pub raw_tool: String,
+    pub ts: Option<NaiveDateTime>,
+    pub ok: Option<bool>,
+    pub nested: bool,
+    pub arg_digest: Option<String>,
+    pub arg_preview: Option<String>,
+}
+
+/// One row in the `file_touches` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTouchRow {
+    pub call_id: Option<String>,
+    pub step_id: Option<String>,
+    pub session_id: String,
+    pub agent: String,
+    pub path: String,
+    pub path_key: String,
+    pub op: String,
+    pub collection_method: String,
+    pub fidelity: String,
+    pub ts: Option<NaiveDateTime>,
+}
+
+/// Everything extracted from a single transcript file.
+#[derive(Debug, Clone, Default)]
+pub struct Emit {
+    pub sessions: Vec<SessionRow>,
+    pub steps: Vec<StepRow>,
+    pub tool_calls: Vec<ToolCallRow>,
+    pub file_touches: Vec<FileTouchRow>,
+    pub redactions: BTreeMap<String, usize>,
+    pub skipped_lines: usize,
+    pub bad_lines: usize,
+}
+
+impl Emit {
+    /// Accumulate per-kind redaction hit counts.
+    pub fn note_redactions(&mut self, hits: BTreeMap<String, usize>) {
+        for (kind, count) in hits {
+            *self.redactions.entry(kind).or_insert(0) += count;
+        }
+    }
+}
+
+/// Return a prefix of `s` containing at most `max_chars` Unicode scalar values.
+#[must_use]
+pub fn take_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Return a suffix of `s` containing at most `max_chars` Unicode scalar values.
+#[must_use]
+pub fn take_last_chars(s: &str, max_chars: usize) -> &str {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(total - max_chars) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
+/// Serialize a JSON value using Python `json.dumps(..., ensure_ascii=False)` spacing (`", "` and `": "`).
+#[must_use]
+pub fn py_json_dumps(value: &Value) -> String {
+    let mut out = String::new();
+    write_py_json(value, &mut out);
+    out
+}
+
+fn write_py_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(escaped) = serde_json::to_string(s) {
+                out.push_str(&escaped);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(escaped_key) = serde_json::to_string(k) {
+                    out.push_str(&escaped_key);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_py_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn py_json_dumps_matches_python_separators() {
+        let val = json!({"file_path": "E:/Projects/x.rs", "items": [1, true, null]});
+        assert_eq!(
+            py_json_dumps(&val),
+            r#"{"file_path": "E:/Projects/x.rs", "items": [1, true, null]}"#
+        );
+    }
+
+    #[test]
+    fn char_slicing_respects_utf8() {
+        let s = "aé🚀b";
+        assert_eq!(take_chars(s, 3), "aé🚀");
+        assert_eq!(take_last_chars(s, 2), "🚀b");
+    }
+}
