@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 const MAX_ANNOTATIONS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENVELOPE_BYTES: u64 = 32 * 1024 * 1024;
 const PBKDF2_ITERATIONS: u32 = 600_000;
+const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 const ENVELOPE_FORMAT: &str = "agent-graph-encrypted-v1";
 const ANNOTATIONS_VERSION: u32 = 1;
 
@@ -758,7 +760,8 @@ pub fn build_resume_plan(
     let meta = resolve_session_meta(&con, db_path, session_id)?;
     let effective_out = out_dir.or_else(|| db_path.parent());
     let ann = effective_out
-        .and_then(|d| load_annotations(d).ok())
+        .map(load_annotations)
+        .transpose()?
         .and_then(|s| s.sessions.get(&meta.session_id).cloned());
 
     let native_id = match meta.agent.as_str() {
@@ -986,7 +989,7 @@ fn render_transfer_markdown(
         md.push_str(&format!("- **Project**: `{p}`\n"));
     }
     if let Some(m) = meta.model.as_deref() {
-        md.push_str(&format!("- **Original model**: `{m}`\n"));
+        md.push_str(&format!("- **Original model**: `{}`\n", sanitize_text(m, red_sec, hide_home)));
     }
     if let Some(a) = ann
         && !a.tags.is_empty()
@@ -1091,7 +1094,7 @@ pub fn transfer_session(
 ) -> anyhow::Result<TransferResult> {
     let con = open_db_readonly(db_path)?;
     let meta = resolve_session_meta(&con, db_path, session_id)?;
-    let store = load_annotations(out_dir).unwrap_or_default();
+    let store = load_annotations(out_dir)?;
     let ann = store.sessions.get(&meta.session_id);
     let steps = load_session_steps_and_details(&con, db_path, &meta.session_id, None, None)?;
 
@@ -1311,6 +1314,14 @@ pub fn decrypt_export_envelope(raw_or_html: &str, password: &str) -> anyhow::Res
     if env.format != ENVELOPE_FORMAT {
         bail!("unsupported encrypted export format '{}'", env.format);
     }
+    if env.iterations < MIN_PBKDF2_ITERATIONS || env.iterations > MAX_PBKDF2_ITERATIONS {
+        bail!(
+            "unsupported PBKDF2 iteration count {} (allowed range: {}..={})",
+            env.iterations,
+            MIN_PBKDF2_ITERATIONS,
+            MAX_PBKDF2_ITERATIONS
+        );
+    }
     let salt = BASE64_STD.decode(env.salt_b64.as_bytes()).context("invalid salt_b64")?;
     let nonce_bytes = BASE64_STD.decode(env.nonce_b64.as_bytes()).context("invalid nonce_b64")?;
     if nonce_bytes.len() != 12 {
@@ -1361,13 +1372,13 @@ fn render_export_markdown(
     md.push_str(&format!("- **Session ID**: `{}`\n", meta.session_id));
     md.push_str(&format!("- **Agent**: `{}`\n", meta.agent));
     if let Some(m) = meta.model.as_deref() {
-        md.push_str(&format!("- **Model**: `{m}`\n"));
+        md.push_str(&format!("- **Model**: `{}`\n", sanitize_text(m, rs, rh)));
     }
     if let Some(ref p) = project {
         md.push_str(&format!("- **Project**: `{p}`\n"));
     }
     if let Some(ref b) = meta.git_branch {
-        md.push_str(&format!("- **Branch**: `{b}`\n"));
+        md.push_str(&format!("- **Branch**: `{}`\n", sanitize_text(b, rs, rh)));
     }
     if let Some(ref st) = meta.started_at {
         md.push_str(&format!("- **Started**: `{st}`\n"));
@@ -1537,6 +1548,11 @@ fn render_export_html(
          .fail{color:var(--err)}"
     );
     body.push_str("</style></head><body><main>");
+    let sanitized_model = meta
+        .model
+        .as_deref()
+        .map(|m| sanitize_text(m, rs, rh))
+        .unwrap_or_else(|| "-".to_string());
     body.push_str(&format!(
         "<header><h1>{title}</h1><div class=\"meta\">\
          <span class=\"badge\">agent: {}</span>\
@@ -1547,7 +1563,7 @@ fn render_export_html(
          </div></header>",
         html_escape(&meta.agent),
         html_escape(&meta.session_id),
-        html_escape(meta.model.as_deref().unwrap_or("-")),
+        html_escape(&sanitized_model),
         if rs { "full" } else { "off" },
         if rh { "hidden" } else { "raw" },
     ));
@@ -1667,6 +1683,7 @@ fn wrap_encrypted_html(env: &EncryptedExportEnvelope) -> anyhow::Result<String> 
            ev.preventDefault();\
            try{{\
              const env=JSON.parse(document.getElementById('ag-encrypted').textContent);\
+             if(!Number.isInteger(env.iterations)||env.iterations<100000||env.iterations>2000000)throw new Error('unsupported PBKDF2 iteration count');\
              const enc=new TextEncoder().encode(document.getElementById('p').value);\
              const km=await crypto.subtle.importKey('raw',enc,'PBKDF2',false,['deriveKey']);\
              const key=await crypto.subtle.deriveKey({{name:'PBKDF2',salt:b64(env.salt_b64),iterations:env.iterations,hash:'SHA-256'}},km,{{name:'AES-GCM',length:256}},false,['decrypt']);\
@@ -1688,7 +1705,7 @@ pub fn export_session(
 ) -> anyhow::Result<ExportResult> {
     let con = open_db_readonly(db_path)?;
     let meta = resolve_session_meta(&con, db_path, session_id)?;
-    let store = load_annotations(out_dir).unwrap_or_default();
+    let store = load_annotations(out_dir)?;
     let ann = store.sessions.get(&meta.session_id);
     let bookmarks: Vec<BookmarkEntry> = store
         .bookmarks
@@ -1828,7 +1845,7 @@ pub fn expand_context(
         }
     }
 
-    let store = load_annotations(out_dir).unwrap_or_default();
+    let store = load_annotations(out_dir)?;
     let ann = store.sessions.get(&meta.session_id);
     let bookmarks = store
         .bookmarks
