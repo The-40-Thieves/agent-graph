@@ -2,7 +2,8 @@
 
 use agent_graph_core::adapters::home_dir;
 use agent_graph_core::host::{
-    ConfigRootRegistry, Ed25519Signer, HostContext, StaticKeyIdentity, StaticKeySpec,
+    ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, StaticKeyIdentity,
+    StaticKeySpec,
 };
 use agent_graph_core::mcp_service::{
     AnalyticsRequest, BudgetOptions, DescribeSurfaceRequest, FileHistoryRequest, GetMemoryRequest,
@@ -82,6 +83,16 @@ fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> 
                 .collect()
         };
         ctx = ctx.with_identity(Arc::new(StaticKeyIdentity::from_specs(specs)));
+    }
+
+    if let Ok(embed_url) = std::env::var("AGENT_GRAPH_EMBED_URL")
+        && !embed_url.trim().is_empty()
+    {
+        let model = std::env::var("AGENT_GRAPH_EMBED_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "embeddinggemma".to_string());
+        ctx = ctx.with_embedder(Arc::new(LocalHttpEmbedder::new(embed_url, model)?));
     }
 
     Ok(ctx)
@@ -169,16 +180,28 @@ struct PackParams {
     fields: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 struct SearchParams {
     credential: Option<String>,
     root_id: Option<String>,
+    #[serde(default)]
     query: String,
     mode: Option<String>,
+    rank_by: Option<String>,
     agent: Option<String>,
     source_id: Option<String>,
     role: Option<String>,
     session_id: Option<String>,
+    session_ids: Option<Vec<String>>,
+    file_path: Option<String>,
+    #[serde(default)]
+    include_inferred: bool,
+    related_to_session: Option<String>,
+    #[serde(default)]
+    failed_tools_only: bool,
+    #[serde(default)]
+    case_sensitive: bool,
+    include_aggregations: Option<bool>,
     #[serde(default)]
     include_pruned: bool,
     limit: Option<usize>,
@@ -327,17 +350,25 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Search session steps strictly inside authorized roots (exact or lexical substring matching, advisory trust tiers).")]
+    #[tool(description = "Ranked search strictly inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions).")]
     fn search(&self, Parameters(p): Parameters<SearchParams>) -> String {
         serialize_response(&self.service.search(&SearchRequest {
             credential: p.credential,
             root_id: p.root_id,
             query: p.query,
             mode: p.mode,
+            rank_by: p.rank_by,
             agent: p.agent,
             source_id: p.source_id,
             role: p.role,
             session_id: p.session_id,
+            session_ids: p.session_ids,
+            file_path: p.file_path,
+            include_inferred: p.include_inferred,
+            related_to_session: p.related_to_session,
+            failed_tools_only: p.failed_tools_only,
+            case_sensitive: p.case_sensitive,
+            include_aggregations: p.include_aggregations,
             include_pruned: p.include_pruned,
             limit: p.limit,
             offset: p.offset,

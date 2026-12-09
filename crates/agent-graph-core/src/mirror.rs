@@ -998,8 +998,9 @@ pub fn compute_storage_footprint(out_dir: &Path) -> anyhow::Result<StorageFootpr
         logical_bytes: index.snapshots.values().map(|s| s.size).sum(),
     };
 
-    let indexes_bytes =
-        file_bytes(&out_dir.join("manifest.json")) + file_bytes(&out_dir.join("extract-report.json"));
+    let indexes_bytes = file_bytes(&out_dir.join("manifest.json"))
+        + file_bytes(&out_dir.join("extract-report.json"))
+        + dir_bytes(&out_dir.join("indexes"));
     let qentries = list_quarantine(out_dir)?;
     let quarantine = QuarantineFootprint {
         entries: qentries.len(),

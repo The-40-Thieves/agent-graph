@@ -1,6 +1,6 @@
 use agent_graph_core::host::{
     ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext, LocalDuckDbStore,
-    RegisteredRoot, StaticKeyIdentity, StaticKeySpec, verify_evidence_pack,
+    NoopEmbedder, RegisteredRoot, StaticKeyIdentity, StaticKeySpec, verify_evidence_pack,
 };
 use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
 use agent_graph_core::mcp_service::{
@@ -518,6 +518,7 @@ fn build_service(
         store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
         signer: Arc::new(signer.clone()),
         redactor: Arc::new(agent_graph_core::host::BuiltinRedactionPolicy),
+        embedder: Arc::new(NoopEmbedder),
     };
     (McpService::new(ctx, Some(out_dir.to_path_buf())), signer)
 }
@@ -807,7 +808,7 @@ fn test_budgets_field_selection_and_structured_errors() {
     let bad_mode = svc.search(&SearchRequest {
         credential: Some("alice-secret-cred".to_string()),
         query: "needle_alpha".to_string(),
-        mode: Some("hybrid".to_string()),
+        mode: Some("unsupported_mode".to_string()),
         ..Default::default()
     });
     assert!(!bad_mode.ok);
@@ -827,6 +828,7 @@ fn test_budgets_field_selection_and_structured_errors() {
         store: Arc::clone(&svc.ctx.store),
         signer: Arc::clone(&svc.ctx.signer),
         redactor: Arc::clone(&svc.ctx.redactor),
+        embedder: Arc::clone(&svc.ctx.embedder),
     };
     let strict_svc = McpService::new(strict_ctx, None);
     let fh_denied = strict_svc.file_history(&FileHistoryRequest {
@@ -1059,4 +1061,278 @@ fn test_get_memory_blocks_symlink_escape() {
         marr.iter()
             .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md")
     );
+}
+
+#[test]
+fn test_mcp_advanced_search_and_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let alice = Some("alice-secret-cred".to_string());
+
+    // 1. Default hybrid mode fails open cleanly to BM25 and filters out repo_a2 hits & aggregations
+    let hyb = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        query: "needle_alpha".to_string(),
+        ..Default::default()
+    });
+    assert!(hyb.ok, "hybrid fail-open failed: {:?}", hyb.error);
+    let data = hyb.data.as_ref().unwrap();
+    assert_eq!(data["mode_requested"], "hybrid");
+    assert_eq!(data["mode_applied"], "bm25_fallback");
+    assert_eq!(data["semantic_fallback"], true);
+    assert_eq!(data["total_matches"], 2);
+    // Aggregations must ONLY include repo_a hits (total_matches=2)
+    assert_eq!(data["aggregations"]["total_matches"], 2);
+
+    // 2. File-scoped search inside authorized root works, and external path is forbidden
+    let fs_ok = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        query: "needle_alpha".to_string(),
+        mode: Some("bm25".to_string()),
+        file_path: Some("src/lib.rs".to_string()),
+        ..Default::default()
+    });
+    assert!(fs_ok.ok);
+    let fs_denied = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        root_id: Some("root-a".to_string()),
+        query: "needle_alpha".to_string(),
+        file_path: Some("../repo2/src/secret.rs".to_string()),
+        ..Default::default()
+    });
+    assert!(!fs_denied.ok);
+    assert_eq!(fs_denied.error.as_ref().unwrap().kind, "forbidden");
+
+    // 3. Chained session_ids restricts search results
+    let chained = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        query: "needle_alpha".to_string(),
+        mode: Some("bm25".to_string()),
+        session_ids: Some(vec!["sess-a-older".to_string()]),
+        ..Default::default()
+    });
+    assert!(chained.ok);
+    let c_hits = chained.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    assert_eq!(c_hits.len(), 1);
+    assert_eq!(c_hits[0]["session_id"], "sess-a-older");
+
+    // 4. Related sessions rejects unauthorized root-b anchor and returns only authorized sessions
+    let rel_denied = svc.search(&SearchRequest {
+        credential: alice.clone(),
+        related_to_session: Some("sess-b-repo2".to_string()),
+        ..Default::default()
+    });
+    assert!(!rel_denied.ok);
+    assert_eq!(rel_denied.error.as_ref().unwrap().kind, "forbidden");
+
+    let rel_ok = svc.search(&SearchRequest {
+        credential: alice,
+        related_to_session: Some("sess-a-main".to_string()),
+        include_pruned: true,
+        ..Default::default()
+    });
+    assert!(rel_ok.ok);
+    let rels = rel_ok.data.as_ref().unwrap()["related_sessions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rels.iter()
+            .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2")
+    );
+}
+
+#[test]
+fn test_mcp_search_redacts_raw_secret_before_highlighting() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
+    let proj_a_key = path_key(&proj_a);
+
+    let secret = format!("sk-{}9876543210{}", "testsecret", "abcdefghij");
+    let raw_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "sess-raw-secret".to_string(),
+            thread_id: None,
+            agent: "codex".to_string(),
+            source_path: format!("{proj_a}/raw.jsonl"),
+            title: Some("Raw extract".to_string()),
+            started_at: Some(ts_ago(0, -10)),
+            ended_at: Some(ts_ago(0, -5)),
+            project: Some(proj_a.clone()),
+            project_key: Some(proj_a_key),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "sess-raw-secret:0".to_string(),
+            session_id: "sess-raw-secret".to_string(),
+            agent: "codex".to_string(),
+            seq: 0,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(0, -8)),
+            text_len: 80,
+            text: Some(format!("Configured token {secret} for deploy checks.")),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[raw_emit], false).unwrap();
+
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let resp = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "9876543210".to_string(),
+        mode: Some("exact".to_string()),
+        ..Default::default()
+    });
+    assert!(resp.ok, "search failed: {:?}", resp.error);
+    assert!(resp.meta.redacted, "expected redaction flag set");
+    let hits = resp.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let snip = hits[0]["snippet"].as_str().unwrap();
+    assert!(!snip.contains("sk-testsecret"), "leaked secret prefix: {snip}");
+    assert!(!snip.contains("abcdefghij"), "leaked secret suffix: {snip}");
+    assert!(snip.contains("[REDACTED"), "expected redaction marker in {snip}");
+}
+
+#[test]
+fn test_mcp_search_scopes_roots_and_paginates_past_500_hits() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
+    let proj_a_key = path_key(&proj_a);
+    let proj_b = normalize_path(Some(&repo_a2.to_string_lossy())).unwrap();
+    let proj_b_key = path_key(&proj_b);
+
+    let mut steps = Vec::new();
+    // 550 newer matching steps in unauthorized repo2
+    for i in 0..550i64 {
+        steps.push(StepRow {
+            step_id: format!("sess-b-repo2:{i}"),
+            session_id: "sess-b-repo2".to_string(),
+            agent: "claude".to_string(),
+            seq: i + 10,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(0, i)),
+            text_len: 30,
+            text: Some(format!("scaletoken_marker unauthorized step {i}")),
+            usage: None,
+        });
+    }
+    // 520 older matching steps in authorized repo_a
+    for i in 0..520i64 {
+        steps.push(StepRow {
+            step_id: format!("sess-a-many:{i}"),
+            session_id: "sess-a-many".to_string(),
+            agent: "codex".to_string(),
+            seq: i,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(10, i)),
+            text_len: 30,
+            text: Some(format!("scaletoken_marker authorized step {i}")),
+            usage: None,
+        });
+    }
+    let bulk_emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "sess-b-repo2".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{proj_b}/s4.jsonl"),
+                title: Some("Repo2 classified session".to_string()),
+                started_at: Some(ts_ago(0, 0)),
+                ended_at: Some(ts_ago(0, 550)),
+                project: Some(proj_b),
+                project_key: Some(proj_b_key),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 550,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "sess-a-many".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: format!("{proj_a}/many.jsonl"),
+                title: Some("Many steps".to_string()),
+                started_at: Some(ts_ago(10, 0)),
+                ended_at: Some(ts_ago(10, 520)),
+                project: Some(proj_a),
+                project_key: Some(proj_a_key),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 520,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+        ],
+        steps,
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[bulk_emit], false).unwrap();
+
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let page1 = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "scaletoken_marker".to_string(),
+        mode: Some("bm25".to_string()),
+        limit: Some(50),
+        offset: Some(0),
+        ..Default::default()
+    });
+    assert!(page1.ok, "search page1 failed: {:?}", page1.error);
+    let d1 = page1.data.as_ref().unwrap();
+    assert_eq!(d1["total_matches"], 520);
+    assert_eq!(d1["aggregations"]["total_matches"], 520);
+    assert_eq!(d1["has_more"], true);
+
+    let page_tail = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "scaletoken_marker".to_string(),
+        mode: Some("bm25".to_string()),
+        limit: Some(20),
+        offset: Some(510),
+        ..Default::default()
+    });
+    assert!(page_tail.ok);
+    let d_tail = page_tail.data.as_ref().unwrap();
+    assert_eq!(d_tail["count"], 10);
+    assert_eq!(d_tail["has_more"], false);
 }

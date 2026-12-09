@@ -2,8 +2,8 @@
 
 use agent_graph_core::adapters::{ALL_AGENTS, default_root, home_dir, parse_agent_file};
 use agent_graph_core::host::{
-    ConfigRootRegistry, FileHistoryQuery, HostContext, LocalDuckDbStore, RegisteredRoot,
-    SessionFilter, Store,
+    ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext, LocalDuckDbStore,
+    LocalHttpEmbedder, NoopEmbedder, RegisteredRoot, SessionFilter, Store,
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
@@ -19,6 +19,10 @@ use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::provenance::{
     ProvenanceConfig, apply_provenance, pull_remote_db_via_rsync, read_source_stats,
     sync_pull_additive,
+};
+use agent_graph_core::search::{
+    RelatedSessionsQuery, SearchQuery, build_or_refresh_search_index, default_search_index_path,
+    find_related_sessions, run_search_eval, search_index,
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
@@ -65,6 +69,14 @@ enum Commands {
     Stats(StatsArgs),
     /// Additively pull sessions from another machine's DuckDB store (never deletes local rows).
     SyncPull(SyncPullArgs),
+    /// Build or refresh the SQLite FTS5 + embedding search sidecar index.
+    Index(IndexArgs),
+    /// Ranked search across sessions, failed tool outputs, skills, and file graph.
+    Search(SearchCliArgs),
+    /// Find sessions related by shared files, project, day, and agent.
+    Related(RelatedArgs),
+    /// Run fixed before/after search quality evaluation against legacy 2 KB ILIKE.
+    SearchEval(SearchEvalArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -262,6 +274,93 @@ struct SessionsJsonArgs {
     limit: usize,
     #[arg(long, default_value = "0")]
     offset: usize,
+}
+
+#[derive(Debug, Args)]
+struct IndexArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    embed: bool,
+    #[arg(long)]
+    embed_url: Option<String>,
+    #[arg(long, default_value = "embeddinggemma")]
+    embed_model: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SearchCliArgs {
+    query: String,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value = "hybrid")]
+    mode: String,
+    #[arg(long)]
+    rank_by: Option<String>,
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    role: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    session_ids: Option<Vec<String>>,
+    #[arg(long)]
+    chain_query: Option<String>,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    include_inferred: bool,
+    #[arg(long)]
+    failed_tools_only: bool,
+    #[arg(long)]
+    case_sensitive: bool,
+    #[arg(long)]
+    include_pruned: bool,
+    #[arg(long)]
+    project_prefix: Option<String>,
+    #[arg(long, default_value = "20")]
+    limit: usize,
+    #[arg(long, default_value = "0")]
+    offset: usize,
+    #[arg(long)]
+    aggregations: bool,
+    #[arg(long)]
+    embed_url: Option<String>,
+    #[arg(long, default_value = "embeddinggemma")]
+    embed_model: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RelatedArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    include_pruned: bool,
+    #[arg(long, default_value = "10")]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SearchEvalArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    live: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1343,6 +1442,200 @@ fn run_sessions_json(args: SessionsJsonArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_cli_embedder(
+    embed: bool,
+    embed_url: Option<String>,
+    embed_model: String,
+) -> anyhow::Result<Box<dyn Embedder>> {
+    let url = embed_url
+        .or_else(|| std::env::var("AGENT_GRAPH_EMBED_URL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| embed.then(|| "http://127.0.0.1:11434/api/embed".to_string()));
+    if let Some(u) = url {
+        Ok(Box::new(LocalHttpEmbedder::new(u, embed_model)?))
+    } else {
+        Ok(Box::new(NoopEmbedder))
+    }
+}
+
+fn run_index(args: IndexArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let index_path = default_search_index_path(&db_path);
+    let embedder = resolve_cli_embedder(args.embed, args.embed_url, args.embed_model)?;
+    let stats = build_or_refresh_search_index(&db_path, &index_path, Some(&*embedder), args.force)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else {
+        println!(
+            "Search index ({}): docs={}, sessions={}, file_links={}, embedded={}, model={}, ms={}",
+            if stats.rebuilt { "rebuilt" } else { "up-to-date" },
+            stats.docs,
+            stats.sessions,
+            stats.file_links,
+            stats.embedded_docs,
+            stats.embedder_model,
+            stats.duration_ms
+        );
+        println!("  path: {}", stats.index_path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let embedder = resolve_cli_embedder(false, args.embed_url, args.embed_model)?;
+
+    let chained_ids = if let Some(ref cq) = args.chain_query {
+        let first = search_index(
+            &db_path,
+            &SearchQuery {
+                query: cq.clone(),
+                mode: "bm25".to_string(),
+                include_pruned: args.include_pruned,
+                include_aggregations: false,
+                limit: 500,
+                ..Default::default()
+            },
+            Some(&*embedder),
+        )?;
+        let mut sids: Vec<String> = first.hits.into_iter().map(|h| h.session_id).collect();
+        sids.sort();
+        sids.dedup();
+        Some(sids)
+    } else {
+        args.session_ids
+    };
+
+    let resp = search_index(
+        &db_path,
+        &SearchQuery {
+            query: args.query,
+            mode: args.mode,
+            rank_by: args.rank_by,
+            project_prefix: args.project_prefix,
+            project_prefixes: None,
+            agent: args.agent,
+            source_id: args.source,
+            role: args.role,
+            session_id: args.session_id,
+            session_ids: chained_ids,
+            file_path: args.file,
+            include_inferred: args.include_inferred,
+            failed_tools_only: args.failed_tools_only,
+            case_sensitive: args.case_sensitive,
+            include_pruned: args.include_pruned,
+            include_aggregations: args.aggregations,
+            limit: args.limit,
+            offset: args.offset,
+        },
+        Some(&*embedder),
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!(
+            "Search '{}' [mode={}->{}, rank={}, total={}, fuzzy={}, sem_fallback={}]",
+            resp.query,
+            resp.mode_requested,
+            resp.mode_applied,
+            resp.rank_by,
+            resp.total_matches,
+            resp.fuzzy_fallback,
+            resp.semantic_fallback
+        );
+        for (i, h) in resp.hits.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} (score={:.3}, matched={:?}) {}",
+                args.offset + i + 1,
+                h.agent,
+                h.step_id,
+                h.score,
+                h.matched_in,
+                h.snippet.as_deref().unwrap_or("")
+            );
+        }
+        if let Some(ref aggs) = resp.aggregations {
+            println!("Aggregations (by_agent={:?}, by_source={:?})", aggs.by_agent, aggs.by_source);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_related(args: RelatedArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let rows = find_related_sessions(
+        &db_path,
+        &RelatedSessionsQuery {
+            session_id: args.session_id,
+            include_pruned: args.include_pruned,
+            limit: args.limit,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("Related sessions ({}):", rows.len());
+        for r in &rows {
+            println!(
+                "  {} [{}] score={:.2} reasons={:?} title={}",
+                r.session_id,
+                r.agent,
+                r.score,
+                r.reasons,
+                r.title.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_cli_search_eval(args: SearchEvalArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let live_db = args.live.then(|| out_dir.join("agentgraph.duckdb"));
+    let report = run_search_eval(live_db.as_deref(), None)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("=== {} ===", report.suite);
+        println!(
+            "  Legacy (2 KB ILIKE): Hit@1={:.1}%, Recall@5={:.1}%, MRR={:.3}, Zero={:.1}%, Median={:.2}ms",
+            report.legacy_baseline.hit_at_1 * 100.0,
+            report.legacy_baseline.recall_at_5 * 100.0,
+            report.legacy_baseline.mrr,
+            report.legacy_baseline.zero_result_rate * 100.0,
+            report.legacy_baseline.median_latency_ms
+        );
+        println!(
+            "  New Engine (THE-1831): Hit@1={:.1}%, Recall@5={:.1}%, MRR={:.3}, Zero={:.1}%, Median={:.2}ms",
+            report.new_engine.hit_at_1 * 100.0,
+            report.new_engine.recall_at_5 * 100.0,
+            report.new_engine.mrr,
+            report.new_engine.zero_result_rate * 100.0,
+            report.new_engine.median_latency_ms
+        );
+        for c in &report.cases {
+            println!(
+                "  - {:26} [{}] legacy={:?} ({:.2}ms) -> new={:?} ({:.2}ms)",
+                c.id,
+                c.category,
+                c.legacy_hit_rank,
+                c.legacy_latency_ms,
+                c.new_hit_rank,
+                c.new_latency_ms
+            );
+        }
+        if let Some(ref ls) = report.live_index_stats {
+            println!(
+                "  Live index: docs={}, sessions={}, file_links={}, rebuilt={}, ms={}",
+                ls.docs, ls.sessions, ls.file_links, ls.rebuilt, ls.duration_ms
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -1362,6 +1655,10 @@ fn main() -> ExitCode {
         Commands::SessionSlice(args) => run_session_slice(args),
         Commands::Stats(args) => run_stats(args),
         Commands::SyncPull(args) => run_sync_pull(args),
+        Commands::Index(args) => run_index(args),
+        Commands::Search(args) => run_cli_search(args),
+        Commands::Related(args) => run_related(args),
+        Commands::SearchEval(args) => run_cli_search_eval(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };

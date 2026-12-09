@@ -611,6 +611,23 @@ pub trait Store: Send + Sync {
     fn analytics(&self, _filter: &AnalyticsFilter) -> anyhow::Result<AnalyticsSummary> {
         bail!("Store::analytics not implemented")
     }
+
+    /// Ranked search (`bm25`, `semantic`, `hybrid`, `exact`) with aggregations, chaining, and file scoping.
+    fn search_advanced(
+        &self,
+        _query: &crate::search::SearchQuery,
+        _embedder: &dyn Embedder,
+    ) -> anyhow::Result<crate::search::SearchResponse> {
+        bail!("Store::search_advanced not implemented")
+    }
+
+    /// Find sessions related to `query.session_id` via shared files, project, day, and agent.
+    fn related_sessions(
+        &self,
+        _query: &crate::search::RelatedSessionsQuery,
+    ) -> anyhow::Result<Vec<crate::search::RelatedSessionRecord>> {
+        bail!("Store::related_sessions not implemented")
+    }
 }
 
 /// Read-only local DuckDB store implementing [`Store`] with parameterized SQL queries.
@@ -1088,6 +1105,21 @@ impl Store for LocalDuckDbStore {
         Ok(out)
     }
 
+    fn search_advanced(
+        &self,
+        query: &crate::search::SearchQuery,
+        embedder: &dyn Embedder,
+    ) -> anyhow::Result<crate::search::SearchResponse> {
+        crate::search::search_index(&self.db_path, query, Some(embedder))
+    }
+
+    fn related_sessions(
+        &self,
+        query: &crate::search::RelatedSessionsQuery,
+    ) -> anyhow::Result<Vec<crate::search::RelatedSessionRecord>> {
+        crate::search::find_related_sessions(&self.db_path, query)
+    }
+
     fn analytics(&self, filter: &AnalyticsFilter) -> anyhow::Result<AnalyticsSummary> {
         let allowed_set: Option<BTreeSet<&str>> = filter
             .session_ids
@@ -1481,6 +1513,283 @@ impl RedactionPolicy for BuiltinRedactionPolicy {
 }
 
 // ---------------------------------------------------------------------------
+// 6. Embedder Port (Noop default + Local Loopback HTTP OpenAI/Ollama client)
+// ---------------------------------------------------------------------------
+
+/// Local or host-provided text embedding provider (`THE-1831`).
+pub trait Embedder: Send + Sync {
+    fn model_id(&self) -> &str;
+    fn dimension(&self) -> usize;
+    fn is_available(&self) -> bool;
+    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>>;
+}
+
+/// Standalone fail-open default when no local embedding runtime is configured.
+#[derive(Debug, Clone, Default)]
+pub struct NoopEmbedder;
+
+impl Embedder for NoopEmbedder {
+    fn model_id(&self) -> &'static str {
+        "none"
+    }
+
+    fn dimension(&self) -> usize {
+        0
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn embed_batch(&self, _texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        Ok(Vec::new())
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct ParsedHttpUrl {
+    host: String,
+    port: u16,
+    path: String,
+    host_header: String,
+}
+
+fn parse_http_url(raw: &str, allow_remote: bool) -> anyhow::Result<ParsedHttpUrl> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .context("LocalHttpEmbedder supports only http:// URLs")?;
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .context("invalid IPv6 host in embedder URL")?;
+        let h = &after_bracket[..close];
+        let port_str = after_bracket[close + 1..].trim_start_matches(':');
+        let p = if port_str.is_empty() {
+            80
+        } else {
+            port_str.parse::<u16>().context("invalid port in embedder URL")?
+        };
+        (format!("[{h}]"), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().context("invalid port in embedder URL")?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        bail!("empty host in embedder URL");
+    }
+    if !allow_remote && !is_loopback_host(&host) {
+        bail!("refusing non-loopback embedder host '{host}' without explicit allow_remote");
+    }
+    let path = if path_part.is_empty() {
+        "/api/embed".to_string()
+    } else {
+        path_part.to_string()
+    };
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        path,
+        host_header: authority.to_string(),
+    })
+}
+
+fn decode_chunked_http(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|rel| pos + rel)
+            .context("malformed chunked HTTP response")?;
+        let size_hex = std::str::from_utf8(&raw[pos..line_end])
+            .context("non-UTF8 chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let sz = usize::from_str_radix(size_hex, 16).context("invalid chunk size")?;
+        pos = line_end + 2;
+        if sz == 0 {
+            break;
+        }
+        if pos + sz > raw.len() {
+            bail!("truncated HTTP chunk body");
+        }
+        out.extend_from_slice(&raw[pos..pos + sz]);
+        pos += sz;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+/// Optional loopback HTTP/1.1 embedder supporting Ollama (`/api/embed`) and OpenAI (`/v1/embeddings`).
+#[derive(Debug, Clone)]
+pub struct LocalHttpEmbedder {
+    pub endpoint: String,
+    pub model: String,
+    pub dim: usize,
+    pub timeout: std::time::Duration,
+    pub allow_remote: bool,
+}
+
+impl LocalHttpEmbedder {
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> anyhow::Result<Self> {
+        let ep = endpoint.into();
+        parse_http_url(&ep, false)?;
+        let m = model.into();
+        Ok(Self {
+            endpoint: ep,
+            model: if m.trim().is_empty() {
+                "embeddinggemma".to_string()
+            } else {
+                m
+            },
+            dim: 0,
+            timeout: std::time::Duration::from_secs(5),
+            allow_remote: false,
+        })
+    }
+
+    #[must_use]
+    pub fn with_allow_remote(mut self, allow: bool) -> Self {
+        self.allow_remote = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+impl Embedder for LocalHttpEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn dimension(&self) -> usize {
+        self.dim
+    }
+
+    fn is_available(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+            && parse_http_url(&self.endpoint, self.allow_remote).is_ok()
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpStream, ToSocketAddrs as _};
+
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed = parse_http_url(&self.endpoint, self.allow_remote)?;
+        let connect_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+        let addr = (connect_host, parsed.port)
+            .to_socket_addrs()?
+            .next()
+            .context("could not resolve embedder address")?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
+            .with_context(|| format!("connecting to embedder {}", self.endpoint))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+
+        let payload = serde_json::json!({
+            "model": self.model,
+            "input": texts,
+        });
+        let body = serde_json::to_vec(&payload)?;
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            parsed.path,
+            parsed.host_header,
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+
+        let mut raw = Vec::new();
+        stream.take(16 * 1024 * 1024).read_to_end(&mut raw)?;
+        let hdr_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .context("malformed HTTP response from embedder")?;
+        let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+        let status_code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if !(200..300).contains(&status_code) {
+            bail!("embedder HTTP status {status_code}");
+        }
+        let body_bytes = if hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            decode_chunked_http(&raw[hdr_end + 4..])?
+        } else {
+            raw[hdr_end + 4..].to_vec()
+        };
+        let val: serde_json::Value = serde_json::from_slice(&body_bytes)
+            .context("parsing JSON response from embedder")?;
+        if let Some(arr) = val.get("embeddings").and_then(|v| v.as_array()) {
+            let out: Vec<Vec<f32>> = arr
+                .iter()
+                .map(|row| {
+                    row.as_array()
+                        .map(|nums| {
+                            nums.iter()
+                                .filter_map(|n| n.as_f64().map(|x| x as f32))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            return Ok(out);
+        }
+        if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
+            let out: Vec<Vec<f32>> = data
+                .iter()
+                .map(|item| {
+                    item.get("embedding")
+                        .and_then(|v| v.as_array())
+                        .map(|nums| {
+                            nums.iter()
+                                .filter_map(|n| n.as_f64().map(|x| x as f32))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            return Ok(out);
+        }
+        bail!("unrecognized embedding JSON response shape")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bundle Context & Signed EvidencePack
 // ---------------------------------------------------------------------------
 
@@ -1490,6 +1799,7 @@ pub struct HostContext {
     pub store: Arc<dyn Store>,
     pub signer: Arc<dyn ProvenanceSigner>,
     pub redactor: Arc<dyn RedactionPolicy>,
+    pub embedder: Arc<dyn Embedder>,
 }
 
 impl HostContext {
@@ -1502,6 +1812,7 @@ impl HostContext {
             store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
             signer: Arc::new(NoopSigner),
             redactor: Arc::new(BuiltinRedactionPolicy),
+            embedder: Arc::new(NoopEmbedder),
         })
     }
 
@@ -1532,6 +1843,12 @@ impl HostContext {
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<dyn RedactionPolicy>) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = embedder;
         self
     }
 }
