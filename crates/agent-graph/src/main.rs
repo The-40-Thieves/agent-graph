@@ -46,6 +46,12 @@ use agent_graph_core::search::{
     RelatedSessionsQuery, SearchQuery, build_or_refresh_search_index, default_search_index_path,
     find_related_sessions, run_search_eval, search_index,
 };
+use agent_graph_core::session_ops::{
+    AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
+    TransferMode, TransferOptions, add_bookmark, build_resume_plan, decrypt_export_file,
+    execute_resume, expand_context, export_session, list_bookmarks, list_session_annotations,
+    remove_bookmark, transfer_session, update_session_annotation,
+};
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
     default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
@@ -127,6 +133,18 @@ enum Commands {
     Anchor(AnchorCliArgs),
     /// Inspect linked commits, per-file diffs, revert status, and agent/human attribution.
     Commits(CommitsCliArgs),
+    /// Resume a session natively in its original agent and directory (or explain if pruned).
+    Resume(ResumeArgs),
+    /// Experimental cross-agent conversation transfer (compact or strict mode).
+    Transfer(TransferArgs),
+    /// Export a session as redacted (optionally encrypted) Markdown or self-contained HTML.
+    Export(ExportArgs),
+    /// Manage rebuild-surviving step/session bookmarks (`annotations.json`).
+    Bookmark(BookmarkArgs),
+    /// Manage durable out-of-index session tags and manual project assignments.
+    Tag(TagArgs),
+    /// Expand redacted context steps, tool calls, and bookmarks around a step.
+    Expand(ExpandArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -644,6 +662,22 @@ struct AnchorCliArgs {
 }
 
 #[derive(Debug, Args)]
+struct ResumeArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    skip_file_check: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct CommitsCliArgs {
     #[arg(long)]
     out: Option<PathBuf>,
@@ -657,6 +691,141 @@ struct CommitsCliArgs {
     diffs: bool,
     #[arg(long, default_value = "30")]
     limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TransferArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long = "to")]
+    target: String,
+    #[arg(long, default_value = "compact")]
+    mode: String,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    output: Option<PathBuf>,
+    #[arg(long, default_value = "full")]
+    redaction: String,
+    #[arg(long)]
+    keep_home_paths: bool,
+    #[arg(long, default_value = "200")]
+    max_steps: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExportArgs {
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value = "markdown")]
+    format: String,
+    #[arg(long)]
+    output: Option<PathBuf>,
+    #[arg(long, default_value = "full")]
+    redaction: String,
+    #[arg(long)]
+    keep_home_paths: bool,
+    #[arg(long)]
+    password: Option<String>,
+    #[arg(long)]
+    decrypt: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BookmarkArgs {
+    #[command(subcommand)]
+    command: BookmarkCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum BookmarkCommands {
+    /// Add a durable bookmark with note & tags.
+    Add {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        step_id: Option<String>,
+        #[arg(long)]
+        seq: Option<i64>,
+        #[arg(long)]
+        note: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List bookmarks filtered by session or tag.
+    List {
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a bookmark by id.
+    Remove {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct TagArgs {
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long = "add")]
+    add_tags: Vec<String>,
+    #[arg(long = "remove")]
+    remove_tags: Vec<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long)]
+    tag: Option<String>,
+    #[arg(long)]
+    list: bool,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExpandArgs {
+    #[arg(long)]
+    session_id: String,
+    #[arg(long)]
+    step_id: Option<String>,
+    #[arg(long)]
+    seq: Option<i64>,
+    #[arg(long, default_value = "5")]
+    before: i64,
+    #[arg(long, default_value = "5")]
+    after: i64,
+    #[arg(long, default_value = "full")]
+    redaction: String,
+    #[arg(long)]
+    keep_home_paths: bool,
+    #[arg(long)]
+    out: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -2644,6 +2813,260 @@ fn run_analytics_cmd(args: AnalyticsCliArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_resume_cmd(args: ResumeArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let opts = ResumeOptions {
+        verify_local_file: !args.skip_file_check,
+        cwd_override: args.cwd,
+    };
+    let plan = build_resume_plan(&db_path, Some(&out_dir), &args.session_id, &opts)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    }
+    if !plan.resumable {
+        if !args.json {
+            eprintln!(
+                "Cannot resume '{}': {}",
+                plan.session_id,
+                plan.pruned_reason.as_deref().unwrap_or("session is not resumable")
+            );
+            if let Some(ref hint) = plan.fallback_hint {
+                eprintln!("Hint: {hint}");
+            }
+        }
+        return Ok(ExitCode::from(2));
+    }
+    if args.dry_run {
+        if !args.json {
+            println!("Resume command: {}", plan.display_command);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let code = execute_resume(&plan)?;
+    Ok(ExitCode::from((code & 0xff) as u8))
+}
+
+fn run_transfer_cmd(args: TransferArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let mode = TransferMode::parse(&args.mode).map_err(|e| anyhow::anyhow!(e))?;
+    let red_mode = RedactionMode::parse(&args.redaction).map_err(|e| anyhow::anyhow!(e))?;
+    let opts = TransferOptions {
+        target_agent: args.target,
+        mode,
+        dry_run: args.dry_run,
+        redact_secrets: red_mode == RedactionMode::Full,
+        redact_home_paths: !args.keep_home_paths,
+        output_path: args.output,
+        max_steps: args.max_steps,
+    };
+    let res = transfer_session(&db_path, &out_dir, &args.session_id, &opts)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "Transfer [{}] {} -> {} (dry_run={}, steps={}, tool_notes={}) => {}",
+            res.mode.as_str(),
+            res.source_agent,
+            res.target_agent,
+            res.dry_run,
+            res.steps_included,
+            res.tool_notes_included,
+            res.transcript_path
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_export_cmd(args: ExportArgs) -> anyhow::Result<ExitCode> {
+    if let Some(enc_path) = args.decrypt {
+        let pwd = args
+            .password
+            .context("--password is required with --decrypt")?;
+        let plaintext = decrypt_export_file(&enc_path, &pwd)?;
+        if let Some(out_file) = args.output {
+            if let Some(parent) = out_file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out_file, plaintext)?;
+            println!("Decrypted {} -> {}", enc_path.display(), out_file.display());
+        } else {
+            print!("{plaintext}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let session_id = args
+        .session_id
+        .context("--session-id is required unless --decrypt is passed")?;
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let format = ExportFormat::parse(&args.format).map_err(|e| anyhow::anyhow!(e))?;
+    let red_mode = RedactionMode::parse(&args.redaction).map_err(|e| anyhow::anyhow!(e))?;
+    let opts = ExportOptions {
+        format,
+        redact_secrets: red_mode == RedactionMode::Full,
+        redact_home_paths: !args.keep_home_paths,
+        password: args.password,
+        output_path: args.output,
+    };
+    let res = export_session(&db_path, &out_dir, &session_id, &opts)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "Exported {} ({}, encrypted={}, steps={}, bookmarks={}) => {}",
+            res.session_id,
+            res.format.as_str(),
+            res.encrypted,
+            res.steps_exported,
+            res.bookmarks_included,
+            res.output_path
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_bookmark_cmd(args: BookmarkArgs) -> anyhow::Result<ExitCode> {
+    match args.command {
+        BookmarkCommands::Add {
+            session_id,
+            step_id,
+            seq,
+            note,
+            tags,
+            out,
+            json,
+        } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let entry = add_bookmark(
+                &out_dir,
+                AddBookmarkRequest {
+                    session_id,
+                    step_id,
+                    seq,
+                    note,
+                    tags,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("Bookmark {} saved for {}: {}", entry.id, entry.session_id, entry.note);
+            }
+        }
+        BookmarkCommands::List {
+            session_id,
+            tag,
+            out,
+            json,
+        } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let rows = list_bookmarks(&out_dir, session_id.as_deref(), tag.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("No bookmarks found.");
+            } else {
+                for b in rows {
+                    println!(
+                        "{} sess={} seq={:?} tags={:?} — {}",
+                        b.id, b.session_id, b.seq, b.tags, b.note
+                    );
+                }
+            }
+        }
+        BookmarkCommands::Remove { id, out } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let removed = remove_bookmark(&out_dir, &id)?;
+            println!("Bookmark {id} removed={removed}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_tag_cmd(args: TagArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    if args.list || args.session_id.is_none() {
+        let rows = list_session_annotations(&out_dir, args.tag.as_deref(), args.project.as_deref())?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            for r in rows {
+                println!(
+                    "{} project={} tags={:?} note={}",
+                    r.session_id,
+                    r.manual_project.as_deref().unwrap_or("-"),
+                    r.tags,
+                    r.note.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let sid = args.session_id.context("--session-id is required")?;
+    let updated = update_session_annotation(
+        &out_dir,
+        &sid,
+        &args.add_tags,
+        &args.remove_tags,
+        args.project.as_deref().map(Some),
+        args.note.as_deref().map(Some),
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else {
+        println!(
+            "Updated {}: project={} tags={:?}",
+            updated.session_id,
+            updated.manual_project.as_deref().unwrap_or("-"),
+            updated.tags
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_expand_cmd(args: ExpandArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let red_mode = RedactionMode::parse(&args.redaction).map_err(|e| anyhow::anyhow!(e))?;
+    let res = expand_context(
+        &db_path,
+        &out_dir,
+        &args.session_id,
+        &ExpandContextOptions {
+            step_id: args.step_id,
+            seq: args.seq,
+            before: args.before,
+            after: args.after,
+            redact_secrets: red_mode == RedactionMode::Full,
+            redact_home_paths: !args.keep_home_paths,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "Expanded {} [{}..={}] (anchor={}, steps={}, bookmarks={}):",
+            res.session_id,
+            res.start_seq,
+            res.end_seq,
+            res.anchor_seq,
+            res.steps.len(),
+            res.bookmarks.len()
+        );
+        for st in &res.steps {
+            let preview = st
+                .text
+                .as_deref()
+                .map(|t| agent_graph_core::model::take_chars(t, 140).replace('\n', " "))
+                .unwrap_or_default();
+            println!("  [{}] {}/{}: {}", st.seq, st.role, st.kind, preview);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_digest_cmd(args: DigestCliArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -2865,6 +3288,12 @@ fn main() -> ExitCode {
         Commands::Pricing(args) => run_pricing_cmd(args),
         Commands::Anchor(args) => run_anchor_cmd(args),
         Commands::Commits(args) => run_commits_cmd(args),
+        Commands::Resume(args) => run_resume_cmd(args),
+        Commands::Transfer(args) => run_transfer_cmd(args),
+        Commands::Export(args) => run_export_cmd(args),
+        Commands::Bookmark(args) => run_bookmark_cmd(args),
+        Commands::Tag(args) => run_tag_cmd(args),
+        Commands::Expand(args) => run_expand_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };

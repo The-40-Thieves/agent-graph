@@ -1,0 +1,435 @@
+use agent_graph_core::adapters::{AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_GROK};
+use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
+use agent_graph_core::paths::path_key;
+use agent_graph_core::session_ops::{
+    AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
+    TransferMode, TransferOptions, add_bookmark, build_resume_plan, decrypt_export_envelope,
+    decrypt_export_file, expand_context, export_session, list_bookmarks, list_session_annotations,
+    remove_bookmark, transfer_session, update_session_annotation,
+};
+use agent_graph_core::store::load_full;
+use chrono::{NaiveDate, Utc};
+use tempfile::tempdir;
+
+fn dynamic_bearer_secret(tag: &str) -> String {
+    let prefix = ["tok", "_", "demo"].concat();
+    ["Bearer ", &prefix, "_", tag, "_0123456789abcdefghijklm"].concat()
+}
+
+fn build_fixture_emit(
+    proj_dir: &str,
+    claude_file: &str,
+    codex_file: &str,
+    grok_file: &str,
+    ag_file: &str,
+    secret: &str,
+) -> Emit {
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "sess-claude-1".to_string(),
+                thread_id: None,
+                agent: AGENT_CLAUDE.to_string(),
+                source_path: claude_file.to_string(),
+                title: Some("Claude ops test".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: Some(proj_dir.to_string()),
+                project_key: Some(path_key(proj_dir)),
+                git_branch: Some("main".to_string()),
+                model: Some("claude-sonnet-4-5".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 3,
+                n_tool_calls: 1,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "rollout-2026-12-08-cx".to_string(),
+                thread_id: Some("019c1234-codex-uuid".to_string()),
+                agent: AGENT_CODEX.to_string(),
+                source_path: codex_file.to_string(),
+                title: Some("Codex resume test".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: Some(proj_dir.to_string()),
+                project_key: Some(path_key(proj_dir)),
+                git_branch: None,
+                model: Some("gpt-5-codex".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "grok-sess-42".to_string(),
+                thread_id: None,
+                agent: AGENT_GROK.to_string(),
+                source_path: grok_file.to_string(),
+                title: Some("Grok resume test".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: Some(proj_dir.to_string()),
+                project_key: Some(path_key(proj_dir)),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "ag-brain-99".to_string(),
+                thread_id: None,
+                agent: AGENT_ANTIGRAVITY.to_string(),
+                source_path: ag_file.to_string(),
+                title: Some("Antigravity pruned test".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: Some(proj_dir.to_string()),
+                project_key: Some(path_key(proj_dir)),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: true,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: None,
+            },
+        ],
+        steps: vec![
+            StepRow {
+                step_id: "st-0".to_string(),
+                session_id: "sess-claude-1".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "user".to_string(),
+                kind: "message".to_string(),
+                ts: Some(ts),
+                text_len: 40,
+                text: Some(format!("Check C:\\Users\\alice\\secret.txt with {secret}")),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-1".to_string(),
+                session_id: "sess-claude-1".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 1,
+                prev_step_id: Some("st-0".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "reasoning".to_string(),
+                ts: Some(ts),
+                text_len: 18,
+                text: Some("Inspecting config.".to_string()),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-2".to_string(),
+                session_id: "sess-claude-1".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 2,
+                prev_step_id: Some("st-1".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(ts),
+                text_len: 20,
+                text: Some("Updated /home/bob/app.rs safely.".to_string()),
+                usage: None,
+            },
+        ],
+        tool_calls: vec![ToolCallRow {
+            call_id: "tc-1".to_string(),
+            native_call_id: None,
+            step_id: "st-2".to_string(),
+            session_id: "sess-claude-1".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            tool_class: "bash".to_string(),
+            raw_tool: "Bash".to_string(),
+            ts: Some(ts),
+            ok: Some(true),
+            nested: false,
+            arg_digest: None,
+            arg_preview: Some(format!("curl -H '{secret}' https://example.com")),
+        }],
+        file_touches: vec![FileTouchRow {
+            call_id: Some("tc-1".to_string()),
+            step_id: Some("st-2".to_string()),
+            session_id: "sess-claude-1".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            path: "/home/bob/app.rs".to_string(),
+            path_key: "/home/bob/app.rs".to_string(),
+            op: "edit".to_string(),
+            collection_method: "tool_arg".to_string(),
+            fidelity: "observed".to_string(),
+            ts: Some(ts),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn resume_plans_cover_all_four_harnesses_and_reject_pruned_sessions() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let claude_f = tmp.path().join("cl.jsonl");
+    let codex_f = tmp.path().join("cx.jsonl");
+    let grok_f = tmp.path().join("gr.jsonl");
+    let ag_f = tmp.path().join("ag.json");
+    for f in [&claude_f, &codex_f, &grok_f] {
+        std::fs::write(f, "{}\n").unwrap();
+    }
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let emit = build_fixture_emit(
+        &proj_dir.display().to_string(),
+        &claude_f.display().to_string(),
+        &codex_f.display().to_string(),
+        &grok_f.display().to_string(),
+        &ag_f.display().to_string(),
+        &dynamic_bearer_secret("res"),
+    );
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let opts = ResumeOptions::default();
+    let p_cl = build_resume_plan(&db_path, Some(&out_dir), "sess-claude-1", &opts).unwrap();
+    assert!(p_cl.resumable);
+    assert_eq!(p_cl.program, "claude");
+    assert_eq!(p_cl.args, vec!["--resume", "sess-claude-1"]);
+
+    let p_cx = build_resume_plan(&db_path, Some(&out_dir), "rollout-2026", &opts).unwrap();
+    assert!(p_cx.resumable);
+    assert_eq!(p_cx.program, "codex");
+    assert_eq!(p_cx.args, vec!["resume", "019c1234-codex-uuid"]);
+
+    let p_gr = build_resume_plan(&db_path, Some(&out_dir), "grok-sess-42", &opts).unwrap();
+    assert!(p_gr.resumable);
+    assert_eq!(p_gr.program, "grok");
+    assert_eq!(p_gr.args, vec!["--resume", "grok-sess-42"]);
+
+    let p_ag = build_resume_plan(&db_path, Some(&out_dir), "ag-brain-99", &opts).unwrap();
+    assert!(!p_ag.resumable);
+    assert_eq!(p_ag.program, "agy");
+    assert_eq!(p_ag.args, vec!["--conversation", "ag-brain-99"]);
+    assert!(p_ag.pruned_reason.unwrap().contains("source_pruned=true"));
+}
+
+#[test]
+fn transfer_compact_vs_strict_and_dry_run_redact_secrets_and_homes() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let secret = dynamic_bearer_secret("xfer");
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let emit = build_fixture_emit(
+        &proj_dir.display().to_string(),
+        "/tmp/cl.jsonl",
+        "/tmp/cx.jsonl",
+        "/tmp/gr.jsonl",
+        "/tmp/ag.json",
+        &secret,
+    );
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let compact = transfer_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &TransferOptions {
+            target_agent: AGENT_CODEX.to_string(),
+            mode: TransferMode::Compact,
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(compact.tool_notes_included, 0);
+    let compact_md = std::fs::read_to_string(&compact.transcript_path).unwrap();
+    assert!(!compact_md.contains(&secret));
+    assert!(!compact_md.contains("alice"));
+    assert!(!compact_md.contains("bob"));
+    assert!(compact_md.contains("[REDACTED:bearer]"));
+    assert!(compact_md.contains("~\\secret.txt"));
+    assert!(!compact_md.contains("[tool:Bash"));
+
+    let strict = transfer_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &TransferOptions {
+            target_agent: AGENT_CODEX.to_string(),
+            mode: TransferMode::Strict,
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(strict.tool_notes_included, 1);
+    let strict_md = std::fs::read_to_string(&strict.transcript_path).unwrap();
+    assert!(strict_md.contains("[tool:Bash class=bash status=ok]"));
+    assert!(strict_md.contains("[file:edit ~/app.rs (observed)]"));
+    assert!(!strict_md.contains(&secret));
+}
+
+#[test]
+fn export_markdown_html_redaction_and_aes_gcm_roundtrip_plus_durable_annotations() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let secret = dynamic_bearer_secret("exp");
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let emit = build_fixture_emit(
+        &proj_dir.display().to_string(),
+        "/tmp/cl.jsonl",
+        "/tmp/cx.jsonl",
+        "/tmp/gr.jsonl",
+        "/tmp/ag.json",
+        &secret,
+    );
+    load_full(&db_path, std::slice::from_ref(&emit), false).unwrap();
+
+    // Create durable bookmark, tag & manual project in annotations.json
+    let bm = add_bookmark(
+        &out_dir,
+        AddBookmarkRequest {
+            session_id: "sess-claude-1".to_string(),
+            step_id: Some("st-2".to_string()),
+            seq: Some(2),
+            note: "verify secret redaction".to_string(),
+            tags: vec!["security".to_string()],
+        },
+    )
+    .unwrap();
+    update_session_annotation(
+        &out_dir,
+        "sess-claude-1",
+        &["release".to_string(), "v1".to_string()],
+        &[],
+        Some(Some("/custom/manual-project")),
+        Some(Some("pinned session")),
+    )
+    .unwrap();
+
+    // Simulate a destructive full DuckDB rebuild; annotations must survive!
+    std::fs::remove_file(&db_path).unwrap();
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let bms = list_bookmarks(&out_dir, Some("sess-claude-1"), Some("security")).unwrap();
+    assert_eq!(bms.len(), 1);
+    assert_eq!(bms[0].id, bm.id);
+    let anns = list_session_annotations(&out_dir, Some("release"), Some("manual-project")).unwrap();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].tags, vec!["release", "v1"]);
+
+    // Plain HTML export (redacted + self-contained + includes bookmark & manual project)
+    let html_res = export_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExportOptions {
+            format: ExportFormat::Html,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let html = std::fs::read_to_string(&html_res.output_path).unwrap();
+    assert!(!html.contains(&secret));
+    assert!(html.contains("[REDACTED:bearer]"));
+    assert!(html.contains("~/app.rs"));
+    assert!(html.contains("/custom/manual-project"));
+    assert!(html.contains("verify secret redaction"));
+    assert!(!html.contains("https://cdn"));
+
+    // Encrypted Markdown + Encrypted HTML exports & decryption verification
+    let pwd = ["correct-", "horse-", &Utc::now().timestamp().to_string()].concat();
+    let enc_md_path = tmp.path().join("enc.md.json");
+    export_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExportOptions {
+            format: ExportFormat::Markdown,
+            password: Some(pwd.clone()),
+            output_path: Some(enc_md_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw_enc_md = std::fs::read_to_string(&enc_md_path).unwrap();
+    assert!(!raw_enc_md.contains("Updated ~/app.rs"));
+    assert!(decrypt_export_envelope(&raw_enc_md, "wrong-pwd").is_err());
+    let plain_md = decrypt_export_file(&enc_md_path, &pwd).unwrap();
+    assert!(plain_md.contains("Updated ~/app.rs safely."));
+    assert!(!plain_md.contains(&secret));
+
+    let enc_html_path = tmp.path().join("enc.html");
+    export_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExportOptions {
+            format: ExportFormat::Html,
+            password: Some(pwd.clone()),
+            output_path: Some(enc_html_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plain_html = decrypt_export_file(&enc_html_path, &pwd).unwrap();
+    assert!(plain_html.contains("<!doctype html>"));
+    assert!(!plain_html.contains(&secret));
+
+    // Expand context around seq=1 with before=0, after=1
+    let exp = expand_context(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExpandContextOptions {
+            step_id: None,
+            seq: Some(1),
+            before: 0,
+            after: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exp.steps.len(), 2);
+    assert_eq!(exp.bookmarks.len(), 1);
+    assert!(remove_bookmark(&out_dir, &bm.id).unwrap());
+}
