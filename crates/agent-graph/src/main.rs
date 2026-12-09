@@ -1,6 +1,10 @@
 //! CLI driver for agent-graph: extraction, incremental refresh, v1->v2 migration, and reporting.
 
 use agent_graph_core::adapters::{ALL_AGENTS, default_root, home_dir, parse_agent_file};
+use agent_graph_core::analytics::{
+    AnalyticsQuery, PRICING_DISCLAIMER, backfill_step_costs, query_full_analytics,
+    refresh_pricing_catalog, render_weekly_digest_markdown,
+};
 use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext,
     LocalDuckDbStore, LocalHttpEmbedder, NoopEmbedder, NoopRedactionPolicy, RegisteredRoot,
@@ -109,6 +113,12 @@ enum Commands {
     Lessons(LessonsArgs),
     /// Build a read-only pre-task brief (instructions, memories, sessions, and lessons).
     Brief(BriefArgs),
+    /// Token, list-price cost, cache ratio, efficiency scorecard, skill/MCP usage, heatmap & incident analytics.
+    Analytics(AnalyticsCliArgs),
+    /// Generate a weekly vault-ready Markdown analytics digest.
+    Digest(DigestCliArgs),
+    /// Manage layered list-price catalog cache & backfill historical step costs.
+    Pricing(PricingCliArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -547,6 +557,66 @@ struct BriefArgs {
     file: Option<PathBuf>,
     #[arg(long)]
     task: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AnalyticsCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    days: Option<u32>,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    source_id: Option<String>,
+    #[arg(long)]
+    project_prefix: Option<String>,
+    #[arg(long)]
+    include_pruned: bool,
+    #[arg(long, default_value = "20")]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DigestCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value = "7")]
+    days: u32,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    source_id: Option<String>,
+    #[arg(long)]
+    out_file: Option<PathBuf>,
+    #[arg(long)]
+    include_pruned: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PricingCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    refresh: bool,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    backfill: bool,
     #[arg(long)]
     json: bool,
 }
@@ -2450,6 +2520,176 @@ fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn since_from_days(days: u32) -> String {
+    (Utc::now() - chrono::Duration::days(i64::from(days)))
+        .naive_utc()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn run_analytics_cmd(args: AnalyticsCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let since = args.since.or_else(|| args.days.map(since_from_days));
+    let report = query_full_analytics(
+        &db_path,
+        &AnalyticsQuery {
+            project_prefix: args.project_prefix,
+            agent: args.agent,
+            source_id: args.source_id,
+            since,
+            until: args.until,
+            include_pruned: args.include_pruned,
+            session_ids: None,
+            incident_limit: args.limit,
+            skill_limit: args.limit,
+            mcp_limit: args.limit,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!("Note: {}", report.pricing_note);
+    println!(
+        "Totals: sessions={}, steps={}, tool_calls={}, tokens=(in={}, out={}, cw={}, cr={})",
+        report.total_sessions,
+        report.total_steps,
+        report.total_tool_calls,
+        report.tokens.input_tokens,
+        report.tokens.output_tokens,
+        report.tokens.cache_write_tokens,
+        report.tokens.cache_read_tokens
+    );
+    println!(
+        "List-price est.: ${:.4} (priced_steps={}, local_zero_rated={}, unpriced_steps={}, unpriced_tokens={})",
+        report.cost_summary.estimated_cost_usd,
+        report.cost_summary.priced_steps,
+        report.cost_summary.local_zero_rated_steps,
+        report.cost_summary.unpriced_steps,
+        report.cost_summary.unpriced_tokens
+    );
+    println!("Cache-hit ratio (overall): {}", report.cache_hit.overall.format_pct());
+    println!("\nPer-agent scorecard:");
+    for row in &report.scorecard {
+        println!(
+            "  {:14} sess={:<4} turns={:<5} cost={:<14} tok/resp={:<10} cache={:<10} err={:<10} interrupts={:<8} subagent={}",
+            row.agent,
+            row.sessions,
+            row.assistant_turns,
+            row.list_price_cost_usd.format_usd(),
+            row.tokens_per_response.format_f1(),
+            row.cache_hit_ratio.format_pct(),
+            row.tool_error_rate.format_pct(),
+            row.interrupts.format_int(),
+            row.subagent_usage_rate.format_pct(),
+        );
+    }
+    if !report.mcp_usage.is_empty() {
+        println!("\nTop MCP usage:");
+        for m in report.mcp_usage.iter().take(10) {
+            println!("  [{}] {}::{} calls={} err={}", m.agent, m.server, m.tool, m.calls, m.errors);
+        }
+    }
+    if !report.incidents.is_empty() {
+        println!("\nRecurring failure categories (bounded metadata):");
+        for inc in report.incidents.iter().take(10) {
+            println!(
+                "  {} tool={} occ={} sess={} agents={:?}",
+                inc.category, inc.raw_tool, inc.occurrences, inc.affected_sessions, inc.agents
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_digest_cmd(args: DigestCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let since = args.since.or_else(|| Some(since_from_days(args.days)));
+    let report = query_full_analytics(
+        &db_path,
+        &AnalyticsQuery {
+            project_prefix: None,
+            agent: args.agent,
+            source_id: args.source_id,
+            since,
+            until: args.until,
+            include_pruned: args.include_pruned,
+            session_ids: None,
+            incident_limit: 20,
+            skill_limit: 15,
+            mcp_limit: 20,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let md = render_weekly_digest_markdown(&report, args.days);
+    if let Some(ref out_file) = args.out_file {
+        if let Some(parent) = out_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = out_file.with_extension("md.tmp");
+        std::fs::write(&tmp, &md)?;
+        if out_file.exists() {
+            let _ = std::fs::remove_file(out_file);
+        }
+        std::fs::rename(&tmp, out_file)?;
+        println!(
+            "Wrote {}-day analytics digest ({} bytes) -> {}",
+            args.days,
+            md.len(),
+            out_file.display()
+        );
+    } else {
+        print!("{md}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_pricing_cmd(args: PricingCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let refresh_res = if args.refresh || args.force {
+        Some(refresh_pricing_catalog(&out_dir, args.force)?)
+    } else {
+        None
+    };
+    let backfill_res = if args.backfill {
+        Some(backfill_step_costs(&db_path, Some(&out_dir))?)
+    } else {
+        None
+    };
+
+    let report = if args.json {
+        serde_json::json!({
+            "disclaimer": PRICING_DISCLAIMER,
+            "refresh": refresh_res,
+            "backfill": backfill_res,
+        })
+    } else {
+        println!("Note: {PRICING_DISCLAIMER}");
+        if let Some(ref rr) = refresh_res {
+            println!(
+                "Pricing catalog: refreshed={}, models={}, path={} ({})",
+                rr.refreshed, rr.model_count, rr.cache_path, rr.detail
+            );
+        }
+        if let Some(ref bf) = backfill_res {
+            println!(
+                "Backfill: updated_steps={}, still_unpriced={}",
+                bf.updated_steps, bf.still_unpriced_steps
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -2481,6 +2721,9 @@ fn main() -> ExitCode {
         Commands::Memories(args) => run_memories_cmd(args),
         Commands::Lessons(args) => run_lessons_cmd(args),
         Commands::Brief(args) => run_brief_cmd(args),
+        Commands::Analytics(args) => run_analytics_cmd(args),
+        Commands::Digest(args) => run_digest_cmd(args),
+        Commands::Pricing(args) => run_pricing_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };

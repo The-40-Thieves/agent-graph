@@ -556,9 +556,15 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
     }
 
     let tok_expr = if step_cols.contains("input_tokens") {
-        "input_tokens, output_tokens, cache_write_tokens, cache_read_tokens"
+        let cost_cols = if step_cols.contains("cost_usd") && step_cols.contains("cost_source") {
+            "cost_usd, cost_source"
+        } else {
+            "NULL::DOUBLE, NULL::VARCHAR"
+        };
+        format!("input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, {cost_cols}")
     } else {
-        "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT"
+        "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::DOUBLE, NULL::VARCHAR"
+            .to_string()
     };
     let step_sql = format!(
         "SELECT step_id, session_id, agent, seq, prev_step_id, native_id, \
@@ -574,12 +580,25 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
             let out_t: Option<i64> = r.get(13)?;
             let cw_t: Option<i64> = r.get(14)?;
             let cr_t: Option<i64> = r.get(15)?;
-            let usage = if in_t.is_some() || out_t.is_some() || cw_t.is_some() || cr_t.is_some() {
+            let cost_usd: Option<f64> = r.get(16)?;
+            let cost_src_str: Option<String> = r.get(17)?;
+            let cost_source = cost_src_str
+                .as_deref()
+                .and_then(crate::model::CostSource::parse);
+            let usage = if in_t.is_some()
+                || out_t.is_some()
+                || cw_t.is_some()
+                || cr_t.is_some()
+                || cost_usd.is_some()
+                || cost_source.is_some()
+            {
                 Some(TokenUsage {
                     input_tokens: in_t,
                     output_tokens: out_t,
                     cache_write_tokens: cw_t,
                     cache_read_tokens: cr_t,
+                    cost_usd,
+                    cost_source,
                 })
             } else {
                 None

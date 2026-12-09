@@ -149,6 +149,8 @@ fn extract_grok_usage(val: Option<&Value>) -> Option<TokenUsage> {
             output_tokens: output,
             cache_write_tokens: cache_write,
             cache_read_tokens: cache_read,
+            cost_usd: None,
+            cost_source: None,
         })
     }
 }

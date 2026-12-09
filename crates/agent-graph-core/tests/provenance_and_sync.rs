@@ -197,6 +197,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                     output_tokens: Some(40),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
             StepRow {
@@ -312,6 +313,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                     output_tokens: Some(80),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
             StepRow {

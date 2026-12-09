@@ -1,14 +1,15 @@
 //! DuckDB 2.0 storage layer: schema definitions, bulk/incremental Appender loads,
 //! key-uniqueness invariants, in-place v1 -> v2 migration, and summary reporting.
 
+use crate::analytics::{PricingCatalog, ensure_step_cost_columns};
 use crate::manifest::schema_fingerprint;
-use crate::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
+use crate::model::{CostSource, Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use anyhow::{Context, bail};
 use chrono::NaiveDateTime;
 use duckdb::types::{TimeUnit, Value as DuckValue};
 use duckdb::{AccessMode, Config, Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const TABLES: [&str; 4] = ["sessions", "steps", "tool_calls", "file_touches"];
@@ -50,6 +51,13 @@ fn opt_str_value(s: Option<&str>) -> DuckValue {
 fn opt_i64_value(v: Option<i64>) -> DuckValue {
     match v {
         Some(n) => DuckValue::BigInt(n),
+        None => DuckValue::Null,
+    }
+}
+
+fn opt_f64_value(v: Option<f64>) -> DuckValue {
+    match v {
+        Some(n) => DuckValue::Double(n),
         None => DuckValue::Null,
     }
 }
@@ -108,6 +116,8 @@ pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'stat
         steps.insert("output_tokens", "BIGINT");
         steps.insert("cache_write_tokens", "BIGINT");
         steps.insert("cache_read_tokens", "BIGINT");
+        steps.insert("cost_usd", "DOUBLE");
+        steps.insert("cost_source", "VARCHAR");
     }
 
     let tool_calls = BTreeMap::from([
@@ -161,7 +171,7 @@ fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
     let steps_extra = if schema_v1 {
         ""
     } else {
-        ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT"
+        ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT,\n            cost_usd DOUBLE,\n            cost_source VARCHAR"
     };
 
     let sql = format!(
@@ -386,11 +396,28 @@ fn append_session_row(
     Ok(())
 }
 
-fn append_steps(con: &Connection, emits: &[Emit], schema_v1: bool) -> anyhow::Result<()> {
+fn append_steps(
+    con: &Connection,
+    emits: &[Emit],
+    schema_v1: bool,
+    catalog: &PricingCatalog,
+    extra_models: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let mut sess_models: HashMap<&str, Option<&str>> = HashMap::new();
+    for emit in emits {
+        for s in &emit.sessions {
+            sess_models.insert(s.session_id.as_str(), s.model.as_deref());
+        }
+    }
     let mut app = con.appender("steps")?;
     for emit in emits {
         for r in &emit.steps {
-            append_step_row(&mut app, r, schema_v1)?;
+            let model = sess_models
+                .get(r.session_id.as_str())
+                .copied()
+                .flatten()
+                .or_else(|| extra_models.get(&r.session_id).map(String::as_str));
+            append_step_row(&mut app, r, schema_v1, catalog, model)?;
         }
     }
     app.flush()?;
@@ -401,6 +428,8 @@ fn append_step_row(
     app: &mut duckdb::Appender<'_>,
     r: &StepRow,
     schema_v1: bool,
+    catalog: &PricingCatalog,
+    session_model: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut vals = vec![
         DuckValue::Text(r.step_id.clone()),
@@ -418,10 +447,18 @@ fn append_step_row(
     ];
     if !schema_v1 {
         let u = r.usage.unwrap_or_default();
+        let (cost_usd, cost_source) = if u.cost_source.is_some() {
+            (u.cost_usd, u.cost_source)
+        } else {
+            let res = catalog.resolve_cost(session_model, &r.agent, &u);
+            (res.cost_usd, res.cost_source)
+        };
         vals.push(opt_i64_value(u.input_tokens));
         vals.push(opt_i64_value(u.output_tokens));
         vals.push(opt_i64_value(u.cache_write_tokens));
         vals.push(opt_i64_value(u.cache_read_tokens));
+        vals.push(opt_f64_value(cost_usd));
+        vals.push(opt_str_value(cost_source.map(CostSource::as_str)));
     }
     app.append_row(duckdb::appender_params_from_iter(vals))?;
     Ok(())
@@ -653,6 +690,8 @@ pub struct FullStreamLoader {
     staging_path: PathBuf,
     con: Option<Connection>,
     schema_v1: bool,
+    pricing_catalog: PricingCatalog,
+    extra_models: HashMap<String, String>,
     finished: bool,
 }
 
@@ -676,11 +715,14 @@ impl FullStreamLoader {
         let con = Connection::open(&staging_path)?;
         create_tables(&con, schema_v1)?;
         con.execute_batch("BEGIN TRANSACTION")?;
+        let pricing_catalog = PricingCatalog::load_for_out_dir(Some(parent));
         Ok(Self {
             db_path: db_path.to_path_buf(),
             staging_path,
             con: Some(con),
             schema_v1,
+            pricing_catalog,
+            extra_models: HashMap::new(),
             finished: false,
         })
     }
@@ -690,9 +732,26 @@ impl FullStreamLoader {
         if emits.is_empty() {
             return Ok(());
         }
+        for emit in emits {
+            for s in &emit.sessions {
+                if let Some(ref m) = s.model
+                    && !m.trim().is_empty()
+                {
+                    self.extra_models.insert(s.session_id.clone(), m.clone());
+                } else {
+                    self.extra_models.remove(&s.session_id);
+                }
+            }
+        }
         let con = self.con.as_ref().context("staging connection already closed")?;
         append_sessions(con, emits, self.schema_v1, !self.schema_v1)?;
-        append_steps(con, emits, self.schema_v1)?;
+        append_steps(
+            con,
+            emits,
+            self.schema_v1,
+            &self.pricing_catalog,
+            &self.extra_models,
+        )?;
         append_tool_calls(con, emits)?;
         append_file_touches(con, emits)?;
         Ok(())
@@ -742,6 +801,8 @@ pub struct IncrementalStreamLoader {
     con: Option<Connection>,
     schema_v1: bool,
     has_provenance: bool,
+    pricing_catalog: PricingCatalog,
+    extra_models: HashMap<String, String>,
     finished: bool,
 }
 
@@ -752,13 +813,28 @@ impl IncrementalStreamLoader {
         let has_provenance = if schema_v1 {
             false
         } else {
+            ensure_step_cost_columns(&con)?;
             con_has_provenance(&con)?
         };
+        let mut extra_models = HashMap::new();
+        if let Ok(mut stmt) =
+            con.prepare("SELECT session_id, model FROM sessions WHERE model IS NOT NULL")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(sid), Ok(m)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                    extra_models.insert(sid, m);
+                }
+            }
+        }
         con.execute_batch("BEGIN TRANSACTION")?;
+        let pricing_catalog = PricingCatalog::load_for_out_dir(db_path.parent());
         Ok(Self {
             con: Some(con),
             schema_v1,
             has_provenance,
+            pricing_catalog,
+            extra_models,
             finished: false,
         })
     }
@@ -772,11 +848,31 @@ impl IncrementalStreamLoader {
         if emits.is_empty() && stale_sessions.is_empty() {
             return Ok(());
         }
+        for sid in stale_sessions {
+            self.extra_models.remove(sid);
+        }
+        for emit in emits {
+            for s in &emit.sessions {
+                if let Some(ref m) = s.model
+                    && !m.trim().is_empty()
+                {
+                    self.extra_models.insert(s.session_id.clone(), m.clone());
+                } else {
+                    self.extra_models.remove(&s.session_id);
+                }
+            }
+        }
         let con = self.con.as_ref().context("incremental connection closed")?;
         delete_stale_sessions(con, stale_sessions)?;
         if !emits.is_empty() {
             append_sessions(con, emits, self.schema_v1, self.has_provenance)?;
-            append_steps(con, emits, self.schema_v1)?;
+            append_steps(
+                con,
+                emits,
+                self.schema_v1,
+                &self.pricing_catalog,
+                &self.extra_models,
+            )?;
             append_tool_calls(con, emits)?;
             append_file_touches(con, emits)?;
         }
@@ -939,14 +1035,16 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
             source_kind = coalesce(source_kind, 'local'), \
             workspace_original = coalesce(workspace_original, project)",
     )?;
-    for col in [
-        "input_tokens",
-        "output_tokens",
-        "cache_write_tokens",
-        "cache_read_tokens",
+    for (col, ty) in [
+        ("input_tokens", "BIGINT"),
+        ("output_tokens", "BIGINT"),
+        ("cache_write_tokens", "BIGINT"),
+        ("cache_read_tokens", "BIGINT"),
+        ("cost_usd", "DOUBLE"),
+        ("cost_source", "VARCHAR"),
     ] {
         if !step_cols.contains(col) {
-            con.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {col} BIGINT"))?;
+            con.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {col} {ty}"))?;
         }
     }
     create_indexes_and_views(&con, false)?;

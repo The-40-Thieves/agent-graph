@@ -2617,22 +2617,30 @@ impl McpService {
             scan_offset += batch_len;
         }
 
-        let skill_counts = self
+        let db_opt = self
             .out_dir
             .as_deref()
             .map(|d| d.join("agentgraph.duckdb"))
-            .filter(|db| db.is_file())
-            .and_then(|db| {
-                crate::inventory::query_top_skill_counts_filtered(
-                    &db,
-                    Some(&allowed_ids),
-                    req.since.as_deref(),
-                    req.until.as_deref(),
-                    15,
-                )
-                .ok()
-            })
-            .unwrap_or_default();
+            .filter(|db| db.is_file());
+
+        let rich_report = db_opt.as_deref().and_then(|db| {
+            crate::analytics::query_full_analytics(
+                db,
+                &crate::analytics::AnalyticsQuery {
+                    project_prefix: None,
+                    agent: req.agent.clone(),
+                    source_id: req.source_id.clone(),
+                    since: req.since.clone(),
+                    until: req.until.clone(),
+                    include_pruned: req.include_pruned,
+                    session_ids: Some(allowed_ids.clone()),
+                    incident_limit: 20,
+                    skill_limit: 15,
+                    mcp_limit: 25,
+                },
+            )
+            .ok()
+        });
 
         let summary = match self.ctx.store.analytics(&AnalyticsFilter {
             project_prefix: None,
@@ -2656,7 +2664,8 @@ impl McpService {
             }
         };
 
-        let data = json!({
+        let mut data = json!({
+            "pricing_note": crate::analytics::PRICING_DISCLAIMER,
             "total_sessions": summary.total_sessions,
             "total_steps": summary.total_steps,
             "total_tool_calls": summary.total_tool_calls,
@@ -2669,8 +2678,20 @@ impl McpService {
             "by_agent": summary.by_agent,
             "by_source": summary.by_source,
             "top_tools": summary.top_tools,
-            "skill_counts": skill_counts,
+            "skill_counts": rich_report.as_ref().map(|r| &r.top_skills).cloned().unwrap_or_default(),
         });
+        if let Some(r) = rich_report
+            && let Some(obj) = data.as_object_mut()
+        {
+            obj.insert("cost_summary".to_string(), json!(r.cost_summary));
+            obj.insert("cache_hit".to_string(), json!(r.cache_hit));
+            obj.insert("scorecard".to_string(), json!(r.scorecard));
+            obj.insert("skill_usage_by_agent".to_string(), json!(r.skill_usage_by_agent));
+            obj.insert("mcp_usage".to_string(), json!(r.mcp_usage));
+            obj.insert("timeline".to_string(), json!(r.daily_timeline));
+            obj.insert("hourly_heatmap".to_string(), json!(r.hourly_heatmap));
+            obj.insert("incidents".to_string(), json!(r.incidents));
+        }
         self.finish_ok(
             "get_analytics",
             &caller,

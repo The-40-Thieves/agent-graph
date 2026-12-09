@@ -205,6 +205,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                     output_tokens: Some(25),
                     cache_write_tokens: Some(10),
                     cache_read_tokens: Some(5),
+                    ..Default::default()
                 }),
             },
             StepRow {
@@ -240,6 +241,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                     output_tokens: Some(50),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
             StepRow {
@@ -290,6 +292,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                     output_tokens: Some(15),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
             StepRow {
@@ -310,6 +313,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                     output_tokens: Some(300),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
             StepRow {
@@ -330,6 +334,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
                     output_tokens: Some(100),
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    ..Default::default()
                 }),
             },
         ],

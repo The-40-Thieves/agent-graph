@@ -276,6 +276,8 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     output_tokens: hs.output_tokens,
                     cache_write_tokens: hs.cache_write_tokens,
                     cache_read_tokens: hs.cache_read_tokens,
+                    cost_usd: None,
+                    cost_source: None,
                 })
             } else if msg.role == "assistant" && msg.token_count.is_some() {
                 Some(TokenUsage {
@@ -283,6 +285,8 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     output_tokens: msg.token_count,
                     cache_write_tokens: None,
                     cache_read_tokens: None,
+                    cost_usd: None,
+                    cost_source: None,
                 })
             } else {
                 None

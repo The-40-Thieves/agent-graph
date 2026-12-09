@@ -71,6 +71,24 @@ pub fn iter_codex(root: &Path) -> Vec<PathBuf> {
     all
 }
 
+fn extract_codex_total_sig(
+    payload: &Map<String, Value>,
+) -> Option<(Option<i64>, Option<i64>, Option<i64>)> {
+    let total = payload
+        .get("info")
+        .and_then(Value::as_object)
+        .and_then(|info| info.get("total_token_usage"))
+        .and_then(Value::as_object)?;
+    let input = total.get("input_tokens").and_then(Value::as_i64);
+    let output = total.get("output_tokens").and_then(Value::as_i64);
+    let cache_read = total.get("cached_input_tokens").and_then(Value::as_i64);
+    if input.is_none() && output.is_none() && cache_read.is_none() {
+        None
+    } else {
+        Some((input, output, cache_read))
+    }
+}
+
 fn extract_codex_usage(payload: &Map<String, Value>) -> Option<TokenUsage> {
     let usage = payload
         .get("info")
@@ -88,6 +106,8 @@ fn extract_codex_usage(payload: &Map<String, Value>) -> Option<TokenUsage> {
             output_tokens: output,
             cache_write_tokens: None,
             cache_read_tokens: cache_read,
+            cost_usd: None,
+            cost_source: None,
         })
     }
 }
@@ -126,6 +146,10 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut call_index: HashMap<String, usize> = HashMap::new();
     let mut prev_step_id: Option<String> = None;
     let mut native_seen = HashSet::new();
+    let mut last_total_sig: Option<(Option<i64>, Option<i64>, Option<i64>)> = None;
+    let mut last_tok_sig: Option<TokenUsage> = None;
+    let mut last_was_token_count = false;
+    let mut last_token_step_idx: Option<usize> = None;
     let empty_map = Map::new();
 
     read_jsonl_records(path, &mut emit, |emit, rec| {
@@ -229,11 +253,41 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             is_failed,
             emit,
         );
-        let usage = if inner == "token_count" {
+        let mut usage = if inner == "token_count" {
             extract_codex_usage(payload)
         } else {
             None
         };
+        let total_sig = if inner == "token_count" {
+            extract_codex_total_sig(payload)
+        } else {
+            None
+        };
+        if let Some(tok) = usage.take() {
+            let is_dup = (total_sig.is_some() && total_sig == last_total_sig)
+                || (total_sig.is_none() && last_was_token_count && last_tok_sig == Some(tok));
+            last_was_token_count = true;
+            if !is_dup {
+                last_total_sig = total_sig;
+                last_tok_sig = Some(tok);
+                // Attach to the preceding unattached assistant step in the current turn;
+                // if none exists (e.g. a tool-only model turn), keep usage on the
+                // `event_msg/token_count` step itself rather than dropping it.
+                let search_start = last_token_step_idx.map_or(0, |i| i + 1);
+                if let Some(prev_asst) = emit.steps[search_start..]
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.role == "assistant" && s.usage.is_none())
+                {
+                    prev_asst.usage = Some(tok);
+                } else {
+                    usage = Some(tok);
+                }
+            }
+            last_token_step_idx = Some(emit.steps.len());
+        } else {
+            last_was_token_count = false;
+        }
 
         let full_kind = if inner.is_empty() {
             kind
