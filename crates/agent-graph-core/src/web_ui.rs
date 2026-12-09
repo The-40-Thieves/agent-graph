@@ -100,6 +100,9 @@ pub struct WebUiConfig {
     pub bind_ip: IpAddr,
     pub port: u16,
     pub redaction: RedactionMode,
+    /// Optional API bearer/header token. Required automatically (CSPRNG-generated
+    /// if omitted) when binding a non-loopback tailnet interface.
+    pub auth_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -107,6 +110,7 @@ pub struct UiState {
     pub db_path: PathBuf,
     pub out_dir: PathBuf,
     pub redaction: RedactionMode,
+    pub auth_token: Option<String>,
 }
 
 impl UiState {
@@ -119,61 +123,143 @@ impl UiState {
     }
 }
 
-/// Bind an Axum TCP listener on validated local/tailnet IP + `cfg.port` and return `(addr, router)`.
-pub async fn bind_web_ui(cfg: WebUiConfig) -> anyhow::Result<(SocketAddr, Router)> {
+fn generate_ephemeral_token() -> anyhow::Result<String> {
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf)
+        .map_err(|e| anyhow::anyhow!("CSPRNG failed generating UI auth token: {e}"))?;
+    let mut hex = String::with_capacity(buf.len() * 2);
+    for b in buf {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+fn resolve_ui_auth_token(
+    bind_ip: IpAddr,
+    provided: Option<String>,
+) -> anyhow::Result<(Option<String>, bool)> {
+    if let Some(raw) = provided {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok((Some(trimmed.to_string()), false));
+        }
+    }
+    if !bind_ip.is_loopback() {
+        return Ok((Some(generate_ephemeral_token()?), true));
+    }
+    Ok((None, false))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_request_token(req: &Request<axum::body::Body>) -> Option<&str> {
+    if let Some(val) = req
+        .headers()
+        .get("x-agent-graph-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    if let Some(val) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = val.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+async fn api_auth_mw(
+    State(st): State<Arc<UiState>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if req.uri().path().starts_with("/api/")
+        && let Some(ref expected) = st.auth_token
+    {
+        let authorized = extract_request_token(&req)
+            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "authentication required: supply Authorization: Bearer <token> or X-Agent-Graph-Token"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Validate config, resolve tailnet/configured auth token, and construct the router.
+pub fn build_web_ui_router(cfg: WebUiConfig) -> anyhow::Result<(Router, Option<String>)> {
     if !is_allowed_local_or_tailnet_ip(cfg.bind_ip) {
         bail!("refusing disallowed bind IP {}", cfg.bind_ip);
     }
     if !cfg.db_path.is_file() {
         bail!("DuckDB store not found at {}", cfg.db_path.display());
     }
+    let (auth_token, _) = resolve_ui_auth_token(cfg.bind_ip, cfg.auth_token)?;
     let state = Arc::new(UiState {
         db_path: cfg.db_path,
         out_dir: cfg.out_dir,
         redaction: cfg.redaction,
+        auth_token: auth_token.clone(),
     });
-    let app = build_router(state);
-    let listener = TcpListener::bind(SocketAddr::new(cfg.bind_ip, cfg.port)).await?;
-    let local_addr = listener.local_addr()?;
-    // Retain ownership boundary by dropping listener here? No — callers call `serve_web_ui` or drop?
-    // Return router + listener in separate helper `bind_listener`.
-    drop(listener);
-    Ok((local_addr, app))
+    Ok((build_router(state), auth_token))
 }
 
 /// Bind TCP listener and return `(SocketAddr, TcpListener, Router)` cleanly for tests & CLI.
 pub async fn prepare_web_ui(cfg: WebUiConfig) -> anyhow::Result<(SocketAddr, TcpListener, Router)> {
-    if !is_allowed_local_or_tailnet_ip(cfg.bind_ip) {
-        bail!("refusing disallowed bind IP {}", cfg.bind_ip);
-    }
-    if !cfg.db_path.is_file() {
-        bail!("DuckDB store not found at {}", cfg.db_path.display());
-    }
-    let state = Arc::new(UiState {
-        db_path: cfg.db_path,
-        out_dir: cfg.out_dir,
-        redaction: cfg.redaction,
-    });
-    let app = build_router(state);
-    let listener = TcpListener::bind(SocketAddr::new(cfg.bind_ip, cfg.port)).await?;
+    let bind_ip = cfg.bind_ip;
+    let port = cfg.port;
+    let (app, _) = build_web_ui_router(cfg)?;
+    let listener = TcpListener::bind(SocketAddr::new(bind_ip, port)).await?;
     let local_addr = listener.local_addr()?;
     Ok((local_addr, listener, app))
 }
 
 /// Start the read-only local web UI server blocking on a multi-threaded Tokio runtime.
-pub fn run_web_ui_blocking(cfg: WebUiConfig) -> anyhow::Result<()> {
+pub fn run_web_ui_blocking(mut cfg: WebUiConfig) -> anyhow::Result<()> {
+    let (token, generated) = resolve_ui_auth_token(cfg.bind_ip, cfg.auth_token.take())?;
+    cfg.auth_token = token.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
         let (addr, listener, app) = prepare_web_ui(cfg).await?;
         eprintln!("agent-graph UI listening (read-only) on http://{addr}");
+        if generated && let Some(ref tok) = token {
+            eprintln!("Tailnet bind detected; ephemeral /api/* auth token: {tok}");
+        } else if token.is_some() {
+            eprintln!("UI /api/* authentication enabled (configured token)");
+        }
         axum::serve(listener, app).await?;
         Ok(())
     })
 }
 
-/// Build the strictly read-only GET router with CSP and security headers.
+/// Build the strictly read-only GET router with CSP, security headers, and optional token auth.
 pub fn build_router(state: Arc<UiState>) -> Router {
     Router::new()
         .route("/", get(handle_index))
@@ -185,6 +271,7 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .route("/api/analytics", get(handle_analytics))
         .route("/api/files", get(handle_files))
         .route("/api/file-history", get(handle_file_history))
+        .layer(middleware::from_fn_with_state(state.clone(), api_auth_mw))
         .layer(middleware::from_fn(security_headers_mw))
         .with_state(state)
 }
@@ -704,6 +791,9 @@ pub struct SessionDetailPayload {
     pub bookmarks: Vec<BookmarkEntry>,
     pub subagents: Vec<SubagentSummary>,
     pub commits: Vec<SessionCommitSummary>,
+    pub total_steps: i64,
+    pub offset: i64,
+    pub has_more: bool,
     pub steps: Vec<UiStep>,
 }
 
@@ -886,6 +976,13 @@ pub fn query_session_detail(
 
     let limit = q.limit.unwrap_or(400).clamp(1, MAX_STEP_LIMIT) as i64;
     let offset = q.offset.unwrap_or(0) as i64;
+    let total_steps: i64 = con
+        .query_row(
+            "SELECT COUNT(*)::BIGINT FROM steps WHERE session_id = ?",
+            params![&sid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let tok_sql = if v1 {
         "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT"
     } else {
@@ -966,6 +1063,8 @@ pub fn query_session_detail(
         }
     }
 
+    let has_more = offset.saturating_add(steps.len() as i64) < total_steps;
+
     Ok(Some(SessionDetailPayload {
         session_id: sid,
         agent,
@@ -982,6 +1081,9 @@ pub fn query_session_detail(
         bookmarks,
         subagents,
         commits,
+        total_steps,
+        offset,
+        has_more,
         steps,
     }))
 }

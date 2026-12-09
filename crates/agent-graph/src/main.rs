@@ -845,6 +845,9 @@ struct UiCliArgs {
     port: u16,
     #[arg(long, default_value = "full")]
     redaction: String,
+    /// Optional token required on /api/* (falls back to AGENT_GRAPH_UI_TOKEN; auto-generated on tailnet bind).
+    #[arg(long)]
+    token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3274,12 +3277,18 @@ fn run_ui_cmd(args: UiCliArgs) -> anyhow::Result<ExitCode> {
     let db_path = args.db.unwrap_or_else(|| out_dir.join("agentgraph.duckdb"));
     let bind_ip = parse_and_validate_bind_ip(&args.bind)?;
     let redaction = RedactionMode::parse(&args.redaction).map_err(|e| anyhow::anyhow!(e))?;
+    let auth_token = args.token.or_else(|| {
+        std::env::var("AGENT_GRAPH_UI_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     run_web_ui_blocking(WebUiConfig {
         db_path,
         out_dir,
         bind_ip,
         port: args.port,
         redaction,
+        auth_token,
     })?;
     Ok(ExitCode::SUCCESS)
 }

@@ -5,7 +5,9 @@ use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::redact::RedactionMode;
 use agent_graph_core::session_ops::{AddBookmarkRequest, add_bookmark, update_session_annotation};
 use agent_graph_core::store::load_full;
-use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, prepare_web_ui};
+use agent_graph_core::web_ui::{
+    WebUiConfig, build_web_ui_router, parse_and_validate_bind_ip, prepare_web_ui,
+};
 use chrono::DateTime;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
@@ -28,8 +30,20 @@ fn git(repo: &std::path::Path, args: &[&str]) {
 }
 
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String, String) {
+    http_get_headers(addr, path, &[]).await
+}
+
+async fn http_get_headers(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
@@ -247,11 +261,12 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     .unwrap();
 
     let (addr, listener, app) = prepare_web_ui(WebUiConfig {
-        db_path,
-        out_dir,
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
         redaction: RedactionMode::Full,
+        auth_token: None,
     })
     .await
     .unwrap();
@@ -276,13 +291,19 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     assert!(!body_ses.contains(&secret));
     assert!(body_ses.contains("[REDACTED:bearer]"));
 
-    let (st_det, _, body_det) = http_get(addr, "/api/sessions/ui-parent").await;
+    let (st_det, _, body_det) = http_get(addr, "/api/sessions/ui-parent?limit=1").await;
     assert!(st_det.contains("200 OK"));
     assert!(!body_det.contains(&secret));
     assert!(body_det.contains("ui-child"));
     assert!(body_det.contains("feat: add widget renderer"));
-    assert!(body_det.contains("+pub fn render_widget()"));
-    assert!(body_det.contains("renderer added"));
+    assert!(body_det.contains("\"total_steps\":2"));
+    assert!(body_det.contains("\"has_more\":true"));
+
+    let (st_det2, _, body_det2) = http_get(addr, "/api/sessions/ui-parent?limit=1&offset=1").await;
+    assert!(st_det2.contains("200 OK"));
+    assert!(body_det2.contains("\"has_more\":false"));
+    assert!(body_det2.contains("+pub fn render_widget()"));
+    assert!(body_det2.contains("renderer added") || body_det.contains("renderer added"));
 
     let (st_an, _, body_an) = http_get(addr, "/api/analytics?days=30").await;
     assert!(st_an.contains("200 OK"));
@@ -305,4 +326,52 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     assert!(post_resp.starts_with("HTTP/1.1 405"), "{post_resp}");
 
     handle.abort();
+
+    // Non-loopback (tailnet) bind auto-generates CSPRNG auth token on /api/*
+    let (app_tailnet_auto, auto_tok) = build_web_ui_router(WebUiConfig {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+        bind_ip: "100.64.12.34".parse().unwrap(),
+        port: 0,
+        redaction: RedactionMode::Full,
+        auth_token: None,
+    })
+    .unwrap();
+    let auto_tok = auto_tok.expect("tailnet bind must auto-generate auth token");
+    assert_eq!(auto_tok.len(), 48);
+    let tail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tail_addr = tail_listener.local_addr().unwrap();
+    let tail_handle = tokio::spawn(async move {
+        let _ = axum::serve(tail_listener, app_tailnet_auto).await;
+    });
+    let (st_noauth, _, _) = http_get(tail_addr, "/api/overview").await;
+    assert!(st_noauth.contains("401 Unauthorized"), "{st_noauth}");
+    let (st_static, _, _) = http_get(tail_addr, "/").await;
+    assert!(st_static.contains("200 OK"), "{st_static}");
+    let (st_xtok, _, _) =
+        http_get_headers(tail_addr, "/api/overview", &[("X-Agent-Graph-Token", &auto_tok)]).await;
+    assert!(st_xtok.contains("200 OK"), "{st_xtok}");
+    tail_handle.abort();
+
+    let supplied_tok = dyn_bearer("tailnet").split_off(7);
+    let (addr_tok, listener_tok, app_tok) = prepare_web_ui(WebUiConfig {
+        db_path,
+        out_dir,
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        redaction: RedactionMode::Full,
+        auth_token: Some(supplied_tok.clone()),
+    })
+    .await
+    .unwrap();
+    let tok_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener_tok, app_tok).await;
+    });
+    let (st_noauth2, _, _) = http_get(addr_tok, "/api/overview").await;
+    assert!(st_noauth2.contains("401 Unauthorized"), "{st_noauth2}");
+    let bearer_val = format!("Bearer {supplied_tok}");
+    let (st_auth, _, _) =
+        http_get_headers(addr_tok, "/api/overview", &[("Authorization", &bearer_val)]).await;
+    assert!(st_auth.contains("200 OK"), "{st_auth}");
+    tok_handle.abort();
 }

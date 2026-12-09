@@ -4,8 +4,13 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     overview: null,
+    authToken: sessionStorage.getItem("ag_ui_token") || "",
     currentSessionId: null,
     currentSessionData: null,
+    readerTotalSteps: 0,
+    readerLoadedSteps: 0,
+    readerHasMore: false,
+    readerLoadingMore: false,
     findHits: [],
     findCursor: -1,
   };
@@ -25,8 +30,18 @@
     return el("span", tone ? `badge ${tone}` : "badge", text);
   }
 
-  async function apiGet(url) {
-    const res = await fetch(url, { headers: { Accept: "application/json" } });
+  async function apiGet(url, retried) {
+    const headers = { Accept: "application/json" };
+    if (state.authToken) headers["X-Agent-Graph-Token"] = state.authToken;
+    const res = await fetch(url, { headers });
+    if (res.status === 401 && !retried) {
+      const entered = window.prompt("Authentication required. Enter agent-graph UI token:");
+      if (entered && entered.trim()) {
+        state.authToken = entered.trim();
+        sessionStorage.setItem("ag_ui_token", state.authToken);
+        return apiGet(url, true);
+      }
+    }
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
       try {
@@ -165,19 +180,143 @@
     container.appendChild(box);
   }
 
+  function updateReaderMoreControls() {
+    const box = $("reader-more");
+    if (!state.readerHasMore) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    $("reader-more-info").textContent =
+      `Showing ${state.readerLoadedSteps} of ${state.readerTotalSteps} steps.`;
+    $("btn-load-more").disabled = state.readerLoadingMore;
+    $("btn-load-all").disabled = state.readerLoadingMore;
+  }
+
+  function appendStepCards(stepsEl, steps) {
+    steps.forEach((st) => {
+      const roleCls = st.role === "user" ? "role-user" : st.role === "assistant" ? "role-assistant" : "";
+      const card = el("article", `step-card ${roleCls}`);
+      const head = el("div", "chips");
+      head.appendChild(badge(`#${st.seq} ${st.role}`));
+      head.appendChild(badge(st.kind));
+      if (st.ts) head.appendChild(badge(st.ts));
+      if (st.input_tokens !== null && st.input_tokens !== undefined) {
+        head.appendChild(badge(`in:${st.input_tokens}`));
+      }
+      if (st.output_tokens !== null && st.output_tokens !== undefined) {
+        head.appendChild(badge(`out:${st.output_tokens}`));
+      }
+      if (st.cache_read_tokens) head.appendChild(badge(`cache:${st.cache_read_tokens}`));
+      if (st.cost_usd !== null && st.cost_usd !== undefined) {
+        head.appendChild(badge(`$${Number(st.cost_usd).toFixed(4)}`, "ok"));
+      }
+      card.appendChild(head);
+
+      if (st.text && st.text.trim()) {
+        if (st.is_thinking) {
+          const det = el("details", "searchable-details");
+          det.appendChild(el("summary", "", `Thinking (${st.text.length} chars)`));
+          const pre = el("pre", "searchable-text", st.text);
+          pre.dataset.raw = st.text;
+          det.appendChild(pre);
+          card.appendChild(det);
+        } else {
+          const pre = el("pre", "searchable-text", st.text);
+          pre.dataset.raw = st.text;
+          card.appendChild(pre);
+        }
+      }
+
+      if ((st.tool_calls || []).length || (st.file_touches || []).length) {
+        const det = el("details", "searchable-details");
+        det.appendChild(
+          el("summary", "", `Tools (${(st.tool_calls || []).length}) & File Touches (${(st.file_touches || []).length})`)
+        );
+        (st.tool_calls || []).forEach((tc) => {
+          const tcWrap = el("div", "tool-block");
+          const tcHead = el("div", "chips");
+          const statusTone = tc.ok === false ? "err" : tc.ok === true ? "ok" : "";
+          tcHead.appendChild(badge(`${tc.raw_tool} (${tc.tool_class})`, statusTone));
+          tcWrap.appendChild(tcHead);
+          if (tc.arg_preview) {
+            const pre = el("pre", "searchable-text", tc.arg_preview);
+            pre.dataset.raw = tc.arg_preview;
+            tcWrap.appendChild(pre);
+          }
+          if ((tc.diff_lines || []).length) {
+            renderDiffLines(tcWrap, tc.diff_lines);
+          }
+          det.appendChild(tcWrap);
+        });
+        (st.file_touches || []).forEach((ft) => {
+          const ftText = el("div", "searchable-text muted", `[${ft.op}] ${ft.path} (${ft.fidelity})`);
+          ftText.dataset.raw = `[${ft.op}] ${ft.path} (${ft.fidelity})`;
+          det.appendChild(ftText);
+        });
+        card.appendChild(det);
+      }
+      stepsEl.appendChild(card);
+    });
+  }
+
+  async function loadMoreSteps(loadAll) {
+    const sid = state.currentSessionId;
+    if (!sid || !state.readerHasMore || state.readerLoadingMore) return;
+    state.readerLoadingMore = true;
+    updateReaderMoreControls();
+    const stepsEl = $("reader-steps");
+    try {
+      while (state.currentSessionId === sid && state.readerHasMore) {
+        const offset = state.readerLoadedSteps;
+        const page = await apiGet(
+          `/api/sessions/${encodeURIComponent(sid)}?limit=400&offset=${offset}`
+        );
+        if (state.currentSessionId !== sid) return;
+        const nextSteps = page.steps || [];
+        appendStepCards(stepsEl, nextSteps);
+        if (state.currentSessionData && Array.isArray(state.currentSessionData.steps)) {
+          state.currentSessionData.steps.push(...nextSteps);
+        }
+        state.readerTotalSteps = Number(page.total_steps ?? state.readerTotalSteps);
+        state.readerLoadedSteps += nextSteps.length;
+        state.readerHasMore = Boolean(page.has_more) && nextSteps.length > 0;
+        if (!loadAll) break;
+      }
+      if (state.currentSessionId === sid) {
+        runFindInSession();
+      }
+    } catch (err) {
+      if (state.currentSessionId === sid) {
+        setStateBox("reader-state", `Failed loading additional steps: ${err.message}`, true);
+      }
+    } finally {
+      if (state.currentSessionId === sid) {
+        state.readerLoadingMore = false;
+        updateReaderMoreControls();
+      }
+    }
+  }
+
   async function openSession(sessionId) {
     state.currentSessionId = sessionId;
+    state.readerTotalSteps = 0;
+    state.readerLoadedSteps = 0;
+    state.readerHasMore = false;
+    state.readerLoadingMore = false;
     switchView("reader");
     const stepsEl = $("reader-steps");
     const ctxEl = $("reader-context");
     clear(stepsEl);
     clear(ctxEl);
     clear($("reader-badges"));
+    $("reader-more").hidden = true;
     $("reader-heading").textContent = `Loading ${sessionId}…`;
     setStateBox("reader-state", "Loading transcript, subagents & linked commits…", false);
 
     try {
       const data = await apiGet(`/api/sessions/${encodeURIComponent(sessionId)}?limit=400`);
+      if (state.currentSessionId !== sessionId) return;
       state.currentSessionData = data;
       setStateBox("reader-state", null, false);
 
@@ -236,79 +375,22 @@
       }
 
       const steps = data.steps || [];
+      state.readerTotalSteps = Number(data.total_steps ?? steps.length);
+      state.readerLoadedSteps = steps.length;
+      state.readerHasMore = Boolean(data.has_more);
       if (!steps.length) {
         setStateBox("reader-state", "No steps stored for this session.", false);
+        updateReaderMoreControls();
         return;
       }
 
-      steps.forEach((st) => {
-        const roleCls = st.role === "user" ? "role-user" : st.role === "assistant" ? "role-assistant" : "";
-        const card = el("article", `step-card ${roleCls}`);
-        const head = el("div", "chips");
-        head.appendChild(badge(`#${st.seq} ${st.role}`));
-        head.appendChild(badge(st.kind));
-        if (st.ts) head.appendChild(badge(st.ts));
-        if (st.input_tokens !== null && st.input_tokens !== undefined) {
-          head.appendChild(badge(`in:${st.input_tokens}`));
-        }
-        if (st.output_tokens !== null && st.output_tokens !== undefined) {
-          head.appendChild(badge(`out:${st.output_tokens}`));
-        }
-        if (st.cache_read_tokens) head.appendChild(badge(`cache:${st.cache_read_tokens}`));
-        if (st.cost_usd !== null && st.cost_usd !== undefined) {
-          head.appendChild(badge(`$${Number(st.cost_usd).toFixed(4)}`, "ok"));
-        }
-        card.appendChild(head);
-
-        if (st.text && st.text.trim()) {
-          if (st.is_thinking) {
-            const det = el("details", "searchable-details");
-            det.appendChild(el("summary", "", `Thinking (${st.text.length} chars)`));
-            const pre = el("pre", "searchable-text", st.text);
-            pre.dataset.raw = st.text;
-            det.appendChild(pre);
-            card.appendChild(det);
-          } else {
-            const pre = el("pre", "searchable-text", st.text);
-            pre.dataset.raw = st.text;
-            card.appendChild(pre);
-          }
-        }
-
-        if ((st.tool_calls || []).length || (st.file_touches || []).length) {
-          const det = el("details", "searchable-details");
-          det.appendChild(
-            el("summary", "", `Tools (${(st.tool_calls || []).length}) & File Touches (${(st.file_touches || []).length})`)
-          );
-          (st.tool_calls || []).forEach((tc) => {
-            const tcWrap = el("div", "tool-block");
-            const tcHead = el("div", "chips");
-            const statusTone = tc.ok === false ? "err" : tc.ok === true ? "ok" : "";
-            tcHead.appendChild(badge(`${tc.raw_tool} (${tc.tool_class})`, statusTone));
-            tcWrap.appendChild(tcHead);
-            if (tc.arg_preview) {
-              const pre = el("pre", "searchable-text", tc.arg_preview);
-              pre.dataset.raw = tc.arg_preview;
-              tcWrap.appendChild(pre);
-            }
-            if ((tc.diff_lines || []).length) {
-              renderDiffLines(tcWrap, tc.diff_lines);
-            }
-            det.appendChild(tcWrap);
-          });
-          (st.file_touches || []).forEach((ft) => {
-            const ftText = el("div", "searchable-text muted", `[${ft.op}] ${ft.path} (${ft.fidelity})`);
-            ftText.dataset.raw = `[${ft.op}] ${ft.path} (${ft.fidelity})`;
-            det.appendChild(ftText);
-          });
-          card.appendChild(det);
-        }
-        stepsEl.appendChild(card);
-      });
-
+      appendStepCards(stepsEl, steps);
+      updateReaderMoreControls();
       runFindInSession();
     } catch (err) {
-      setStateBox("reader-state", `Failed to load session: ${err.message}`, true);
+      if (state.currentSessionId === sessionId) {
+        setStateBox("reader-state", `Failed to load session: ${err.message}`, true);
+      }
     }
   }
 
@@ -336,6 +418,11 @@
     return count;
   }
 
+  function formatFindLabel(base) {
+    if (!state.readerHasMore) return base;
+    return `${base} (searched ${state.readerLoadedSteps}/${state.readerTotalSteps} steps)`;
+  }
+
   function runFindInSession() {
     const q = $("find-input").value.trim().toLowerCase();
     state.findHits = [];
@@ -350,7 +437,7 @@
         if (card) card.classList.add("has-hit");
       }
     });
-    $("find-count").textContent = `${state.findHits.length} matches`;
+    $("find-count").textContent = formatFindLabel(`${state.findHits.length} matches`);
     if (state.findHits.length) jumpFind(1);
   }
 
@@ -363,7 +450,7 @@
     const target = state.findHits[state.findCursor];
     target.classList.add("current");
     target.scrollIntoView({ block: "center" });
-    $("find-count").textContent = `${state.findCursor + 1} / ${state.findHits.length}`;
+    $("find-count").textContent = formatFindLabel(`${state.findCursor + 1} / ${state.findHits.length}`);
   }
 
   // ---------------- 3. Analytics View ----------------
@@ -789,6 +876,8 @@
   $("btn-collapse-all").addEventListener("click", () => {
     document.querySelectorAll("#reader-steps details").forEach((d) => { d.open = false; });
   });
+  $("btn-load-more").addEventListener("click", () => loadMoreSteps(false));
+  $("btn-load-all").addEventListener("click", () => loadMoreSteps(true));
   $("btn-load-analytics").addEventListener("click", loadAnalytics);
   $("btn-fg-search").addEventListener("click", () => loadFileHistoryGraph());
   $("fg-path").addEventListener("keydown", (ev) => {
