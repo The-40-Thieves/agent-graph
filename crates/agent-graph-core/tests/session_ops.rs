@@ -4,8 +4,8 @@ use agent_graph_core::paths::path_key;
 use agent_graph_core::session_ops::{
     AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
     TransferMode, TransferOptions, add_bookmark, build_resume_plan, decrypt_export_envelope,
-    decrypt_export_file, expand_context, export_session, list_bookmarks, list_session_annotations,
-    remove_bookmark, transfer_session, update_session_annotation,
+    decrypt_export_file, execute_resume, expand_context, export_session, list_bookmarks,
+    list_session_annotations, remove_bookmark, transfer_session, update_session_annotation,
 };
 use agent_graph_core::store::load_full;
 use chrono::{NaiveDate, Utc};
@@ -432,4 +432,143 @@ fn export_markdown_html_redaction_and_aes_gcm_roundtrip_plus_durable_annotations
     assert_eq!(exp.steps.len(), 2);
     assert_eq!(exp.bookmarks.len(), 1);
     assert!(remove_bookmark(&out_dir, &bm.id).unwrap());
+}
+
+#[test]
+fn review_regressions_v1_fidelity_abs_handoff_sanitized_annotations_missing_cwd_and_concurrency() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let secret = dynamic_bearer_secret("rev");
+    let db_path = out_dir.join("v1.duckdb");
+    let emit = build_fixture_emit(
+        &proj_dir.display().to_string(),
+        "/tmp/cl.jsonl",
+        "/tmp/cx.jsonl",
+        "/tmp/gr.jsonl",
+        "/tmp/ag.json",
+        &secret,
+    );
+    // Schema-v1 store: ensure load_session_steps_and_details works against file_touches.fidelity!
+    load_full(&db_path, &[emit], true).unwrap();
+
+    // Annotations containing secret & home path in bookmark note, bookmark tags, session tags, manual_project
+    add_bookmark(
+        &out_dir,
+        AddBookmarkRequest {
+            session_id: "sess-claude-1".to_string(),
+            step_id: Some("st-1".to_string()),
+            seq: Some(1),
+            note: format!("bm note {secret}"),
+            tags: vec![format!("tag-{secret}")],
+        },
+    )
+    .unwrap();
+    update_session_annotation(
+        &out_dir,
+        "sess-claude-1",
+        &[format!("stag-{secret}")],
+        &[],
+        Some(Some("C:\\Users\\alice\\custom-proj")),
+        None,
+    )
+    .unwrap();
+
+    let v1_exp = export_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExportOptions {
+            format: ExportFormat::Markdown,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v1_md = std::fs::read_to_string(&v1_exp.output_path).unwrap();
+    assert!(!v1_md.contains(&secret));
+    assert!(v1_md.contains("[REDACTED:bearer]"));
+
+    // Relative output path in transfer_session must become absolute in launch_args & transcript_path
+    let rel_name = format!("rel-handoff-{}.md", std::process::id());
+    let xfer = transfer_session(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &TransferOptions {
+            target_agent: AGENT_CODEX.to_string(),
+            mode: TransferMode::Strict,
+            dry_run: true,
+            output_path: Some(std::path::PathBuf::from(&rel_name)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let xfer_path = std::path::PathBuf::from(&xfer.transcript_path);
+    assert!(xfer_path.is_absolute());
+    assert!(xfer.launch_args[0].contains(&xfer.transcript_path));
+    let xfer_md = std::fs::read_to_string(&xfer_path).unwrap();
+    assert!(!xfer_md.contains(&secret));
+    let _ = std::fs::remove_file(&xfer_path);
+
+    // expand_context sanitizes bookmark notes, tags, and manual_project
+    let expanded = expand_context(
+        &db_path,
+        &out_dir,
+        "sess-claude-1",
+        &ExpandContextOptions {
+            step_id: None,
+            seq: Some(1),
+            before: 1,
+            after: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exp_json = serde_json::to_string(&expanded).unwrap();
+    assert!(!exp_json.contains(&secret));
+    assert!(!exp_json.contains("alice"));
+    assert!(exp_json.contains("~/custom-proj"));
+
+    // Unavailable resume directory rejects execution instead of silently launching in caller cwd
+    let mut missing_plan = build_resume_plan(
+        &db_path,
+        Some(&out_dir),
+        "sess-claude-1",
+        &ResumeOptions {
+            verify_local_file: false,
+            cwd_override: Some(tmp.path().join("does-not-exist-dir")),
+        },
+    )
+    .unwrap();
+    missing_plan.resumable = true;
+    assert!(execute_resume(&missing_plan).is_err());
+
+    // Concurrent annotation writes preserve every bookmark & tag cleanly
+    let conc_dir = tmp.path().join("concurrent_out");
+    std::fs::create_dir_all(&conc_dir).unwrap();
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let dir_c = conc_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            add_bookmark(
+                &dir_c,
+                AddBookmarkRequest {
+                    session_id: "sess-c".to_string(),
+                    step_id: None,
+                    seq: Some(i),
+                    note: format!("bm-{i}"),
+                    tags: vec![format!("t{i}")],
+                },
+            )
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let all_bms = list_bookmarks(&conc_dir, Some("sess-c"), None).unwrap();
+    assert_eq!(all_bms.len(), 8);
 }

@@ -18,11 +18,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_ANNOTATIONS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENVELOPE_BYTES: u64 = 32 * 1024 * 1024;
@@ -92,13 +93,71 @@ fn read_bounded_utf8(path: &Path, cap: u64) -> anyhow::Result<String> {
     String::from_utf8(buf).with_context(|| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+static ANNOTATIONS_MUTEX: Mutex<()> = Mutex::new(());
+
+struct LockFileGuard(PathBuf);
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+}
+
+fn with_annotations_lock<T>(
+    out_dir: &Path,
+    f: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _in_proc = ANNOTATIONS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(out_dir)?;
+    let lock_path = out_dir.join("annotations.lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut lf) => {
+                let _ = writeln!(lf, "pid={}", std::process::id());
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(mod_t) = meta.modified()
+                    && mod_t.elapsed().unwrap_or_default() > Duration::from_secs(30)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for annotations lock at {}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("acquiring lock {}", lock_path.display()));
+            }
+        }
+    }
+    let _guard = LockFileGuard(lock_path);
+    f()
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("persisting {}: {}", path.display(), e.error))?;
     Ok(())
 }
 
@@ -151,36 +210,40 @@ pub struct AddBookmarkRequest {
 
 /// Add a durable bookmark (optionally anchored to a step/seq) into `annotations.json`.
 pub fn add_bookmark(out_dir: &Path, req: AddBookmarkRequest) -> anyhow::Result<BookmarkEntry> {
-    let mut store = load_annotations(out_dir)?;
-    let now = Utc::now().to_rfc3339();
-    let entry = BookmarkEntry {
-        id: next_bookmark_id()?,
-        session_id: req.session_id.trim().to_string(),
-        step_id: req.step_id.filter(|s| !s.trim().is_empty()),
-        seq: req.seq,
-        note: req.note,
-        tags: normalize_tags(&req.tags),
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    if entry.session_id.is_empty() {
-        bail!("session_id must not be empty");
-    }
-    store.bookmarks.push(entry.clone());
-    save_annotations(out_dir, &store)?;
-    Ok(entry)
+    with_annotations_lock(out_dir, || {
+        let mut store = load_annotations(out_dir)?;
+        let now = Utc::now().to_rfc3339();
+        let entry = BookmarkEntry {
+            id: next_bookmark_id()?,
+            session_id: req.session_id.trim().to_string(),
+            step_id: req.step_id.filter(|s| !s.trim().is_empty()),
+            seq: req.seq,
+            note: req.note,
+            tags: normalize_tags(&req.tags),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        if entry.session_id.is_empty() {
+            bail!("session_id must not be empty");
+        }
+        store.bookmarks.push(entry.clone());
+        save_annotations(out_dir, &store)?;
+        Ok(entry)
+    })
 }
 
 /// Remove a bookmark by exact `id`. Returns `true` when found and removed.
 pub fn remove_bookmark(out_dir: &Path, bookmark_id: &str) -> anyhow::Result<bool> {
-    let mut store = load_annotations(out_dir)?;
-    let before = store.bookmarks.len();
-    store.bookmarks.retain(|b| b.id != bookmark_id);
-    if store.bookmarks.len() == before {
-        return Ok(false);
-    }
-    save_annotations(out_dir, &store)?;
-    Ok(true)
+    with_annotations_lock(out_dir, || {
+        let mut store = load_annotations(out_dir)?;
+        let before = store.bookmarks.len();
+        store.bookmarks.retain(|b| b.id != bookmark_id);
+        if store.bookmarks.len() == before {
+            return Ok(false);
+        }
+        save_annotations(out_dir, &store)?;
+        Ok(true)
+    })
 }
 
 /// List durable bookmarks filtered by optional `session_id` and `tag`.
@@ -221,40 +284,42 @@ pub fn update_session_annotation(
     if sid.is_empty() {
         bail!("session_id must not be empty");
     }
-    let mut store = load_annotations(out_dir)?;
-    let now = Utc::now().to_rfc3339();
-    let entry = store
-        .sessions
-        .entry(sid.to_string())
-        .or_insert_with(|| SessionAnnotation {
-            session_id: sid.to_string(),
-            ..Default::default()
-        });
-    let mut tag_set: BTreeSet<String> = entry.tags.iter().cloned().collect();
-    for t in add_tags {
-        let tr = t.trim();
-        if !tr.is_empty() {
-            tag_set.insert(tr.to_string());
+    with_annotations_lock(out_dir, || {
+        let mut store = load_annotations(out_dir)?;
+        let now = Utc::now().to_rfc3339();
+        let entry = store
+            .sessions
+            .entry(sid.to_string())
+            .or_insert_with(|| SessionAnnotation {
+                session_id: sid.to_string(),
+                ..Default::default()
+            });
+        let mut tag_set: BTreeSet<String> = entry.tags.iter().cloned().collect();
+        for t in add_tags {
+            let tr = t.trim();
+            if !tr.is_empty() {
+                tag_set.insert(tr.to_string());
+            }
         }
-    }
-    for t in remove_tags {
-        let low = t.trim().to_ascii_lowercase();
-        tag_set.retain(|existing| existing.to_ascii_lowercase() != low);
-    }
-    entry.tags = tag_set.into_iter().collect();
+        for t in remove_tags {
+            let low = t.trim().to_ascii_lowercase();
+            tag_set.retain(|existing| existing.to_ascii_lowercase() != low);
+        }
+        entry.tags = tag_set.into_iter().collect();
 
-    if let Some(proj_opt) = manual_project {
-        entry.manual_project = proj_opt
-            .map(|p| normalize_path(Some(p)).unwrap_or_else(|| p.trim().to_string()))
-            .filter(|s| !s.is_empty());
-    }
-    if let Some(note_opt) = note {
-        entry.note = note_opt.map(ToString::to_string).filter(|s| !s.is_empty());
-    }
-    entry.updated_at = now;
-    let saved = entry.clone();
-    save_annotations(out_dir, &store)?;
-    Ok(saved)
+        if let Some(proj_opt) = manual_project {
+            entry.manual_project = proj_opt
+                .map(|p| normalize_path(Some(p)).unwrap_or_else(|| p.trim().to_string()))
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(note_opt) = note {
+            entry.note = note_opt.map(ToString::to_string).filter(|s| !s.is_empty());
+        }
+        entry.updated_at = now;
+        let saved = entry.clone();
+        save_annotations(out_dir, &store)?;
+        Ok(saved)
+    })
 }
 
 /// List session annotations filtered by optional `tag` or `project`.
@@ -523,11 +588,8 @@ fn load_session_steps_and_details(
         }
     }
 
-    let ft_sql = if v1 {
-        "SELECT step_id, path, coalesce(op, ''), coalesce(confidence, '') FROM file_touches WHERE session_id = ? ORDER BY ts ASC NULLS LAST, path ASC"
-    } else {
-        "SELECT step_id, path, coalesce(op, ''), coalesce(fidelity, '') FROM file_touches WHERE session_id = ? ORDER BY ts ASC NULLS LAST, path ASC"
-    };
+    let ft_sql = "SELECT step_id, path, coalesce(op, ''), coalesce(fidelity, '') \
+                  FROM file_touches WHERE session_id = ? ORDER BY ts ASC NULLS LAST, path ASC";
     let mut ft_stmt = con.prepare(ft_sql)?;
     let mut ft_rows = ft_stmt.query(params![session_id])?;
     while let Some(r) = ft_rows.next()? {
@@ -551,8 +613,8 @@ fn load_session_commits(con: &Connection, session_id: &str) -> Vec<ExportedCommi
         return Vec::new();
     }
     let Ok(mut stmt) = con.prepare(
-        "SELECT commit_sha, coalesce(status, 'landed'), coalesce(commit_subject, ''), \
-                coalesce(confidence, 0.0), coalesce(repo_root, '') \
+        "SELECT commit_sha, coalesce(status, 'landed'), coalesce(subject, ''), \
+                coalesce(confidence, 0.0), coalesce(repo_path, '') \
          FROM commit_links WHERE session_id = ? ORDER BY commit_ts DESC NULLS LAST LIMIT 20",
     ) else {
         return Vec::new();
@@ -789,9 +851,14 @@ pub fn execute_resume(plan: &ResumePlan) -> anyhow::Result<i32> {
     cmd.args(&plan.args);
     if let Some(ref dir) = plan.cwd {
         let p = Path::new(dir);
-        if p.is_dir() {
-            cmd.current_dir(p);
+        if !p.is_dir() {
+            bail!(
+                "cannot resume '{}' because target directory '{}' is unavailable; pass --cwd <existing-dir> or update it via `agent-graph tag --project`",
+                plan.session_id,
+                dir
+            );
         }
+        cmd.current_dir(p);
     }
     let status = cmd
         .stdin(Stdio::inherit())
@@ -924,7 +991,12 @@ fn render_transfer_markdown(
     if let Some(a) = ann
         && !a.tags.is_empty()
     {
-        md.push_str(&format!("- **Tags**: {}\n", a.tags.join(", ")));
+        let sanitized_tags: Vec<String> = a
+            .tags
+            .iter()
+            .map(|t| sanitize_text(t, red_sec, hide_home))
+            .collect();
+        md.push_str(&format!("- **Tags**: {}\n", sanitized_tags.join(", ")));
     }
     md.push_str("\n---\n\n");
 
@@ -1032,17 +1104,24 @@ pub fn transfer_session(
             .join("transfers")
             .join(format!("{safe_sid}-to-{safe_tgt}-{}.md", opts.mode.as_str()))
     });
+    let dest = if dest.is_absolute() {
+        dest
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
     atomic_write_bytes(&dest, markdown.as_bytes())?;
+    let canonical_dest = std::fs::canonicalize(&dest).unwrap_or(dest);
 
     let target_cwd = ann
         .and_then(|a| a.manual_project.clone())
         .or(meta.workspace_original.clone())
         .or(meta.project.clone());
 
-    let (launch_program, launch_args) = match target_launch_command(&opts.target_agent, &dest) {
-        Some((p, a)) => (Some(p), a),
-        None => (None, Vec::new()),
-    };
+    let (launch_program, launch_args) =
+        match target_launch_command(&opts.target_agent, &canonical_dest) {
+            Some((p, a)) => (Some(p), a),
+            None => (None, Vec::new()),
+        };
 
     let executed_exit_code = if opts.dry_run {
         None
@@ -1051,9 +1130,14 @@ pub fn transfer_session(
         cmd.args(&launch_args);
         if let Some(ref dir) = target_cwd {
             let p = Path::new(dir);
-            if p.is_dir() {
-                cmd.current_dir(p);
+            if !p.is_dir() {
+                bail!(
+                    "cannot transfer '{}' because target directory '{}' is unavailable",
+                    meta.session_id,
+                    dir
+                );
             }
+            cmd.current_dir(p);
         }
         let status = cmd
             .stdin(Stdio::inherit())
@@ -1075,7 +1159,7 @@ pub fn transfer_session(
         experimental: true,
         steps_included: included,
         tool_notes_included: tool_notes,
-        transcript_path: dest.display().to_string(),
+        transcript_path: canonical_dest.display().to_string(),
         target_cwd,
         launch_program,
         launch_args,
@@ -1294,7 +1378,12 @@ fn render_export_markdown(
     if let Some(a) = ann
         && !a.tags.is_empty()
     {
-        md.push_str(&format!("- **Tags**: `{}`\n", a.tags.join("`, `")));
+        let sanitized_tags: Vec<String> = a
+            .tags
+            .iter()
+            .map(|t| sanitize_text(t, rs, rh))
+            .collect();
+        md.push_str(&format!("- **Tags**: `{}`\n", sanitized_tags.join("`, `")));
     }
     md.push_str(&format!(
         "- **Redaction**: secrets={} home_paths={}\n\n",
@@ -1327,7 +1416,12 @@ fn render_export_markdown(
             let tag_str = if bm.tags.is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", bm.tags.join(", "))
+                let sanitized_bm_tags: Vec<String> = bm
+                    .tags
+                    .iter()
+                    .map(|t| sanitize_text(t, rs, rh))
+                    .collect();
+                format!(" [{}]", sanitized_bm_tags.join(", "))
             };
             md.push_str(&format!(
                 "- **{}** ({loc}){tag_str}: {}\n",
@@ -1743,7 +1837,28 @@ pub fn expand_context(
             b.session_id == meta.session_id
                 && b.seq.is_none_or(|s| s >= start_seq && s <= end_seq)
         })
+        .map(|mut b| {
+            b.note = sanitize_text(&b.note, opts.redact_secrets, opts.redact_home_paths);
+            b.tags = b
+                .tags
+                .into_iter()
+                .map(|t| sanitize_text(&t, opts.redact_secrets, opts.redact_home_paths))
+                .collect();
+            b
+        })
         .collect();
+
+    let manual_project = ann
+        .and_then(|a| a.manual_project.as_deref())
+        .map(|p| sanitize_text(p, opts.redact_secrets, opts.redact_home_paths));
+    let tags = ann
+        .map(|a| {
+            a.tags
+                .iter()
+                .map(|t| sanitize_text(t, opts.redact_secrets, opts.redact_home_paths))
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(ExpandedContextResult {
         session_id: meta.session_id,
@@ -1751,8 +1866,8 @@ pub fn expand_context(
         anchor_seq,
         start_seq,
         end_seq,
-        manual_project: ann.and_then(|a| a.manual_project.clone()),
-        tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
+        manual_project,
+        tags,
         bookmarks,
         steps,
     })
