@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const SEARCH_INDEX_VERSION: u32 = 1;
+pub const SEARCH_INDEX_VERSION: u32 = 2;
 const RRF_K: f64 = 60.0;
 const HALF_LIFE_DAYS: f64 = 30.0;
 const MAX_ARG_PREVIEW_CHARS: usize = 1024;
@@ -50,6 +50,8 @@ pub struct SearchQuery {
     pub rank_by: Option<String>,
     #[serde(default)]
     pub project_prefix: Option<String>,
+    #[serde(default)]
+    pub project_prefixes: Option<Vec<String>>,
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -155,6 +157,8 @@ pub struct SearchResponse {
     pub total_matches: usize,
     pub has_more: bool,
     pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlight_terms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregations: Option<SearchAggregations>,
 }
@@ -548,18 +552,28 @@ fn populate_index_connection(
 
     // 1. Collect per-step tool call metadata first so docs table is complete in one pass.
     let mut step_tools: HashMap<String, StepToolMeta> = HashMap::new();
+    let mut failed_step_ids: HashSet<String> = HashSet::new();
+    let mut failed_native_calls: HashSet<(String, String)> = HashSet::new();
     {
         let mut tc_stmt = dcon.prepare(
-            "SELECT step_id, coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
+            "SELECT step_id, session_id, coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
              FROM tool_calls",
         )?;
         let mut tc_rows = tc_stmt.query([])?;
         while let Some(r) = tc_rows.next()? {
             let step_id: String = r.get(0)?;
-            let raw_tool: String = r.get(1)?;
-            let tool_class: String = r.get(2)?;
-            let ok: bool = r.get(3)?;
-            let arg_preview: String = r.get(4)?;
+            let sid: String = r.get(1)?;
+            let native_call_id: String = r.get(2)?;
+            let raw_tool: String = r.get(3)?;
+            let tool_class: String = r.get(4)?;
+            let ok: bool = r.get(5)?;
+            let arg_preview: String = r.get(6)?;
+            if !ok {
+                failed_step_ids.insert(step_id.clone());
+                if !native_call_id.trim().is_empty() {
+                    failed_native_calls.insert((sid, native_call_id));
+                }
+            }
             let meta = step_tools.entry(step_id).or_default();
             if !raw_tool.trim().is_empty() {
                 meta.tools.insert(raw_tool.clone());
@@ -656,7 +670,8 @@ fn populate_index_connection(
         let doc_sql = format!(
             "SELECT st.step_id, st.session_id, coalesce(st.agent, ''), {src_expr}, coalesce(st.seq, 0), \
                     coalesce(st.role, ''), coalesce(st.kind, ''), coalesce(st.ts, s.ended_at, s.started_at)::VARCHAR, \
-                    s.project, s.project_key, s.source_path, {pruned_expr}, coalesce(st.text_len, 0), coalesce(st.text, '') \
+                    s.project, s.project_key, s.source_path, {pruned_expr}, coalesce(st.text_len, 0), coalesce(st.text, ''), \
+                    st.prev_step_id, st.native_id \
              FROM steps st \
              JOIN sessions s ON st.session_id = s.session_id"
         );
@@ -689,6 +704,8 @@ fn populate_index_connection(
             let source_pruned: bool = r.get(11)?;
             let text_len: i64 = r.get(12)?;
             let text: String = r.get(13)?;
+            let prev_step_id: Option<String> = r.get(14)?;
+            let native_id: Option<String> = r.get(15)?;
             let day = extract_day(ts.as_deref());
 
             let meta = step_tools.remove(&step_id).unwrap_or_default();
@@ -699,9 +716,28 @@ fn populate_index_connection(
             let skill_names = skills.into_iter().collect::<Vec<_>>().join(" ");
             let arg_previews = truncate_str_chars(&meta.previews.join(" "), MAX_ARG_PREVIEW_CHARS);
             let kind_lower = kind.to_ascii_lowercase();
+            let is_tool_output_step = role == "tool"
+                || kind_lower.contains("tool_result")
+                || kind_lower.contains("tool_output")
+                || kind_lower.contains("call_output");
+            let prev_failed = prev_step_id
+                .as_deref()
+                .is_some_and(|p| failed_step_ids.contains(p));
+            let native_failed = native_id
+                .as_deref()
+                .is_some_and(|nid| failed_native_calls.contains(&(session_id.clone(), nid.to_string())));
+            let text_looks_failed =
+                !text.is_empty() && crate::adapters::looks_failed_text(Some(&text));
             let has_failed_tool = meta.has_failed
-                || (role == "tool"
-                    && (kind_lower.contains("error") || kind_lower.contains("fail")));
+                || native_failed
+                || (is_tool_output_step
+                    && (kind_lower.contains("error")
+                        || kind_lower.contains("fail")
+                        || text_looks_failed
+                        || prev_failed))
+                || (prev_failed
+                    && (is_tool_output_step
+                        || (role == "user" && (text_looks_failed || kind_lower.contains("tool")))));
 
             let embed_input = truncate_str_chars(
                 &format!("{tool_names} {skill_names} {text}"),
@@ -827,7 +863,8 @@ fn is_index_fresh(
         return false;
     };
     let meta = read_meta_map(&con);
-    if meta.get("schema_version").map(String::as_str) != Some("1") {
+    let expected_ver = SEARCH_INDEX_VERSION.to_string();
+    if meta.get("schema_version").map(String::as_str) != Some(expected_ver.as_str()) {
         return false;
     }
     let Some((sz, mt)) = stat_entry(db_path) else {
@@ -1319,6 +1356,12 @@ fn find_fuzzy_rewrites(
 // Snippet Highlighting & Ranking Helpers
 // ---------------------------------------------------------------------------
 
+/// Build a ~`max_chars` highlighted `<mark>...</mark>` snippet centered on `terms`.
+#[must_use]
+pub fn highlight_snippet(text: &str, terms: &[String], max_chars: usize) -> Option<String> {
+    make_highlighted_snippet(text, terms, max_chars)
+}
+
 fn make_highlighted_snippet(text: &str, terms: &[String], max_chars: usize) -> Option<String> {
     if text.trim().is_empty() {
         return None;
@@ -1506,6 +1549,28 @@ fn build_filter_clauses(
             ));
         }
     }
+    if let Some(ref pfxs) = query.project_prefixes {
+        let mut norm_pfxs: Vec<String> = pfxs
+            .iter()
+            .map(|p| normalized_prefix_key(p))
+            .filter(|s| !s.is_empty())
+            .collect();
+        norm_pfxs.sort();
+        norm_pfxs.dedup();
+        if norm_pfxs.is_empty() {
+            clauses.push("1 = 0".to_string());
+        } else {
+            let mut ors = Vec::with_capacity(norm_pfxs.len());
+            for norm in norm_pfxs {
+                params_out.push(SqlValue::Text(norm));
+                let p = params_out.len();
+                ors.push(format!(
+                    "instr(lower(coalesce({alias}.project_key, {alias}.project, '')), ?{p}) = 1"
+                ));
+            }
+            clauses.push(format!("({})", ors.join(" OR ")));
+        }
+    }
     if let Some(ref agent) = query.agent {
         params_out.push(SqlValue::Text(agent.clone()));
         let p = params_out.len();
@@ -1682,7 +1747,7 @@ fn run_exact_candidates(
         let row = read_raw_doc(r, false)?;
         let mut matched_in = Vec::new();
         if str_matches(&row.text) {
-            if row.has_failed_tool && (row.role == "tool" || row.kind.to_ascii_lowercase().contains("tool")) {
+            if row.has_failed_tool {
                 matched_in.push("failed_tool_output".to_string());
             } else {
                 matched_in.push("text".to_string());
@@ -1833,7 +1898,7 @@ fn infer_doc_matched_in(doc: &RawDocRow, highlight_terms: &[String]) -> Vec<Stri
             .any(|t| !t.is_empty() && hl.contains(&t.to_lowercase()))
     };
     if matches_any(&doc.text) {
-        if doc.has_failed_tool && (doc.role == "tool" || doc.kind.to_ascii_lowercase().contains("tool")) {
+        if doc.has_failed_tool {
             out.push("failed_tool_output".to_string());
         } else {
             out.push("text".to_string());
@@ -1904,7 +1969,7 @@ fn apply_ranking_and_finalize(
     };
     let total_matches = hits.len();
     let offset = query.offset;
-    let limit = query.limit.clamp(1, 500);
+    let limit = query.limit.clamp(1, 50_000);
     let paged: Vec<SearchHit> = hits.into_iter().skip(offset).take(limit).collect();
     let has_more = offset.saturating_add(paged.len()) < total_matches;
     (paged, total_matches, has_more, aggs)
@@ -1959,19 +2024,21 @@ pub fn search_index(
             total_matches: 0,
             has_more: false,
             hits: Vec::new(),
+            highlight_terms: Vec::new(),
             aggregations: query.include_aggregations.then(SearchAggregations::default),
         });
     }
 
     let con = open_or_build_search_conn(db_path, embedder)?;
     let now_secs = Utc::now().timestamp();
-    let candidate_cap = query
+    let needed = query
         .offset
-        .saturating_add(query.limit.max(20))
-        .max(MAX_LEXICAL_CANDIDATES);
+        .saturating_add(query.limit.clamp(1, 50_000))
+        .saturating_add(1);
+    let candidate_cap = needed.max(MAX_LEXICAL_CANDIDATES);
 
     if mode_req == "exact" {
-        let exact_cap = candidate_cap.max(MAX_EXACT_CANDIDATES);
+        let exact_cap = needed.max(MAX_EXACT_CANDIDATES);
         let exact = run_exact_candidates(&con, trimmed, query, exact_cap)?;
         let docs = exact.rows;
         let matched_map = exact.matched_in;
@@ -2007,6 +2074,7 @@ pub fn search_index(
             total_matches,
             has_more,
             hits,
+            highlight_terms: terms,
             aggregations: aggs,
         });
     }
@@ -2055,7 +2123,7 @@ pub fn search_index(
                                 &qvec,
                                 emb.model_id(),
                                 query,
-                                candidate_cap.max(MAX_SEMANTIC_CANDIDATES),
+                                needed.max(MAX_SEMANTIC_CANDIDATES),
                             )?;
                         }
                         Ok(_) => {
@@ -2078,7 +2146,7 @@ pub fn search_index(
         }
     }
 
-    let (mode_applied, raw_hits) = if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {
+    let (mode_applied, raw_hits, final_terms) = if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {
         if mode_req == "semantic" {
             let mut terms = parsed.highlight_terms.clone();
             if terms.is_empty() {
@@ -2091,7 +2159,7 @@ pub fn search_index(
                     build_hit(doc, sim, None, Some(sim), matched_in, &terms)
                 })
                 .collect();
-            ("semantic".to_string(), hits)
+            ("semantic".to_string(), hits, terms)
         } else {
             // Hybrid Reciprocal Rank Fusion over BM25 + semantic rankings
             let mut by_id: HashMap<i64, RawDocRow> = HashMap::new();
@@ -2130,7 +2198,7 @@ pub fn search_index(
                 }
                 fused.push(build_hit(doc, total_rrf, b_s, s_s, matched_in, &terms));
             }
-            ("hybrid".to_string(), fused)
+            ("hybrid".to_string(), fused, terms)
         }
     } else {
         let applied = if matches!(mode_req.as_str(), "semantic" | "hybrid") {
@@ -2150,7 +2218,7 @@ pub fn search_index(
                 build_hit(doc, bm, Some(bm), None, matched_in, &terms)
             })
             .collect();
-        (applied, hits)
+        (applied, hits, terms)
     };
 
     let (hits, total_matches, has_more, aggs) =
@@ -2168,6 +2236,7 @@ pub fn search_index(
         total_matches,
         has_more,
         hits,
+        highlight_terms: final_terms,
         aggregations: aggs,
     })
 }

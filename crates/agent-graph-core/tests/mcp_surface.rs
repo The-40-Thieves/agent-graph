@@ -1142,3 +1142,197 @@ fn test_mcp_advanced_search_and_isolation() {
             .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2")
     );
 }
+
+#[test]
+fn test_mcp_search_redacts_raw_secret_before_highlighting() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
+    let proj_a_key = path_key(&proj_a);
+
+    let secret = format!("sk-{}9876543210{}", "testsecret", "abcdefghij");
+    let raw_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "sess-raw-secret".to_string(),
+            thread_id: None,
+            agent: "codex".to_string(),
+            source_path: format!("{proj_a}/raw.jsonl"),
+            title: Some("Raw extract".to_string()),
+            started_at: Some(ts_ago(0, -10)),
+            ended_at: Some(ts_ago(0, -5)),
+            project: Some(proj_a.clone()),
+            project_key: Some(proj_a_key),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "sess-raw-secret:0".to_string(),
+            session_id: "sess-raw-secret".to_string(),
+            agent: "codex".to_string(),
+            seq: 0,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(0, -8)),
+            text_len: 80,
+            text: Some(format!("Configured token {secret} for deploy checks.")),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[raw_emit], false).unwrap();
+
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let resp = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "9876543210".to_string(),
+        mode: Some("exact".to_string()),
+        ..Default::default()
+    });
+    assert!(resp.ok, "search failed: {:?}", resp.error);
+    assert!(resp.meta.redacted, "expected redaction flag set");
+    let hits = resp.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let snip = hits[0]["snippet"].as_str().unwrap();
+    assert!(!snip.contains("sk-testsecret"), "leaked secret prefix: {snip}");
+    assert!(!snip.contains("abcdefghij"), "leaked secret suffix: {snip}");
+    assert!(snip.contains("[REDACTED"), "expected redaction marker in {snip}");
+}
+
+#[test]
+fn test_mcp_search_scopes_roots_and_paginates_past_500_hits() {
+    let tmp = TempDir::new().unwrap();
+    let (out_dir, repo_a, repo_a2) = seed_workspace_and_db(tmp.path());
+    let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
+    let proj_a_key = path_key(&proj_a);
+    let proj_b = normalize_path(Some(&repo_a2.to_string_lossy())).unwrap();
+    let proj_b_key = path_key(&proj_b);
+
+    let mut steps = Vec::new();
+    // 550 newer matching steps in unauthorized repo2
+    for i in 0..550i64 {
+        steps.push(StepRow {
+            step_id: format!("sess-b-repo2:{i}"),
+            session_id: "sess-b-repo2".to_string(),
+            agent: "claude".to_string(),
+            seq: i + 10,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(0, i)),
+            text_len: 30,
+            text: Some(format!("scaletoken_marker unauthorized step {i}")),
+            usage: None,
+        });
+    }
+    // 520 older matching steps in authorized repo_a
+    for i in 0..520i64 {
+        steps.push(StepRow {
+            step_id: format!("sess-a-many:{i}"),
+            session_id: "sess-a-many".to_string(),
+            agent: "codex".to_string(),
+            seq: i,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_ago(10, i)),
+            text_len: 30,
+            text: Some(format!("scaletoken_marker authorized step {i}")),
+            usage: None,
+        });
+    }
+    let bulk_emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "sess-b-repo2".to_string(),
+                thread_id: None,
+                agent: "claude".to_string(),
+                source_path: format!("{proj_b}/s4.jsonl"),
+                title: Some("Repo2 classified session".to_string()),
+                started_at: Some(ts_ago(0, 0)),
+                ended_at: Some(ts_ago(0, 550)),
+                project: Some(proj_b),
+                project_key: Some(proj_b_key),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 550,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "sess-a-many".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: format!("{proj_a}/many.jsonl"),
+                title: Some("Many steps".to_string()),
+                started_at: Some(ts_ago(10, 0)),
+                ended_at: Some(ts_ago(10, 520)),
+                project: Some(proj_a),
+                project_key: Some(proj_a_key),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 520,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+        ],
+        steps,
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[bulk_emit], false).unwrap();
+
+    let (svc, _) = build_service(&out_dir, &repo_a, &repo_a2);
+    let page1 = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "scaletoken_marker".to_string(),
+        mode: Some("bm25".to_string()),
+        limit: Some(50),
+        offset: Some(0),
+        ..Default::default()
+    });
+    assert!(page1.ok, "search page1 failed: {:?}", page1.error);
+    let d1 = page1.data.as_ref().unwrap();
+    assert_eq!(d1["total_matches"], 520);
+    assert_eq!(d1["aggregations"]["total_matches"], 520);
+    assert_eq!(d1["has_more"], true);
+
+    let page_tail = svc.search(&SearchRequest {
+        credential: Some("alice-secret-cred".to_string()),
+        query: "scaletoken_marker".to_string(),
+        mode: Some("bm25".to_string()),
+        limit: Some(20),
+        offset: Some(510),
+        ..Default::default()
+    });
+    assert!(page_tail.ok);
+    let d_tail = page_tail.data.as_ref().unwrap();
+    assert_eq!(d_tail["count"], 10);
+    assert_eq!(d_tail["has_more"], false);
+}

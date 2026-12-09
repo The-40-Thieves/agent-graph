@@ -596,3 +596,69 @@ fn test_fixed_query_set_before_and_after_eval() {
     );
     assert_eq!(report.new_engine.zero_result_rate, 0.0);
 }
+
+#[test]
+fn test_codex_adapter_failed_function_call_output_found_by_failed_tools_only() {
+    use agent_graph_core::TextMode;
+    use agent_graph_core::adapters::parse_agent_file;
+
+    let tmp = TempDir::new().unwrap();
+    let rollout = tmp.path().join("rollout-codex-fail.jsonl");
+    let padded_output = format!(
+        "{}\nerror: CODEX_DEEP_FAIL_9911 verification failed\nexit code 1\n",
+        "stderr line\n".repeat(260)
+    );
+    let lines = [
+        serde_json::json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "ordinal": 0,
+            "payload": {"session_id": "thread-codex-fail", "cwd": "E:/Projects/agent-graph", "originator": "codex"}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-08T10:00:01Z",
+            "ordinal": 1,
+            "payload": {"type": "function_call", "name": "shell", "call_id": "call-fail-1", "arguments": "{\"command\":[\"cargo\",\"test\"]}"}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-08T10:00:02Z",
+            "ordinal": 2,
+            "payload": {"type": "function_call_output", "call_id": "call-fail-1", "output": padded_output}
+        }),
+    ];
+    std::fs::write(
+        &rollout,
+        lines
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let emit = parse_agent_file("codex", &rollout, TextMode::TieredRedacted).unwrap();
+    let db_path = tmp.path().join("codex_fail.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let resp = search_index(
+        &db_path,
+        &SearchQuery {
+            query: "codex_deep_fail_9911".to_string(),
+            mode: "exact".to_string(),
+            failed_tools_only: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(resp.hits.len(), 1, "expected failed function_call_output step, got {resp:?}");
+    assert!(resp.hits[0].has_failed_tool);
+    assert!(
+        resp.hits[0]
+            .matched_in
+            .contains(&"failed_tool_output".to_string())
+    );
+}

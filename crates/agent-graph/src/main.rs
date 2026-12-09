@@ -1514,6 +1514,7 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
             mode: args.mode,
             rank_by: args.rank_by,
             project_prefix: args.project_prefix,
+            project_prefixes: None,
             agent: args.agent,
             source_id: args.source,
             role: args.role,

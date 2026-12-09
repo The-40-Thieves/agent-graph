@@ -2255,50 +2255,92 @@ impl McpService {
             );
         }
 
-        let adv_resp = match self.ctx.store.search_advanced(
-            &SearchQuery {
-                query: req.query.clone(),
-                mode: mode_requested.clone(),
-                rank_by: req.rank_by.clone(),
-                project_prefix: None,
-                agent: req.agent.clone(),
-                source_id: req.source_id.clone(),
-                role: req.role.clone(),
-                session_id: req.session_id.clone(),
-                session_ids: req.session_ids.clone(),
-                file_path: resolved_file_path,
-                include_inferred: req.include_inferred,
-                failed_tools_only: req.failed_tools_only,
-                case_sensitive: req.case_sensitive,
-                include_pruned: req.include_pruned,
-                include_aggregations: false,
-                limit: 1000,
-                offset: 0,
-            },
-            &*self.ctx.embedder,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                let se = self.map_store_error(e);
-                return self.finish_err(
-                    "search",
-                    &caller.subject,
-                    req.root_id.clone(),
-                    se,
-                    &req.budget,
-                );
+        let include_aggs = req.include_aggregations.unwrap_or(true);
+        let mut root_prefixes: Vec<String> = Vec::with_capacity(roots.len() * 2);
+        for r in &roots {
+            root_prefixes.push(r.path.clone());
+            if let Ok(canon) = std::fs::canonicalize(&r.path) {
+                let s = canon.to_string_lossy();
+                let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+                root_prefixes.push(stripped);
             }
-        };
+        }
 
         let mut session_cache = std::collections::HashMap::<String, bool>::new();
         let mut acl_hits: Vec<SearchHit> = Vec::new();
-        for hit in adv_resp.hits {
-            let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
-                cached
-            } else {
-                let ok = match self.ctx.store.get_session(&hit.session_id) {
-                    Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
-                        Ok(v) => v,
+        let mut scan_offset = 0usize;
+        let batch_size = 500usize;
+        let max_scan_hits = 25_000usize;
+        let mut raw_has_more = false;
+        let mut first_meta: Option<crate::search::SearchResponse> = None;
+
+        'scan: loop {
+            let batch_resp = match self.ctx.store.search_advanced(
+                &SearchQuery {
+                    query: req.query.clone(),
+                    mode: mode_requested.clone(),
+                    rank_by: req.rank_by.clone(),
+                    project_prefix: None,
+                    project_prefixes: Some(root_prefixes.clone()),
+                    agent: req.agent.clone(),
+                    source_id: req.source_id.clone(),
+                    role: req.role.clone(),
+                    session_id: req.session_id.clone(),
+                    session_ids: req.session_ids.clone(),
+                    file_path: resolved_file_path.clone(),
+                    include_inferred: req.include_inferred,
+                    failed_tools_only: req.failed_tools_only,
+                    case_sensitive: req.case_sensitive,
+                    include_pruned: req.include_pruned,
+                    include_aggregations: false,
+                    limit: batch_size,
+                    offset: scan_offset,
+                },
+                &*self.ctx.embedder,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            let batch_len = batch_resp.hits.len();
+            let batch_more = batch_resp.has_more;
+            let hits_batch = batch_resp.hits;
+            if first_meta.is_none() {
+                first_meta = Some(crate::search::SearchResponse {
+                    hits: Vec::new(),
+                    ..batch_resp
+                });
+            }
+            if batch_len == 0 {
+                break;
+            }
+            for hit in hits_batch {
+                let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
+                    cached
+                } else {
+                    let ok = match self.ctx.store.get_session(&hit.session_id) {
+                        Ok(Some(sess)) => match self.session_allowed(&roots, &sess) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let se = self.map_store_error(e);
+                                return self.finish_err(
+                                    "search",
+                                    &caller.subject,
+                                    req.root_id.clone(),
+                                    se,
+                                    &req.budget,
+                                );
+                            }
+                        },
+                        Ok(None) => false,
                         Err(e) => {
                             let se = self.map_store_error(e);
                             return self.finish_err(
@@ -2309,28 +2351,45 @@ impl McpService {
                                 &req.budget,
                             );
                         }
-                    },
-                    Ok(None) => false,
-                    Err(e) => {
-                        let se = self.map_store_error(e);
-                        return self.finish_err(
-                            "search",
-                            &caller.subject,
-                            req.root_id.clone(),
-                            se,
-                            &req.budget,
-                        );
-                    }
+                    };
+                    session_cache.insert(hit.session_id.clone(), ok);
+                    ok
                 };
-                session_cache.insert(hit.session_id.clone(), ok);
-                ok
-            };
-            if sess_ok {
+                if !sess_ok {
+                    continue;
+                }
                 acl_hits.push(hit);
+                if !include_aggs && acl_hits.len() > offset + limit {
+                    raw_has_more = true;
+                    break 'scan;
+                }
+                if acl_hits.len() >= max_scan_hits {
+                    raw_has_more = batch_more;
+                    break 'scan;
+                }
             }
+            if !batch_more {
+                break;
+            }
+            scan_offset += batch_len;
         }
 
-        let include_aggs = req.include_aggregations.unwrap_or(true);
+        let adv_meta = first_meta.unwrap_or_else(|| crate::search::SearchResponse {
+            query: req.query.clone(),
+            mode_requested: mode_requested.clone(),
+            mode_applied: mode_requested.clone(),
+            rank_by: req.rank_by.clone().unwrap_or_else(|| "relevance".to_string()),
+            fuzzy_fallback: false,
+            fuzzy_rewrites: Vec::new(),
+            semantic_fallback: false,
+            semantic_reason: None,
+            total_matches: 0,
+            has_more: false,
+            hits: Vec::new(),
+            highlight_terms: Vec::new(),
+            aggregations: None,
+        });
+
         let aggs_out = include_aggs.then(|| {
             let mut aggs = compute_aggregations(&acl_hits);
             for b in &mut aggs.by_project {
@@ -2340,7 +2399,8 @@ impl McpService {
         });
 
         let total_matches = acl_hits.len();
-        let has_more = offset.saturating_add(limit) < total_matches;
+        let has_more = raw_has_more || offset.saturating_add(limit) < total_matches;
+        let highlight_terms = adv_meta.highlight_terms;
         let hits_out: Vec<Value> = acl_hits
             .into_iter()
             .skip(offset)
@@ -2358,11 +2418,21 @@ impl McpService {
                     h.source_pruned,
                     now,
                 );
+                // Redact COMPLETE raw text BEFORE generating <mark> highlights and snippet windows.
                 let red_snippet = h
-                    .snippet
+                    .text
                     .as_deref()
-                    .or(h.text.as_deref())
-                    .map(|txt| self.redact_str(txt, &mut redaction_hits));
+                    .filter(|s| !s.is_empty())
+                    .map(|raw_full| {
+                        let clean = self.redact_str(raw_full, &mut redaction_hits);
+                        crate::search::highlight_snippet(&clean, &highlight_terms, 220)
+                            .unwrap_or(clean)
+                    })
+                    .or_else(|| {
+                        h.snippet
+                            .as_deref()
+                            .map(|txt| self.redact_str(txt, &mut redaction_hits))
+                    });
                 let red_project = h
                     .project
                     .as_deref()
@@ -2396,13 +2466,13 @@ impl McpService {
 
         let data = json!({
             "query": req.query,
-            "mode_requested": adv_resp.mode_requested,
-            "mode_applied": adv_resp.mode_applied,
-            "rank_by": adv_resp.rank_by,
-            "fuzzy_fallback": adv_resp.fuzzy_fallback,
-            "fuzzy_rewrites": adv_resp.fuzzy_rewrites,
-            "semantic_fallback": adv_resp.semantic_fallback,
-            "semantic_reason": adv_resp.semantic_reason,
+            "mode_requested": adv_meta.mode_requested,
+            "mode_applied": adv_meta.mode_applied,
+            "rank_by": adv_meta.rank_by,
+            "fuzzy_fallback": adv_meta.fuzzy_fallback,
+            "fuzzy_rewrites": adv_meta.fuzzy_rewrites,
+            "semantic_fallback": adv_meta.semantic_fallback,
+            "semantic_reason": adv_meta.semantic_reason,
             "total_matches": total_matches,
             "count": hits_out.len(),
             "offset": offset,
