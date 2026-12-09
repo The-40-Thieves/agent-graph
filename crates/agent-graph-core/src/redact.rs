@@ -2,14 +2,167 @@
 
 use crate::model::{Emit, TextMode, take_chars, take_last_chars};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::OnceLock;
 
 const COMPAT_PREVIEW_CHARS: usize = 2_000;
 const CHAT_TIER_MAX_CHARS: usize = 65_536;
 const FAILED_TOOL_HALF_CHARS: usize = 8_192;
 const FAILED_TOOL_MAX_CHARS: usize = FAILED_TOOL_HALF_CHARS * 2;
+
+/// Explicit index-time and export-time credential redaction mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedactionMode {
+    /// Redact matching secrets across all persisted or exported text fields.
+    #[default]
+    Full,
+    /// Disable secret redaction (recorded explicitly with the dataset / export).
+    Off,
+}
+
+impl RedactionMode {
+    /// Return the persisted manifest/metadata string identifier.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parse a CLI, config, or manifest redaction mode.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "redacted" | "on" => Ok(Self::Full),
+            "off" | "none" | "raw" => Ok(Self::Off),
+            other => Err(format!(
+                "unknown redaction mode '{other}' (expected full or off)"
+            )),
+        }
+    }
+}
+
+/// Non-secret record of a matched credential (`kind` + truncated SHA-256 hex prefix).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecretFinding {
+    pub kind: String,
+    pub fingerprint_prefix: String,
+}
+
+/// Aggregated rotation candidate in a per-run secret report (zero raw secret material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationItem {
+    pub kind: String,
+    pub fingerprint_prefix: String,
+    pub occurrences: usize,
+    pub agents: Vec<String>,
+    pub sessions: Vec<String>,
+    pub source_paths: Vec<String>,
+}
+
+/// Structured report of secret detections encountered during an extraction pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecretRotationReport {
+    pub generated_at: String,
+    pub redaction_mode: String,
+    pub total_findings: usize,
+    pub unique_secrets: usize,
+    pub items: Vec<RotationItem>,
+}
+
+#[derive(Default)]
+struct RotationBucket {
+    occurrences: usize,
+    agents: BTreeSet<String>,
+    sessions: BTreeSet<String>,
+    source_paths: BTreeSet<String>,
+}
+
+/// Incremental builder for [`SecretRotationReport`].
+#[derive(Default)]
+pub struct SecretRotationBuilder {
+    buckets: BTreeMap<(String, String), RotationBucket>,
+    total_findings: usize,
+}
+
+impl SecretRotationBuilder {
+    /// Record credential findings from an extracted transcript batch.
+    pub fn record(
+        &mut self,
+        findings: &[SecretFinding],
+        agent: &str,
+        sessions: &[String],
+        source_path: Option<&str>,
+    ) {
+        for f in findings {
+            self.total_findings += 1;
+            let entry = self
+                .buckets
+                .entry((f.kind.clone(), f.fingerprint_prefix.clone()))
+                .or_default();
+            entry.occurrences += 1;
+            if !agent.is_empty() {
+                entry.agents.insert(agent.to_string());
+            }
+            for sid in sessions {
+                if !sid.is_empty() {
+                    entry.sessions.insert(sid.clone());
+                }
+            }
+            if let Some(src) = source_path
+                && !src.is_empty()
+            {
+                entry.source_paths.insert(src.to_string());
+            }
+        }
+    }
+
+    /// Finalize a deterministic rotation report sorted by `(occurrences desc, kind, fingerprint)`.
+    #[must_use]
+    pub fn finish(self, generated_at: impl Into<String>, redaction_mode: RedactionMode) -> SecretRotationReport {
+        let mut items: Vec<RotationItem> = self
+            .buckets
+            .into_iter()
+            .map(|((kind, fingerprint_prefix), b)| RotationItem {
+                kind,
+                fingerprint_prefix,
+                occurrences: b.occurrences,
+                agents: b.agents.into_iter().collect(),
+                sessions: b.sessions.into_iter().collect(),
+                source_paths: b.source_paths.into_iter().collect(),
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.occurrences
+                .cmp(&a.occurrences)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.fingerprint_prefix.cmp(&b.fingerprint_prefix))
+        });
+        SecretRotationReport {
+            generated_at: generated_at.into(),
+            redaction_mode: redaction_mode.as_str().to_string(),
+            total_findings: self.total_findings,
+            unique_secrets: items.len(),
+            items,
+        }
+    }
+}
+
+/// Write `report` atomically as pretty JSON to `path`.
+pub fn write_rotation_report(path: &Path, report: &SecretRotationReport) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(report)?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 struct SecretRule {
     kind: &'static str,
@@ -66,16 +219,27 @@ fn secret_rules() -> &'static Vec<SecretRule> {
     })
 }
 
-/// Strip credentials from `text`. Returns `(clean_text, {kind: hits})`.
+/// Strip credentials from `text`.
+/// Returns `(clean_text, {kind: hits}, non_secret_findings)`.
 #[must_use]
-pub fn redact(text: &str) -> (String, BTreeMap<String, usize>) {
+pub fn redact_with_findings(text: &str) -> (String, BTreeMap<String, usize>, Vec<SecretFinding>) {
     let mut current = text.to_string();
     let mut hits = BTreeMap::new();
+    let mut findings = Vec::new();
     for rule in secret_rules() {
         let mut count = 0usize;
         if rule.assigned {
             let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
                 count += 1;
+                let secret_val = caps
+                    .get(2)
+                    .or_else(|| caps.get(0))
+                    .map_or("", |m| m.as_str());
+                findings.push(SecretFinding {
+                    kind: rule.kind.to_string(),
+                    fingerprint_prefix: digest(Some(secret_val), 8)
+                        .unwrap_or_else(|| "00000000".to_string()),
+                });
                 let var = caps.get(1).map_or("", |m| m.as_str());
                 format!("{var}=[REDACTED:assigned_secret]")
             });
@@ -84,8 +248,14 @@ pub fn redact(text: &str) -> (String, BTreeMap<String, usize>) {
             }
         } else {
             let marker = format!("[REDACTED:{}]", rule.kind);
-            let replaced = rule.regex.replace_all(&current, |_caps: &regex::Captures<'_>| {
+            let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
                 count += 1;
+                let secret_val = caps.get(0).map_or("", |m| m.as_str());
+                findings.push(SecretFinding {
+                    kind: rule.kind.to_string(),
+                    fingerprint_prefix: digest(Some(secret_val), 8)
+                        .unwrap_or_else(|| "00000000".to_string()),
+                });
                 marker.as_str()
             });
             if count > 0 {
@@ -96,7 +266,73 @@ pub fn redact(text: &str) -> (String, BTreeMap<String, usize>) {
             *hits.entry(rule.kind.to_string()).or_insert(0) += count;
         }
     }
-    (current, hits)
+    (current, hits, findings)
+}
+
+/// Strip credentials from `text`. Returns `(clean_text, {kind: hits})`.
+#[must_use]
+pub fn redact(text: &str) -> (String, BTreeMap<String, usize>) {
+    let (clean, hits, _) = redact_with_findings(text);
+    (clean, hits)
+}
+
+/// Apply `mode` to an arbitrary output string (export/slice/MCP), independent of storage policy.
+#[must_use]
+pub fn redact_text_for_mode(text: &str, mode: RedactionMode) -> String {
+    match mode {
+        RedactionMode::Full => redact(text).0,
+        RedactionMode::Off => text.to_string(),
+    }
+}
+
+/// Enforce `mode` across every persisted text field in `emit` (`sessions.title`, `steps.text`,
+/// `tool_calls.arg_preview`). When `mode == RedactionMode::Off`, existing fields are untouched,
+/// while secret detections are still collected into `emit.secret_findings` for auditing.
+pub fn enforce_emit_redaction(emit: &mut Emit, mode: RedactionMode) {
+    let mut all_hits: Vec<BTreeMap<String, usize>> = Vec::new();
+    let mut all_findings: Vec<SecretFinding> = Vec::new();
+
+    for session in &mut emit.sessions {
+        if let Some(title) = session.title.as_deref() {
+            let (clean, hits, findings) = redact_with_findings(title);
+            if !hits.is_empty() {
+                all_findings.extend(findings);
+                if mode == RedactionMode::Full {
+                    all_hits.push(hits);
+                    session.title = Some(clean);
+                }
+            }
+        }
+    }
+    for step in &mut emit.steps {
+        if let Some(text) = step.text.as_deref() {
+            let (clean, hits, findings) = redact_with_findings(text);
+            if !hits.is_empty() {
+                all_findings.extend(findings);
+                if mode == RedactionMode::Full {
+                    all_hits.push(hits);
+                    step.text = Some(clean);
+                }
+            }
+        }
+    }
+    for call in &mut emit.tool_calls {
+        if let Some(preview) = call.arg_preview.as_deref() {
+            let (clean, hits, findings) = redact_with_findings(preview);
+            if !hits.is_empty() {
+                all_findings.extend(findings);
+                if mode == RedactionMode::Full {
+                    all_hits.push(hits);
+                    call.arg_preview = Some(clean);
+                }
+            }
+        }
+    }
+
+    for hits in all_hits {
+        emit.note_redactions(hits);
+    }
+    emit.note_findings(all_findings);
 }
 
 /// Stable short SHA-256 hex digest (16 chars) for correlating identical tool arguments.
@@ -132,8 +368,9 @@ pub fn apply_text_policy(
         TextMode::Raw => (Some(take_chars(text, COMPAT_PREVIEW_CHARS).to_string()), length),
         TextMode::CompatPreview => {
             let preview = take_chars(text, COMPAT_PREVIEW_CHARS);
-            let (clean, hits) = redact(preview);
+            let (clean, hits, findings) = redact_with_findings(preview);
             emit.note_redactions(hits);
+            emit.note_findings(findings);
             (Some(clean), length)
         }
         TextMode::TieredRedacted => {
@@ -152,8 +389,9 @@ pub fn apply_text_policy(
             } else {
                 take_chars(text, COMPAT_PREVIEW_CHARS).to_string()
             };
-            let (clean, hits) = redact(&sliced);
+            let (clean, hits, findings) = redact_with_findings(&sliced);
             emit.note_redactions(hits);
+            emit.note_findings(findings);
             (Some(clean), length)
         }
     }

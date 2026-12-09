@@ -455,6 +455,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
             },
         ],
         redactions: BTreeMap::new(),
+        secret_findings: Vec::new(),
         skipped_lines: 0,
         bad_lines: 0,
     };
@@ -956,6 +957,7 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
         tool_calls: Vec::new(),
         file_touches: Vec::new(),
         redactions: BTreeMap::new(),
+        secret_findings: Vec::new(),
         skipped_lines: 0,
         bad_lines: 0,
     };

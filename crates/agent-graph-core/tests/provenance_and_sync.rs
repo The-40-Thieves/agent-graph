@@ -1061,6 +1061,7 @@ fn test_incremental_plan_invalidates_when_provenance_settings_change() {
         provenance_fingerprint: Some(fp1.clone()),
         built_at: "2026-12-08T00:00:00Z".to_string(),
         files,
+        ..Manifest::default()
     };
 
     // Matching provenance fingerprint keeps incremental plan (no full rebuild triggered for provenance).

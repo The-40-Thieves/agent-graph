@@ -958,6 +958,11 @@ impl McpService {
             .as_deref()
             .and_then(|d| load_manifest(&d.join("manifest.json")));
 
+        let health = self
+            .out_dir
+            .as_deref()
+            .and_then(|d| crate::ops::compute_health(d).ok());
+
         let roots_json: Vec<Value> = roots
             .iter()
             .map(|r| {
@@ -976,9 +981,16 @@ impl McpService {
             "counts": counts,
             "schema_version": is_v1.map(|v| if v { 1 } else { 2 }),
             "signer_key_id": self.ctx.signer.key_id(),
+            "redaction_mode": health.as_ref().map(|h| h.redaction_mode.clone()),
+            "db_meta_redaction_mode": health.as_ref().and_then(|h| h.db_meta_redaction_mode.clone()),
+            "excluded_agents": health.as_ref().map(|h| h.excluded_agents.clone()).unwrap_or_default(),
+            "stale": health.as_ref().map(|h| h.stale),
+            "age_secs": health.as_ref().and_then(|h| h.age_secs),
+            "recommended_next_command": health.as_ref().map(|h| h.recommended_next_command.clone()),
             "manifest": manifest.map(|m| json!({
                 "built_at": m.built_at,
                 "text_mode": m.text_mode,
+                "redaction_mode": m.redaction_mode,
                 "schema_fingerprint": m.schema_fingerprint,
                 "derivation_version": m.derivation_version,
                 "tracked_files": m.files.len()
@@ -2464,6 +2476,14 @@ impl McpService {
             })
             .collect();
 
+        let stale_refresh = self.out_dir.as_deref().and_then(|d| {
+            let max_age = std::env::var("AGENT_GRAPH_STALE_REFRESH_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)?;
+            Some(crate::ops::maybe_spawn_stale_refresh(d, max_age, None))
+        });
+
         let data = json!({
             "query": req.query,
             "mode_requested": adv_meta.mode_requested,
@@ -2479,6 +2499,7 @@ impl McpService {
             "has_more": has_more,
             "hits": hits_out,
             "aggregations": aggs_out,
+            "stale_refresh": stale_refresh,
         });
         self.finish_ok(
             "search",

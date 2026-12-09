@@ -1512,6 +1512,24 @@ impl RedactionPolicy for BuiltinRedactionPolicy {
     }
 }
 
+/// Opt-out redaction policy for exports/packs (`--redaction off`) independent of storage policy.
+#[derive(Debug, Clone, Default)]
+pub struct NoopRedactionPolicy;
+
+impl RedactionPolicy for NoopRedactionPolicy {
+    fn policy_name(&self) -> &'static str {
+        "off"
+    }
+
+    fn redact_text(&self, input: &str) -> RedactionOutcome {
+        RedactionOutcome {
+            text: input.to_string(),
+            redactions: BTreeMap::new(),
+            total_hits: 0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Embedder Port (Noop default + Local Loopback HTTP OpenAI/Ollama client)
 // ---------------------------------------------------------------------------

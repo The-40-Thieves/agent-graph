@@ -2,23 +2,32 @@
 
 use agent_graph_core::adapters::{ALL_AGENTS, default_root, home_dir, parse_agent_file};
 use agent_graph_core::host::{
-    ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext, LocalDuckDbStore,
-    LocalHttpEmbedder, NoopEmbedder, RegisteredRoot, SessionFilter, Store,
+    BuiltinRedactionPolicy, ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext,
+    LocalDuckDbStore, LocalHttpEmbedder, NoopEmbedder, NoopRedactionPolicy, RegisteredRoot,
+    SessionFilter, Store,
 };
 use agent_graph_core::manifest::{
-    FileEntry, Manifest, Plan, build_plan_with_provenance, default_agents, history_at_risk,
+    FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
     load_manifest, manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
-    MirrorIndex, capture_file_into_index, compute_gaps, compute_storage_footprint,
-    list_quarantine, load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune,
-    quarantine_file, save_mirror_index, verify_all,
+    MirrorIndex, capture_file_into_index, compute_storage_footprint, list_quarantine,
+    load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
+    save_mirror_index, verify_all,
+};
+use agent_graph_core::ops::{
+    CheckSeverity, OpsConfig, apply_repair_plan, compute_health, exclude_agent, include_agent,
+    load_ops_config, maybe_spawn_stale_refresh, run_doctor, run_selftest, save_ops_config,
+    validate_agent_name, write_repair_plan,
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::provenance::{
     ProvenanceConfig, apply_provenance, pull_remote_db_via_rsync, read_source_stats,
     sync_pull_additive,
+};
+use agent_graph_core::redact::{
+    RedactionMode, SecretRotationBuilder, enforce_emit_redaction, write_rotation_report,
 };
 use agent_graph_core::search::{
     RelatedSessionsQuery, SearchQuery, build_or_refresh_search_index, default_search_index_path,
@@ -26,7 +35,8 @@ use agent_graph_core::search::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    default_local_source_id, mark_pruned_flags, migrate_in_place, print_report, read_counts,
+    default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
+    partition_sessions_by_agents, print_report, write_store_meta,
 };
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use anyhow::{Context, bail};
@@ -49,12 +59,21 @@ struct Cli {
 enum Commands {
     /// Extract transcripts into DuckDB (full or incremental).
     Extract(ExtractArgs),
+    /// Incremental extract + mirror + SQLite FTS5 search index refresh (used by hooks & schedules).
+    Refresh(RefreshArgs),
     /// Migrate an existing v1 DuckDB database in place to v2 without losing pruned rows.
     Migrate(MigrateArgs),
     /// Print summary stats from an existing DuckDB database.
     Report(DbArgs),
-    /// Show manifest freshness, gap states, and database row counts.
-    Status(OutArgs),
+    /// Show operational health, manifest freshness, redaction mode, gap states, and row counts.
+    #[command(visible_alias = "health")]
+    Status(StatusArgs),
+    /// Read-only diagnostics and fingerprint-gated repair plans.
+    Doctor(DoctorArgs),
+    /// Run a self-contained temp-dir smoke test across extract, redaction, mirror, FTS5, pack, and doctor.
+    Selftest(SelftestArgs),
+    /// View and update operational privacy and noisy-agent exclusion configuration (`ops.json`).
+    Config(ConfigArgs),
     /// Show byte footprint across database, mirror chunks, indexes, and quarantine.
     Storage(StorageArgs),
     /// Audited forget by path glob (dry-run by default; writes plan manifest).
@@ -91,10 +110,14 @@ struct ExtractArgs {
     incremental: bool,
     #[arg(long)]
     allow_history_loss: bool,
-    #[arg(long, default_value = "redacted")]
-    text: String,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    redaction: Option<String>,
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     agents: Option<Vec<String>>,
+    #[arg(long = "exclude-agent")]
+    exclude_agents: Vec<String>,
     #[arg(long)]
     limit: Option<usize>,
     #[arg(long = "root")]
@@ -113,6 +136,22 @@ struct ExtractArgs {
     source_id: Option<String>,
     #[arg(long)]
     machines_config: Option<PathBuf>,
+    #[arg(long)]
+    rotation_report: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RefreshArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    quiet: bool,
+    #[arg(long)]
+    no_mirror: bool,
+    #[arg(long)]
+    no_index: bool,
+    #[arg(long)]
+    force_index: bool,
 }
 
 #[derive(Debug, Args)]
@@ -133,6 +172,72 @@ struct DbArgs {
 struct OutArgs {
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    write_plan: bool,
+    #[arg(long)]
+    apply_plan: Option<PathBuf>,
+    #[arg(long)]
+    fingerprint: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SelftestArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    action: ConfigCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Print effective operational configuration (`ops.json`).
+    Show(OutArgs),
+    /// Exclude an agent from future scans without deleting transcript files on disk.
+    ExcludeAgent {
+        agent: String,
+        #[arg(long)]
+        purge_archived: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Re-enable a previously excluded agent.
+    IncludeAgent {
+        agent: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Set default storage redaction mode (`full` or `off`).
+    SetRedaction {
+        mode: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Set stale-threshold duration in seconds (default 900).
+    SetStaleThreshold {
+        secs: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -208,6 +313,8 @@ struct SessionSliceArgs {
     roots_config: Option<PathBuf>,
     #[arg(long)]
     out: Option<PathBuf>,
+    #[arg(long, default_value = "full")]
+    redaction: String,
     #[arg(long)]
     json: bool,
 }
@@ -335,6 +442,10 @@ struct SearchCliArgs {
     embed_url: Option<String>,
     #[arg(long, default_value = "embeddinggemma")]
     embed_model: String,
+    #[arg(long)]
+    stale_refresh: bool,
+    #[arg(long)]
+    stale_max_age_secs: Option<u64>,
     #[arg(long)]
     json: bool,
 }
@@ -480,10 +591,42 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let text_mode = TextMode::parse(&args.text).map_err(anyhow::Error::msg)?;
-    if text_mode == TextMode::Raw && !args.quiet {
-        eprintln!("WARNING: --text raw keeps unredacted credentials in the database.");
+    let ops_cfg = load_ops_config(&out_dir)?;
+    let redaction_mode = match args.redaction.as_deref() {
+        Some(raw) => RedactionMode::parse(raw).map_err(anyhow::Error::msg)?,
+        None if args.text.as_deref() == Some("raw") => RedactionMode::Off,
+        None => ops_cfg.redaction_mode,
+    };
+    let text_mode = match args.text.as_deref() {
+        Some(raw) => TextMode::parse(raw).map_err(anyhow::Error::msg)?,
+        None if redaction_mode == RedactionMode::Off => TextMode::Raw,
+        None => TextMode::TieredRedacted,
+    };
+    if args.redaction.is_some()
+        && redaction_mode == RedactionMode::Off
+        && matches!(text_mode, TextMode::TieredRedacted | TextMode::CompatPreview)
+        && args.text.is_some()
+    {
+        bail!(
+            "conflicting flags: --redaction off cannot be combined with --text {}",
+            text_mode.as_manifest_str()
+        );
     }
+    if args.redaction.as_deref().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "full" | "redacted" | "on"))
+        && text_mode == TextMode::Raw
+        && args.text.is_some()
+    {
+        bail!("conflicting flags: --redaction full cannot be combined with --text raw");
+    }
+    if (text_mode == TextMode::Raw || redaction_mode == RedactionMode::Off) && !args.quiet {
+        eprintln!("WARNING: redaction=off / text=raw keeps unredacted credentials in DuckDB.");
+    }
+
+    let mut excluded_set: BTreeSet<String> = ops_cfg.excluded_agents.into_iter().collect();
+    for raw_excl in &args.exclude_agents {
+        excluded_set.insert(validate_agent_name(raw_excl)?);
+    }
+    let excluded_agents: Vec<String> = excluded_set.iter().cloned().collect();
 
     let (prov_cfg, local_source_id) = load_provenance_and_source(
         &out_dir,
@@ -498,6 +641,8 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             &db_path,
             &manifest_path,
             text_mode,
+            redaction_mode,
+            &excluded_set,
             &prov_cfg,
             &local_source_id,
         );
@@ -519,37 +664,52 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let prov_fp = prov_cfg.fingerprint(&local_source_id);
     let prior_manifest = load_manifest(&manifest_path);
 
-    let plan: Plan = build_plan_with_provenance(
+    let plan: Plan = build_plan_with_options(
         &agents,
         &roots,
         args.incremental,
         db_path.exists(),
         prior_manifest.as_ref(),
         text_mode.as_manifest_str(),
+        redaction_mode.as_str(),
         &fingerprint,
         DERIVATION_VERSION,
         Some(&prov_fp),
+        &excluded_agents,
         args.limit,
     );
 
     let started = Instant::now();
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-    eprintln!("{} -> {} (text={})", plan.summary(), out_dir.display(), args.text);
-
-    let guard = plan.full && db_path.exists() && !args.allow_history_loss;
-    if guard {
-        let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
-        let at_risk = history_at_risk(&db_path, &planned)?;
-        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
-            return Ok(ExitCode::from(3));
-        }
-    }
+    eprintln!(
+        "{} -> {} (text={}, redaction={})",
+        plan.summary(),
+        out_dir.display(),
+        text_mode.as_manifest_str(),
+        redaction_mode.as_str()
+    );
 
     let prior_files = prior_manifest
         .as_ref()
         .map(|m| &m.files)
         .cloned()
         .unwrap_or_default();
+
+    let excluded_archived_paths: Vec<PathBuf> = prior_files
+        .iter()
+        .filter(|(_, e)| excluded_set.contains(&e.agent))
+        .map(|(k, _)| PathBuf::from(k))
+        .collect();
+
+    let guard = plan.full && db_path.exists() && !args.allow_history_loss;
+    if guard {
+        let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        planned.extend(excluded_archived_paths.iter().cloned());
+        let at_risk = history_at_risk(&db_path, &planned)?;
+        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
+            return Ok(ExitCode::from(3));
+        }
+    }
 
     let newly_pruned_sessions: Vec<String> = plan
         .pruned_paths
@@ -580,9 +740,26 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         {
             save_mirror_index(&out_dir, m_idx)?;
         }
+        if db_path.is_file() {
+            let mut store_meta = BTreeMap::new();
+            store_meta.insert(
+                "redaction_mode".to_string(),
+                redaction_mode.as_str().to_string(),
+            );
+            store_meta.insert(
+                "text_mode".to_string(),
+                text_mode.as_manifest_str().to_string(),
+            );
+            store_meta.insert(
+                "schema_version".to_string(),
+                if args.schema_v1 { "1" } else { "3" }.to_string(),
+            );
+            write_store_meta(&db_path, &store_meta)?;
+        }
         let next_manifest = Manifest {
             version: 1,
             text_mode: text_mode.as_manifest_str().to_string(),
+            redaction_mode: redaction_mode.as_str().to_string(),
             schema_fingerprint: fingerprint,
             derivation_version: DERIVATION_VERSION,
             provenance_fingerprint: Some(prov_fp),
@@ -602,15 +779,32 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     const BATCH_MAX_FILES: usize = 32;
     const BATCH_MAX_STEPS: usize = 50_000;
 
-    let mut full_loader = if plan.full {
+    let (preserve_excluded_sessions, mut batch_stale): (bool, BTreeSet<String>) = if plan.full
+        && db_path.is_file()
+        && !args.schema_v1
+        && !excluded_set.is_empty()
+        && !plan.reason.contains("schema")
+        && !is_schema_v1(&db_path).unwrap_or(true)
+    {
+        let (active_sids, excluded_cnt) = partition_sessions_by_agents(&db_path, &excluded_set)?;
+        if excluded_cnt > 0 {
+            (true, active_sids.into_iter().collect())
+        } else {
+            (false, BTreeSet::new())
+        }
+    } else {
+        (false, BTreeSet::new())
+    };
+
+    let mut full_loader = if plan.full && !preserve_excluded_sessions {
         Some(FullStreamLoader::new(&db_path, args.schema_v1)?)
     } else {
         None
     };
-    let mut inc_loader = if plan.full {
-        None
-    } else {
+    let mut inc_loader = if full_loader.is_none() {
         Some(IncrementalStreamLoader::new(&db_path, args.schema_v1)?)
+    } else {
+        None
     };
 
     if let Some(ref mut m_idx) = mirror_idx {
@@ -619,12 +813,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
     let mut batch_steps = 0usize;
-    let mut batch_stale: BTreeSet<String> = BTreeSet::new();
     let mut parsed_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     let mut staged_keys: BTreeSet<String> = BTreeSet::new();
     let mut per_agent_stats: BTreeMap<String, AgentStageStats> = BTreeMap::new();
     let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rot_builder = SecretRotationBuilder::default();
     let mut bad_lines = 0usize;
     let mut skipped_lines = 0usize;
     let mut failed_files = Vec::new();
@@ -647,6 +841,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
                 Ok(mut emit) => {
+                    enforce_emit_redaction(&mut emit, redaction_mode);
                     apply_provenance(&mut emit, &prov_cfg, &local_source_id, "local");
                     if emit.bad_lines > 0 {
                         let _ = quarantine_file(
@@ -668,6 +863,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     }
                     let sess_ids: Vec<String> =
                         emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    rot_builder.record(&emit.secret_findings, agent, &sess_ids, Some(&key));
                     if let Some(ref mut m_idx) = mirror_idx
                         && (emit.bad_lines == 0
                             || !emit.steps.is_empty()
@@ -749,9 +945,21 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     if guard {
-        let at_risk = history_at_risk(&db_path, &staged_paths)?;
-        if refuse_rebuild(&at_risk, &plan.reason, "readable") {
-            drop(full_loader);
+        if full_loader.is_some() {
+            let mut present = staged_paths.clone();
+            present.extend(excluded_archived_paths);
+            let at_risk = history_at_risk(&db_path, &present)?;
+            if refuse_rebuild(&at_risk, &plan.reason, "readable") {
+                drop(full_loader);
+                return Ok(ExitCode::from(3));
+            }
+        } else if !failed_files.is_empty() {
+            eprintln!(
+                "REFUSING rebuild ({}): {} active transcript(s) failed to parse. Database untouched; pass --allow-history-loss to proceed.",
+                plan.reason,
+                failed_files.len()
+            );
+            drop(inc_loader);
             return Ok(ExitCode::from(3));
         }
     }
@@ -760,6 +968,19 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
         (counts, parsed_files)
+    } else if preserve_excluded_sessions {
+        let loader = inc_loader.expect("incremental loader initialized");
+        let counts = loader.finish(&[], &[])?;
+        let mut combined = BTreeMap::new();
+        for (k, entry) in &prior_files {
+            if excluded_set.contains(&entry.agent) {
+                combined.insert(k.clone(), entry.clone());
+            }
+        }
+        for (k, entry) in parsed_files {
+            combined.insert(k, entry);
+        }
+        (counts, combined)
     } else {
         let loader = inc_loader.expect("incremental loader initialized");
         let mut restored_sessions: Vec<String> = Vec::new();
@@ -776,9 +997,34 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         (counts, merged)
     };
 
+    let mut store_meta = BTreeMap::new();
+    store_meta.insert(
+        "redaction_mode".to_string(),
+        redaction_mode.as_str().to_string(),
+    );
+    store_meta.insert(
+        "text_mode".to_string(),
+        text_mode.as_manifest_str().to_string(),
+    );
+    store_meta.insert(
+        "schema_version".to_string(),
+        if args.schema_v1 { "1" } else { "3" }.to_string(),
+    );
+    write_store_meta(&db_path, &store_meta)?;
+
+    let rot_report = rot_builder.finish(now.clone(), redaction_mode);
+    if args.rotation_report.is_some() || rot_report.total_findings > 0 {
+        let rot_path = args
+            .rotation_report
+            .clone()
+            .unwrap_or_else(|| out_dir.join("secret-rotation-report.json"));
+        write_rotation_report(&rot_path, &rot_report)?;
+    }
+
     let next_manifest = Manifest {
         version: 1,
         text_mode: text_mode.as_manifest_str().to_string(),
+        redaction_mode: redaction_mode.as_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
         provenance_fingerprint: Some(prov_fp),
@@ -940,12 +1186,15 @@ fn load_provenance_and_source(
     Ok((cfg, source_id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_extract_from_archive(
     args: &ExtractArgs,
     out_dir: &Path,
     db_path: &Path,
     manifest_path: &Path,
     text_mode: TextMode,
+    redaction_mode: RedactionMode,
+    excluded_set: &BTreeSet<String>,
     prov_cfg: &ProvenanceConfig,
     local_source_id: &str,
 ) -> anyhow::Result<ExitCode> {
@@ -964,7 +1213,12 @@ fn run_extract_from_archive(
     let mut selected: Vec<(&String, &agent_graph_core::mirror::SnapshotEntry)> = index
         .snapshots
         .iter()
-        .filter(|(_, s)| agent_filter.as_ref().is_none_or(|f| f.contains(s.agent.as_str())))
+        .filter(|(_, s)| {
+            !excluded_set.contains(s.agent.as_str())
+                && agent_filter
+                    .as_ref()
+                    .is_none_or(|f| f.contains(s.agent.as_str()))
+        })
         .collect();
     if let Some(lim) = args.limit {
         selected.truncate(lim);
@@ -982,10 +1236,11 @@ fn run_extract_from_archive(
     }
 
     eprintln!(
-        "archive rebuild: {} snapshots -> {} (text={})",
+        "archive rebuild: {} snapshots -> {} (text={}, redaction={})",
         selected.len(),
         out_dir.display(),
-        args.text
+        text_mode.as_manifest_str(),
+        redaction_mode.as_str()
     );
     let tmp = tempfile::tempdir()?;
     let mut loader = FullStreamLoader::new(db_path, args.schema_v1)?;
@@ -996,6 +1251,7 @@ fn run_extract_from_archive(
     let mut next_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut failed_files = Vec::new();
     let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rot_builder = SecretRotationBuilder::default();
 
     let mut by_agent: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (idx, (key, snap)) in selected.into_iter().enumerate() {
@@ -1017,6 +1273,7 @@ fn run_extract_from_archive(
         for (key, snap, staged) in staged_items {
             match parse_agent_file(&snap.agent, &staged, text_mode) {
                 Ok(mut emit) => {
+                    enforce_emit_redaction(&mut emit, redaction_mode);
                     let on_disk = Path::new(&snap.source_path).exists();
                     for s in &mut emit.sessions {
                         s.source_path = snap.source_path.clone();
@@ -1030,6 +1287,12 @@ fn run_extract_from_archive(
                     }
                     let sess_ids: Vec<String> =
                         emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    rot_builder.record(
+                        &emit.secret_findings,
+                        &snap.agent,
+                        &sess_ids,
+                        Some(&snap.source_path),
+                    );
                     next_files.insert(
                         key.to_string(),
                         FileEntry {
@@ -1072,9 +1335,34 @@ fn run_extract_from_archive(
     }
     let counts = loader.finish()?;
     let prov_fp = prov_cfg.fingerprint(local_source_id);
+    let mut store_meta = BTreeMap::new();
+    store_meta.insert(
+        "redaction_mode".to_string(),
+        redaction_mode.as_str().to_string(),
+    );
+    store_meta.insert(
+        "text_mode".to_string(),
+        text_mode.as_manifest_str().to_string(),
+    );
+    store_meta.insert(
+        "schema_version".to_string(),
+        if args.schema_v1 { "1" } else { "3" }.to_string(),
+    );
+    write_store_meta(db_path, &store_meta)?;
+
+    let rot_report = rot_builder.finish(now.clone(), redaction_mode);
+    if args.rotation_report.is_some() || rot_report.total_findings > 0 {
+        let rot_path = args
+            .rotation_report
+            .clone()
+            .unwrap_or_else(|| out_dir.join("secret-rotation-report.json"));
+        write_rotation_report(&rot_path, &rot_report)?;
+    }
+
     let next_manifest = Manifest {
         version: 1,
         text_mode: text_mode.as_manifest_str().to_string(),
+        redaction_mode: redaction_mode.as_str().to_string(),
         schema_fingerprint: fingerprint,
         derivation_version: DERIVATION_VERSION,
         provenance_fingerprint: Some(prov_fp),
@@ -1102,47 +1390,269 @@ fn run_extract_from_archive(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_status(args: OutArgs) -> anyhow::Result<ExitCode> {
-    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
+fn run_refresh(args: RefreshArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let extract_args = ExtractArgs {
+        out: Some(out_dir.clone()),
+        incremental: true,
+        allow_history_loss: false,
+        text: None,
+        redaction: None,
+        agents: None,
+        exclude_agents: Vec::new(),
+        limit: None,
+        roots: Vec::new(),
+        quiet: args.quiet,
+        report: false,
+        schema_v1: false,
+        no_mirror: args.no_mirror,
+        from_archive: false,
+        source_id: None,
+        machines_config: None,
+        rotation_report: None,
+    };
+    let code = run_extract(extract_args)?;
+    if code != ExitCode::SUCCESS {
+        return Ok(code);
+    }
+
     let db_path = out_dir.join("agentgraph.duckdb");
-    let manifest_path = out_dir.join("manifest.json");
+    if !args.no_index && db_path.is_file() {
+        let idx_path = default_search_index_path(&db_path);
+        let model = std::env::var("AGENT_GRAPH_EMBED_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "embeddinggemma".to_string());
+        let embedder = resolve_cli_embedder(false, None, model)?;
+        let stats = build_or_refresh_search_index(
+            &db_path,
+            &idx_path,
+            Some(&*embedder),
+            args.force_index,
+        )?;
+        if !args.quiet {
+            println!(
+                "search_index: {} (docs={}, sessions={}, rebuilt={}, {}ms)",
+                stats.index_path.display(),
+                stats.docs,
+                stats.sessions,
+                stats.rebuilt,
+                stats.duration_ms
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
-    println!("out_dir: {}", out_dir.display());
-    let manifest = load_manifest(&manifest_path);
-    if let Some(ref m) = manifest {
-        let pruned = m.files.values().filter(|f| f.pruned == Some(true)).count();
-        println!(
-            "manifest: built_at={} text_mode={} derivation={} fingerprint={} files={} pruned={}",
-            m.built_at,
-            m.text_mode,
-            m.derivation_version,
-            m.schema_fingerprint,
-            m.files.len(),
-            pruned
-        );
-    } else {
-        println!("manifest: (none)");
+fn run_status(args: StatusArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let report = compute_health(&out_dir)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
     }
 
-    let gaps = compute_gaps(&out_dir, &BTreeMap::new(), manifest.as_ref())?;
-    if gaps.items.is_empty() {
-        println!("gaps: (none tracked)");
-    } else {
-        println!("gaps: {:?}", gaps.counts);
+    println!("out_dir: {}", report.out_dir);
+    println!(
+        "health:  {}  stale={}  age_secs={}  threshold={}s",
+        if report.healthy { "HEALTHY" } else { "NEEDS_ATTENTION" },
+        report.stale,
+        report
+            .age_secs
+            .map_or_else(|| "(unknown)".to_string(), |s| s.to_string()),
+        report.stale_threshold_secs
+    );
+    println!(
+        "privacy: redaction_mode={}  db_meta={}  text_mode={}",
+        report.redaction_mode,
+        report
+            .db_meta_redaction_mode
+            .as_deref()
+            .unwrap_or("(unset)"),
+        report.text_mode.as_deref().unwrap_or("(unset)")
+    );
+    if !report.excluded_agents.is_empty() {
+        println!("excluded_agents: {}", report.excluded_agents.join(", "));
     }
-
-    if db_path.exists() {
-        let counts = read_counts(&db_path)?;
+    println!(
+        "manifest: exists={}  built_at={}",
+        report.manifest_exists,
+        report.built_at.as_deref().unwrap_or("(none)")
+    );
+    if let Some(ref c) = report.counts {
         println!(
-            "db: {} (sessions={}, steps={}, tool_calls={}, file_touches={})",
-            db_path.display(),
-            counts.sessions,
-            counts.steps,
-            counts.tool_calls,
-            counts.file_touches
+            "db: {} (schema=v{}, sessions={}, steps={}, tool_calls={}, file_touches={})",
+            report.database_path,
+            report.schema_version.unwrap_or(1),
+            c.sessions,
+            c.steps,
+            c.tool_calls,
+            c.file_touches
         );
     } else {
         println!("db: (none)");
+    }
+    println!(
+        "search_index: exists={}  fresh={}",
+        report.search_index_exists, report.search_index_fresh
+    );
+    println!(
+        "mirror: snapshots={}  unverified={}  quarantine={}  gaps={:?}",
+        report.mirror_snapshots,
+        report.mirror_unverified,
+        report.quarantine_count,
+        report.gap_counts
+    );
+    for w in &report.warnings {
+        println!("  warning: {w}");
+    }
+    println!("next: {}", report.recommended_next_command);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_doctor_cmd(args: DoctorArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    if let Some(plan_path) = args.apply_plan {
+        let fp = args
+            .fingerprint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .context("--apply-plan requires --fingerprint <sha256> from a dry-run doctor plan")?;
+        let res = apply_repair_plan(&out_dir, &plan_path, fp)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            println!(
+                "Applied repair plan (fingerprint={}, actions={}):",
+                res.fingerprint, res.actions_executed
+            );
+            for line in &res.summary {
+                println!("  - {line}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let report = run_doctor(&out_dir)?;
+    let written_plan = if args.write_plan {
+        write_repair_plan(&out_dir, &report)?
+    } else {
+        None
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if let Some(p) = written_plan {
+            eprintln!("wrote repair plan: {}", p.display());
+        }
+    } else {
+        println!(
+            "Doctor [{}]: {}",
+            report.out_dir,
+            if report.healthy { "HEALTHY" } else { "ISSUES FOUND" }
+        );
+        for c in &report.checks {
+            let tag = match c.severity {
+                CheckSeverity::Pass => "PASS",
+                CheckSeverity::Warn => "WARN",
+                CheckSeverity::Fail => "FAIL",
+            };
+            println!("  [{tag}] {}: {} ({})", c.id, c.summary, c.detail);
+        }
+        if let Some(ref plan) = report.repair_plan {
+            println!("\nDry-run repair plan (fingerprint: {}):", plan.fingerprint);
+            for a in &plan.actions {
+                println!("  - {:?}: {} ({})", a.kind, a.target, a.reason);
+            }
+            if let Some(p) = written_plan {
+                println!(
+                    "Saved plan to {}\nApply with: agent-graph doctor --out \"{}\" --apply-plan \"{}\" --fingerprint {}",
+                    p.display(),
+                    out_dir.display(),
+                    p.display(),
+                    plan.fingerprint
+                );
+            } else {
+                println!("Write plan with: agent-graph doctor --write-plan");
+            }
+        }
+        println!("next: {}", report.recommended_next_command);
+    }
+    Ok(if report.checks.iter().any(|c| c.severity == CheckSeverity::Fail) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn run_selftest_cmd(args: SelftestArgs) -> anyhow::Result<ExitCode> {
+    let report = run_selftest()?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Selftest: {} ({}ms)",
+            if report.passed { "PASS" } else { "FAIL" },
+            report.duration_ms
+        );
+        for c in &report.checks {
+            println!(
+                "  [{}] {}: {}",
+                if c.passed { "PASS" } else { "FAIL" },
+                c.name,
+                c.detail
+            );
+        }
+    }
+    Ok(if report.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn run_config_cmd(args: ConfigArgs) -> anyhow::Result<ExitCode> {
+    match args.action {
+        ConfigCommands::Show(out) => {
+            let out_dir = out.out.unwrap_or_else(default_out_dir);
+            let cfg: OpsConfig = load_ops_config(&out_dir)?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        ConfigCommands::ExcludeAgent {
+            agent,
+            purge_archived,
+            out,
+        } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let res = exclude_agent(&out_dir, &agent, purge_archived)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        ConfigCommands::IncludeAgent { agent, out } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let active_excl = include_agent(&out_dir, &agent)?;
+            println!(
+                "Re-enabled '{}'. Current excluded_agents: {:?}",
+                agent, active_excl
+            );
+        }
+        ConfigCommands::SetRedaction { mode, out } => {
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let parsed = RedactionMode::parse(&mode).map_err(anyhow::Error::msg)?;
+            let mut cfg = load_ops_config(&out_dir)?;
+            cfg.redaction_mode = parsed;
+            save_ops_config(&out_dir, &cfg)?;
+            println!("Default redaction_mode set to '{}'", parsed.as_str());
+        }
+        ConfigCommands::SetStaleThreshold { secs, out } => {
+            if secs == 0 {
+                bail!("stale threshold must be > 0 seconds");
+            }
+            let out_dir = out.unwrap_or_else(default_out_dir);
+            let mut cfg = load_ops_config(&out_dir)?;
+            cfg.stale_threshold_secs = secs;
+            save_ops_config(&out_dir, &cfg)?;
+            println!("stale_threshold_secs set to {secs}s");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1252,7 +1762,12 @@ fn run_quarantine(args: QuarantineArgs) -> anyhow::Result<ExitCode> {
 
 fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let slice_redaction = RedactionMode::parse(&args.redaction).map_err(anyhow::Error::msg)?;
     let mut ctx = HostContext::standalone(&out_dir)?;
+    ctx = match slice_redaction {
+        RedactionMode::Full => ctx.with_redactor(std::sync::Arc::new(BuiltinRedactionPolicy)),
+        RedactionMode::Off => ctx.with_redactor(std::sync::Arc::new(NoopRedactionPolicy)),
+    };
 
     let roots_file = args
         .roots_config
@@ -1486,6 +2001,16 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
     let db_path = out_dir.join("agentgraph.duckdb");
     let embedder = resolve_cli_embedder(false, args.embed_url, args.embed_model)?;
 
+    if args.stale_refresh {
+        let threshold = args.stale_max_age_secs.unwrap_or_else(|| {
+            load_ops_config(&out_dir).map_or(900, |c| c.stale_threshold_secs)
+        });
+        let outcome = maybe_spawn_stale_refresh(&out_dir, threshold, None);
+        if outcome.spawned && !args.json {
+            eprintln!("note: {}", outcome.reason);
+        }
+    }
+
     let chained_ids = if let Some(ref cq) = args.chain_query {
         let first = search_index(
             &db_path,
@@ -1640,6 +2165,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::Extract(args) => run_extract(args),
+        Commands::Refresh(args) => run_refresh(args),
         Commands::Migrate(args) => run_migrate(args),
         Commands::Report(args) => {
             let db = args
@@ -1648,6 +2174,9 @@ fn main() -> ExitCode {
             print_report(&db).map(|()| ExitCode::SUCCESS)
         }
         Commands::Status(args) => run_status(args),
+        Commands::Doctor(args) => run_doctor_cmd(args),
+        Commands::Selftest(args) => run_selftest_cmd(args),
+        Commands::Config(args) => run_config_cmd(args),
         Commands::Storage(args) => run_storage(args),
         Commands::Forget(args) => run_forget(args),
         Commands::Mirror(args) => run_mirror(args),

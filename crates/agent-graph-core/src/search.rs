@@ -495,21 +495,32 @@ fn open_duckdb_ro(db_path: &Path) -> anyhow::Result<DuckConnection> {
         .with_context(|| format!("opening DuckDB read-only at {}", db_path.display()))
 }
 
-fn load_cached_embeddings(index_path: &Path) -> HashMap<(String, String), (usize, Vec<u8>)> {
+type CachedEmbeddings = HashMap<(String, String), (usize, Vec<u8>)>;
+
+fn load_cached_embeddings(index_path: &Path) -> (CachedEmbeddings, Option<(String, usize)>) {
     let mut cached = HashMap::new();
     if !index_path.is_file() {
-        return cached;
+        return (cached, None);
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(con) = SqlConnection::open_with_flags(index_path, flags) else {
-        return cached;
+        return (cached, None);
     };
     let _ = con.busy_timeout(Duration::from_millis(2_000));
+    let meta = read_meta_map(&con);
+    let prior_model = meta
+        .get("embedder_model")
+        .filter(|m| !m.is_empty() && *m != "none")
+        .cloned();
+    let prior_dim = meta
+        .get("embedder_dim")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
     let Ok(mut stmt) = con.prepare("SELECT model, content_hash, dim, vec FROM doc_embeddings") else {
-        return cached;
+        return (cached, None);
     };
     let Ok(mut rows) = stmt.query([]) else {
-        return cached;
+        return (cached, None);
     };
     while let Ok(Some(r)) = rows.next() {
         if let (Ok(model), Ok(chash), Ok(dim_i), Ok(vec)) = (
@@ -522,13 +533,15 @@ fn load_cached_embeddings(index_path: &Path) -> HashMap<(String, String), (usize
             cached.insert((model, chash), (dim, vec));
         }
     }
-    cached
+    let prior = prior_model.map(|m| (m, prior_dim));
+    (cached, prior)
 }
 
 fn populate_index_connection(
     db_path: &Path,
     sql_con: &mut SqlConnection,
     cached_embs: &HashMap<(String, String), (usize, Vec<u8>)>,
+    prior_embed: Option<&(String, usize)>,
     embedder: Option<&dyn Embedder>,
 ) -> anyhow::Result<(usize, usize, usize, usize, String)> {
     create_index_schema(sql_con)?;
@@ -594,10 +607,19 @@ fn populate_index_connection(
 
     let mut pending_embed: Vec<(i64, String, String)> = Vec::new();
     let active_embedder = embedder.filter(|e| e.is_available());
+    let preserve_model = if active_embedder.is_none() {
+        prior_embed.map(|(m, _)| m.clone())
+    } else {
+        None
+    };
     let embed_model = active_embedder
         .map(|e| e.model_id().to_string())
+        .or_else(|| preserve_model.clone())
         .unwrap_or_else(|| "none".to_string());
-    let embed_dim = active_embedder.map_or(0, Embedder::dimension);
+    let embed_dim = active_embedder
+        .map(Embedder::dimension)
+        .or_else(|| prior_embed.map(|(_, d)| *d))
+        .unwrap_or(0);
 
     let tx = sql_con.transaction()?;
     let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) = (0usize, 0usize, 0usize, 0usize);
@@ -782,6 +804,17 @@ fn populate_index_connection(
                 } else if !embed_input.trim().is_empty() {
                     pending_embed.push((doc_id, content_hash, embed_input));
                 }
+            } else if let Some(ref pmodel) = preserve_model
+                && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
+            {
+                ins_emb.execute(params![
+                    doc_id,
+                    pmodel,
+                    i64::try_from(*cdim).unwrap_or(0),
+                    content_hash,
+                    cvec
+                ])?;
+                n_embedded += 1;
             }
         }
     }
@@ -850,7 +883,8 @@ fn populate_index_connection(
     Ok((n_docs, n_sessions, n_files, n_embedded, embed_model))
 }
 
-fn is_index_fresh(
+/// Check whether the SQLite FTS5 search index at `index_path` matches `db_path` and `embedder`.
+pub fn is_index_fresh(
     index_path: &Path,
     db_path: &Path,
     embedder: Option<&dyn Embedder>,
@@ -936,7 +970,7 @@ pub fn build_or_refresh_search_index(
         });
     }
 
-    let cached_embs = load_cached_embeddings(index_path);
+    let (cached_embs, prior_embed) = load_cached_embeddings(index_path);
     let parent = index_path
         .parent()
         .context("search index path must have a parent directory")?;
@@ -947,7 +981,7 @@ pub fn build_or_refresh_search_index(
     let staged = tmp_dir.path().join("search_index.tmp.sqlite");
     let mut con = SqlConnection::open(&staged)?;
     let (docs, sessions, file_links, embedded_docs, model) =
-        populate_index_connection(db_path, &mut con, &cached_embs, embedder)?;
+        populate_index_connection(db_path, &mut con, &cached_embs, prior_embed.as_ref(), embedder)?;
     drop(con);
 
     if index_path.exists() {
@@ -985,7 +1019,7 @@ fn open_or_build_search_conn(
     // Read-only parent directory fallback: build ephemeral in-memory index.
     let mut mem = SqlConnection::open_in_memory()?;
     let empty_cache = HashMap::new();
-    populate_index_connection(db_path, &mut mem, &empty_cache, embedder)?;
+    populate_index_connection(db_path, &mut mem, &empty_cache, None, embedder)?;
     Ok(mem)
 }
 

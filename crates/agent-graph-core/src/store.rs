@@ -542,6 +542,47 @@ pub fn read_counts(db_path: &Path) -> anyhow::Result<TableCounts> {
     query_counts(&con)
 }
 
+/// Persist key/value metadata (`redaction_mode`, `text_mode`, `schema_version`, etc.) inside `db_path`.
+pub fn write_store_meta(db_path: &Path, entries: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let con = Connection::open(db_path)
+        .with_context(|| format!("opening {} for metadata write", db_path.display()))?;
+    con.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
+    )?;
+    let mut stmt = con.prepare(
+        "INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES (?, ?)",
+    )?;
+    for (k, v) in entries {
+        stmt.execute([k.as_str(), v.as_str()])?;
+    }
+    Ok(())
+}
+
+/// Read persisted key/value metadata from `db_path` (empty map when the table does not exist yet).
+pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )
+    .with_context(|| format!("opening {} for metadata read", db_path.display()))?;
+    let has_meta: i64 = con.query_row(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'agent_graph_meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_meta == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = con.prepare("SELECT key, value FROM agent_graph_meta")?;
+    let mut out = BTreeMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
 fn wal_path(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.wal", db_path.display()))
 }
@@ -792,6 +833,31 @@ pub fn load_incremental(
     let mut loader = IncrementalStreamLoader::new(db_path, schema_v1)?;
     loader.replace_batch(emits, stale_sessions)?;
     loader.finish(newly_pruned_sessions, restored_sessions)
+}
+
+/// Partition stored `sessions` against `excluded_agents`, returning
+/// `(session_ids_for_active_agents, count_for_excluded_agents)`.
+pub fn partition_sessions_by_agents(
+    db_path: &Path,
+    excluded_agents: &BTreeSet<String>,
+) -> anyhow::Result<(Vec<String>, usize)> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let mut stmt = con.prepare("SELECT session_id, coalesce(agent, '') FROM sessions")?;
+    let mut active = Vec::new();
+    let mut excluded_count = 0usize;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (sid, agent) = row?;
+        if excluded_agents.contains(&agent) {
+            excluded_count += 1;
+        } else {
+            active.push(sid);
+        }
+    }
+    Ok((active, excluded_count))
 }
 
 /// Delete specific sessions and their dependent rows from an existing DuckDB database.
