@@ -1,0 +1,799 @@
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    overview: null,
+    currentSessionId: null,
+    currentSessionData: null,
+    findHits: [],
+    findCursor: -1,
+  };
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function badge(text, tone) {
+    return el("span", tone ? `badge ${tone}` : "badge", text);
+  }
+
+  async function apiGet(url) {
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) msg = body.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  function setStateBox(id, msg, isError) {
+    const box = $(id);
+    if (!msg) {
+      box.hidden = true;
+      box.textContent = "";
+      box.classList.remove("is-error");
+      return;
+    }
+    box.hidden = false;
+    box.textContent = msg;
+    box.classList.toggle("is-error", Boolean(isError));
+  }
+
+  function switchView(name) {
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.view === name);
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      const show = v.id === `view-${name}`;
+      v.hidden = !show;
+      v.classList.toggle("is-active", show);
+    });
+    if (name === "analytics" && !$("analytics-kpis").childElementCount) {
+      loadAnalytics();
+    }
+    if (name === "file-graph" && !$("fg-picker").childElementCount) {
+      loadFilePicker();
+    }
+  }
+
+  function populateSelect(sel, items, allLabel) {
+    const prev = sel.value;
+    clear(sel);
+    sel.appendChild(el("option", "", allLabel)).value = "";
+    items.forEach((v) => {
+      const opt = el("option", "", v);
+      opt.value = v;
+      sel.appendChild(opt);
+    });
+    if (items.includes(prev)) sel.value = prev;
+  }
+
+  async function loadOverview() {
+    try {
+      const ov = await apiGet("/api/overview");
+      state.overview = ov;
+      $("overview-pill").textContent =
+        `${ov.sessions} sessions · ${ov.steps} steps · ${ov.commit_links} commits (${ov.redaction_mode})`;
+      populateSelect($("f-agent"), ov.agents || [], "All agents");
+      populateSelect($("f-source"), ov.sources || [], "All sources");
+      populateSelect($("f-project"), ov.projects || [], "All projects");
+      populateSelect($("f-tag"), ov.tags || [], "All tags");
+      populateSelect($("a-agent"), ov.agents || [], "All agents");
+      populateSelect($("a-source"), ov.sources || [], "All sources");
+    } catch (err) {
+      $("overview-pill").textContent = `Error: ${err.message}`;
+    }
+  }
+
+  // ---------------- 1. Project & Session Browser ----------------
+
+  async function loadSessions() {
+    const list = $("session-list");
+    clear(list);
+    setStateBox("browser-state", "Loading sessions…", false);
+    const params = new URLSearchParams();
+    if ($("f-q").value.trim()) params.set("q", $("f-q").value.trim());
+    if ($("f-agent").value) params.set("agent", $("f-agent").value);
+    if ($("f-source").value) params.set("source_id", $("f-source").value);
+    if ($("f-project").value) params.set("project", $("f-project").value);
+    if ($("f-tag").value) params.set("tag", $("f-tag").value);
+    params.set("limit", "60");
+
+    try {
+      const data = await apiGet(`/api/sessions?${params.toString()}`);
+      const rows = data.sessions || [];
+      if (!rows.length) {
+        setStateBox("browser-state", "No sessions matched those filters. Clear filters to view all sessions.", false);
+        return;
+      }
+      setStateBox("browser-state", null, false);
+      rows.forEach((s) => {
+        const card = el("article", "card");
+        const titleBtn = el("button", "card-title", s.title || s.session_id);
+        titleBtn.type = "button";
+        titleBtn.addEventListener("click", () => openSession(s.session_id));
+        card.appendChild(titleBtn);
+
+        const badges = el("div", "badges");
+        badges.appendChild(badge(s.agent, "ok"));
+        if (s.source_id) badges.appendChild(badge(`${s.source_kind || "local"}:${s.source_id}`));
+        if (s.model) badges.appendChild(badge(s.model));
+        if (s.commit_badge) {
+          const cb = s.commit_badge;
+          const tone = cb.status === "reverted" ? "err" : "ok";
+          badges.appendChild(badge(`commit ${cb.commit_sha.slice(0, 8)} (${cb.status})`, tone));
+        }
+        if (s.is_subagent) badges.appendChild(badge("subagent", "warn"));
+        if (s.source_pruned) badges.appendChild(badge("archived", "warn"));
+        (s.tags || []).forEach((t) => badges.appendChild(badge(`#${t}`)));
+        card.appendChild(badges);
+
+        const meta = el("div", "muted",
+          `${s.project || "(no project)"} · ${s.n_steps} steps · ${s.n_tool_calls} tools · ${s.ended_at || s.started_at || "-"}`
+        );
+        card.appendChild(meta);
+        list.appendChild(card);
+      });
+    } catch (err) {
+      setStateBox("browser-state", `Failed to load sessions: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- 2. Session Reader + Find-in-session ----------------
+
+  function renderDiffLines(container, lines) {
+    const box = el("div", "diff-box");
+    lines.forEach((raw) => {
+      let cls = "diff-line";
+      if (raw.startsWith("@@")) cls += " diff-hunk";
+      else if (raw.startsWith("+") && !raw.startsWith("+++")) cls += " diff-add";
+      else if (raw.startsWith("-") && !raw.startsWith("---")) cls += " diff-del";
+      box.appendChild(el("div", cls, raw));
+    });
+    container.appendChild(box);
+  }
+
+  async function openSession(sessionId) {
+    state.currentSessionId = sessionId;
+    switchView("reader");
+    const stepsEl = $("reader-steps");
+    const ctxEl = $("reader-context");
+    clear(stepsEl);
+    clear(ctxEl);
+    clear($("reader-badges"));
+    $("reader-heading").textContent = `Loading ${sessionId}…`;
+    setStateBox("reader-state", "Loading transcript, subagents & linked commits…", false);
+
+    try {
+      const data = await apiGet(`/api/sessions/${encodeURIComponent(sessionId)}?limit=400`);
+      state.currentSessionData = data;
+      setStateBox("reader-state", null, false);
+
+      $("reader-heading").textContent = data.title || data.session_id;
+      const rb = $("reader-badges");
+      rb.appendChild(badge(data.agent, "ok"));
+      if (data.source_id) rb.appendChild(badge(`${data.source_kind || "local"}:${data.source_id}`));
+      if (data.model) rb.appendChild(badge(data.model));
+      if (data.project) rb.appendChild(badge(data.project));
+      if (data.git_branch) rb.appendChild(badge(`branch:${data.git_branch}`));
+      (data.tags || []).forEach((t) => rb.appendChild(badge(`#${t}`)));
+
+      if (data.parent_session_id) {
+        const pPanel = el("section", "panel");
+        pPanel.appendChild(el("h3", "", "Parent Session"));
+        const pBtn = el("button", "btn-ghost", data.parent_session_id);
+        pBtn.type = "button";
+        pBtn.addEventListener("click", () => openSession(data.parent_session_id));
+        pPanel.appendChild(pBtn);
+        ctxEl.appendChild(pPanel);
+      }
+
+      if ((data.subagents || []).length) {
+        const subPanel = el("section", "panel");
+        subPanel.appendChild(el("h3", "", `Nested Subagent Runs (${data.subagents.length})`));
+        const wrap = el("div", "badges");
+        data.subagents.forEach((sub) => {
+          const btn = el("button", "btn-ghost", `${sub.agent}: ${sub.title || sub.session_id.slice(0, 12)} (${sub.n_steps} steps)`);
+          btn.type = "button";
+          btn.addEventListener("click", () => openSession(sub.session_id));
+          wrap.appendChild(btn);
+        });
+        subPanel.appendChild(wrap);
+        ctxEl.appendChild(subPanel);
+      }
+
+      if ((data.commits || []).length) {
+        const cPanel = el("section", "panel");
+        cPanel.appendChild(el("h3", "", `Anchored Commits (${data.commits.length})`));
+        data.commits.forEach((c) => {
+          const row = el("div", "chips");
+          row.appendChild(badge(`${c.commit_sha.slice(0, 8)} (${c.status})`, c.status === "reverted" ? "err" : "ok"));
+          row.appendChild(el("span", "", `${c.subject} · agent:${c.agent_lines} human:${c.human_lines}`));
+          cPanel.appendChild(row);
+        });
+        ctxEl.appendChild(cPanel);
+      }
+
+      if ((data.bookmarks || []).length) {
+        const bPanel = el("section", "panel");
+        bPanel.appendChild(el("h3", "", `Bookmarks (${data.bookmarks.length})`));
+        data.bookmarks.forEach((bm) => {
+          bPanel.appendChild(el("div", "muted", `[seq=${bm.seq ?? "-"}] ${bm.note}`));
+        });
+        ctxEl.appendChild(bPanel);
+      }
+
+      const steps = data.steps || [];
+      if (!steps.length) {
+        setStateBox("reader-state", "No steps stored for this session.", false);
+        return;
+      }
+
+      steps.forEach((st) => {
+        const roleCls = st.role === "user" ? "role-user" : st.role === "assistant" ? "role-assistant" : "";
+        const card = el("article", `step-card ${roleCls}`);
+        const head = el("div", "chips");
+        head.appendChild(badge(`#${st.seq} ${st.role}`));
+        head.appendChild(badge(st.kind));
+        if (st.ts) head.appendChild(badge(st.ts));
+        if (st.input_tokens !== null && st.input_tokens !== undefined) {
+          head.appendChild(badge(`in:${st.input_tokens}`));
+        }
+        if (st.output_tokens !== null && st.output_tokens !== undefined) {
+          head.appendChild(badge(`out:${st.output_tokens}`));
+        }
+        if (st.cache_read_tokens) head.appendChild(badge(`cache:${st.cache_read_tokens}`));
+        if (st.cost_usd !== null && st.cost_usd !== undefined) {
+          head.appendChild(badge(`$${Number(st.cost_usd).toFixed(4)}`, "ok"));
+        }
+        card.appendChild(head);
+
+        if (st.text && st.text.trim()) {
+          if (st.is_thinking) {
+            const det = el("details", "searchable-details");
+            det.appendChild(el("summary", "", `Thinking (${st.text.length} chars)`));
+            const pre = el("pre", "searchable-text", st.text);
+            pre.dataset.raw = st.text;
+            det.appendChild(pre);
+            card.appendChild(det);
+          } else {
+            const pre = el("pre", "searchable-text", st.text);
+            pre.dataset.raw = st.text;
+            card.appendChild(pre);
+          }
+        }
+
+        if ((st.tool_calls || []).length || (st.file_touches || []).length) {
+          const det = el("details", "searchable-details");
+          det.appendChild(
+            el("summary", "", `Tools (${(st.tool_calls || []).length}) & File Touches (${(st.file_touches || []).length})`)
+          );
+          (st.tool_calls || []).forEach((tc) => {
+            const tcWrap = el("div", "tool-block");
+            const tcHead = el("div", "chips");
+            const statusTone = tc.ok === false ? "err" : tc.ok === true ? "ok" : "";
+            tcHead.appendChild(badge(`${tc.raw_tool} (${tc.tool_class})`, statusTone));
+            tcWrap.appendChild(tcHead);
+            if (tc.arg_preview) {
+              const pre = el("pre", "searchable-text", tc.arg_preview);
+              pre.dataset.raw = tc.arg_preview;
+              tcWrap.appendChild(pre);
+            }
+            if ((tc.diff_lines || []).length) {
+              renderDiffLines(tcWrap, tc.diff_lines);
+            }
+            det.appendChild(tcWrap);
+          });
+          (st.file_touches || []).forEach((ft) => {
+            const ftText = el("div", "searchable-text muted", `[${ft.op}] ${ft.path} (${ft.fidelity})`);
+            ftText.dataset.raw = `[${ft.op}] ${ft.path} (${ft.fidelity})`;
+            det.appendChild(ftText);
+          });
+          card.appendChild(det);
+        }
+        stepsEl.appendChild(card);
+      });
+
+      runFindInSession();
+    } catch (err) {
+      setStateBox("reader-state", `Failed to load session: ${err.message}`, true);
+    }
+  }
+
+  function highlightElementText(node, queryLower) {
+    const raw = node.dataset.raw || node.textContent || "";
+    clear(node);
+    if (!queryLower) {
+      node.textContent = raw;
+      return 0;
+    }
+    const low = raw.toLowerCase();
+    let idx = 0;
+    let count = 0;
+    while (true) {
+      const pos = low.indexOf(queryLower, idx);
+      if (pos === -1) break;
+      if (pos > idx) node.appendChild(document.createTextNode(raw.slice(idx, pos)));
+      const mark = el("mark", "hit", raw.slice(pos, pos + queryLower.length));
+      node.appendChild(mark);
+      state.findHits.push(mark);
+      count += 1;
+      idx = pos + queryLower.length;
+    }
+    if (idx < raw.length) node.appendChild(document.createTextNode(raw.slice(idx)));
+    return count;
+  }
+
+  function runFindInSession() {
+    const q = $("find-input").value.trim().toLowerCase();
+    state.findHits = [];
+    state.findCursor = -1;
+    document.querySelectorAll("#reader-steps .step-card").forEach((c) => c.classList.remove("has-hit"));
+    document.querySelectorAll("#reader-steps .searchable-text").forEach((node) => {
+      const hits = highlightElementText(node, q);
+      if (hits > 0) {
+        const det = node.closest("details");
+        if (det) det.open = true;
+        const card = node.closest(".step-card");
+        if (card) card.classList.add("has-hit");
+      }
+    });
+    $("find-count").textContent = `${state.findHits.length} matches`;
+    if (state.findHits.length) jumpFind(1);
+  }
+
+  function jumpFind(delta) {
+    if (!state.findHits.length) return;
+    if (state.findCursor >= 0 && state.findHits[state.findCursor]) {
+      state.findHits[state.findCursor].classList.remove("current");
+    }
+    state.findCursor = (state.findCursor + delta + state.findHits.length) % state.findHits.length;
+    const target = state.findHits[state.findCursor];
+    target.classList.add("current");
+    target.scrollIntoView({ block: "center" });
+    $("find-count").textContent = `${state.findCursor + 1} / ${state.findHits.length}`;
+  }
+
+  // ---------------- 3. Analytics View ----------------
+
+  function formatMetric(m, kind) {
+    if (!m) return "-";
+    if (m.status === "na") return `n/a (${m.reason})`;
+    const v = Number(m.value);
+    if (kind === "usd") return `$${v.toFixed(2)}`;
+    if (kind === "pct") return `${(v * 100).toFixed(1)}%`;
+    if (kind === "int") return String(Math.round(v));
+    if (kind === "f1") return v.toFixed(1);
+    return String(v);
+  }
+
+  function renderTimelineSvg(days) {
+    const card = el("section", "panel svg-panel");
+    card.appendChild(el("h3", "", "Daily Tokens & List-Price Cost (recent days)"));
+    if (!days.length) {
+      card.appendChild(el("p", "muted", "No timeline data for selected window."));
+      return card;
+    }
+    const grouped = new Map();
+    days.forEach((d) => {
+      const prev = grouped.get(d.day_utc) || { day: d.day_utc, tokens: 0, cost: 0 };
+      prev.tokens += Number(d.tokens || 0);
+      prev.cost += Number(d.estimated_cost_usd || 0);
+      grouped.set(d.day_utc, prev);
+    });
+    const list = Array.from(grouped.values()).sort((a, b) => a.day.localeCompare(b.day)).slice(-20);
+    const maxTok = Math.max(1, ...list.map((d) => d.tokens));
+    const svgNS = "http://www.w3.org/2000/svg";
+    const w = 640;
+    const h = 180;
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const bw = Math.max(10, Math.floor((w - 20) / list.length) - 4);
+
+    list.forEach((d, idx) => {
+      const bh = Math.max(4, Math.round((d.tokens / maxTok) * (h - 38)));
+      const x = 12 + idx * (bw + 4);
+      const y = h - 22 - bh;
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", String(x));
+      rect.setAttribute("y", String(y));
+      rect.setAttribute("width", String(bw));
+      rect.setAttribute("height", String(bh));
+      rect.setAttribute("rx", "3");
+      rect.setAttribute("fill", "currentColor");
+      rect.setAttribute("opacity", "0.75");
+      const title = document.createElementNS(svgNS, "title");
+      title.textContent = `${d.day}: ${d.tokens.toLocaleString()} tok ($${d.cost.toFixed(2)})`;
+      rect.appendChild(title);
+      svg.appendChild(rect);
+    });
+    card.appendChild(svg);
+    return card;
+  }
+
+  function renderHeatmap(cells) {
+    const card = el("section", "panel");
+    card.appendChild(el("h3", "", "Weekly Activity Heatmap (UTC Weekday x Hour)"));
+    const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const grid = new Map();
+    let maxSteps = 1;
+    cells.forEach((c) => {
+      const key = `${c.weekday_mon0}:${c.hour_utc}`;
+      const tot = (grid.get(key) || 0) + Number(c.steps || 0);
+      grid.set(key, tot);
+      if (tot > maxSteps) maxSteps = tot;
+    });
+
+    const wrap = el("div", "heatmap");
+    wrap.appendChild(el("div", "muted", ""));
+    for (let hr = 0; hr < 24; hr += 1) wrap.appendChild(el("div", "muted", String(hr)));
+    for (let dow = 0; dow < 7; dow += 1) {
+      wrap.appendChild(el("div", "muted", dayNames[dow]));
+      for (let hr = 0; hr < 24; hr += 1) {
+        const v = grid.get(`${dow}:${hr}`) || 0;
+        const cell = el("div", "heat-cell");
+        if (v > 0) {
+          const alpha = (0.18 + 0.82 * (v / maxSteps)).toFixed(2);
+          cell.style.background = `oklch(0.62 0.16 235 / ${alpha})`;
+        }
+        cell.title = `${dayNames[dow]} ${String(hr).padStart(2, "0")}:00 UTC — ${v} steps`;
+        wrap.appendChild(cell);
+      }
+    }
+    card.appendChild(wrap);
+    return card;
+  }
+
+  async function loadAnalytics() {
+    setStateBox("analytics-state", "Computing analytics…", false);
+    const kpis = $("analytics-kpis");
+    const charts = $("analytics-charts");
+    const tables = $("analytics-tables");
+    clear(kpis);
+    clear(charts);
+    clear(tables);
+
+    const params = new URLSearchParams();
+    params.set("days", $("a-days").value);
+    if ($("a-agent").value) params.set("agent", $("a-agent").value);
+    if ($("a-source").value) params.set("source_id", $("a-source").value);
+
+    try {
+      const r = await apiGet(`/api/analytics?${params.toString()}`);
+      setStateBox("analytics-state", null, false);
+      $("pricing-disclaimer").textContent = r.pricing_note;
+
+      [
+        ["Sessions", String(r.total_sessions)],
+        ["List-Price Est.", `$${Number(r.cost_summary.estimated_cost_usd || 0).toFixed(2)}`],
+        ["Overall Cache Hit", formatMetric(r.cache_hit.overall, "pct")],
+        ["Priced / Unpriced Steps", `${r.cost_summary.priced_steps} / ${r.cost_summary.unpriced_steps}`],
+      ].forEach(([label, val]) => {
+        const box = el("div", "kpi");
+        box.appendChild(el("div", "muted", label));
+        box.appendChild(el("div", "val", val));
+        kpis.appendChild(box);
+      });
+
+      charts.appendChild(renderTimelineSvg(r.daily_timeline || []));
+      charts.appendChild(renderHeatmap(r.hourly_heatmap || []));
+
+      const scCard = el("section", "panel table-wrap");
+      scCard.appendChild(el("h3", "", "Per-Agent Efficiency Scorecard"));
+      const tbl = el("table");
+      const thead = tbl.createTHead().insertRow();
+      ["Agent", "Sessions", "Turns", "Total Tokens", "List-Price Cost", "Tok/Resp", "Cache Hit", "Tool Err", "Interrupts", "Subagent"].forEach((h) => {
+        thead.appendChild(el("th", "", h));
+      });
+      const tbody = tbl.createTBody();
+      (r.scorecard || []).forEach((row) => {
+        const tr = tbody.insertRow();
+        [
+          row.agent,
+          row.sessions,
+          row.assistant_turns,
+          formatMetric(row.total_tokens, "int"),
+          formatMetric(row.list_price_cost_usd, "usd"),
+          formatMetric(row.tokens_per_response, "f1"),
+          formatMetric(row.cache_hit_ratio, "pct"),
+          formatMetric(row.tool_error_rate, "pct"),
+          formatMetric(row.interrupts, "int"),
+          formatMetric(row.subagent_usage_rate, "pct"),
+        ].forEach((val) => tr.insertCell().textContent = String(val));
+      });
+      scCard.appendChild(tbl);
+      tables.appendChild(scCard);
+
+      if ((r.mcp_usage || []).length || (r.incidents || []).length) {
+        const rowWrap = el("div", "two-col");
+        const mcpCard = el("section", "panel table-wrap");
+        mcpCard.appendChild(el("h3", "", "Top MCP Usage"));
+        const mt = el("table");
+        const mh = mt.createTHead().insertRow();
+        ["Agent", "Server", "Tool", "Calls", "Errors"].forEach((h) => mh.appendChild(el("th", "", h)));
+        const mb = mt.createTBody();
+        (r.mcp_usage || []).slice(0, 15).forEach((m) => {
+          const tr = mb.insertRow();
+          [m.agent, m.server, m.tool, m.calls, m.errors].forEach((v) => tr.insertCell().textContent = String(v));
+        });
+        mcpCard.appendChild(mt);
+        rowWrap.appendChild(mcpCard);
+
+        const incCard = el("section", "panel table-wrap");
+        incCard.appendChild(el("h3", "", "Bounded Incidents (No Raw Text)"));
+        const it = el("table");
+        const ih = it.createTHead().insertRow();
+        ["Category", "Tool", "Occurrences", "Sessions"].forEach((h) => ih.appendChild(el("th", "", h)));
+        const ib = it.createTBody();
+        (r.incidents || []).slice(0, 15).forEach((inc) => {
+          const tr = ib.insertRow();
+          [inc.category, inc.raw_tool, inc.occurrences, inc.affected_sessions].forEach((v) => tr.insertCell().textContent = String(v));
+        });
+        incCard.appendChild(it);
+        rowWrap.appendChild(incCard);
+        tables.appendChild(rowWrap);
+      }
+    } catch (err) {
+      setStateBox("analytics-state", `Failed to compute analytics: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- 4. File-History Graph View ----------------
+
+  async function loadFilePicker() {
+    const picker = $("fg-picker");
+    clear(picker);
+    try {
+      const q = $("fg-path").value.trim();
+      const data = await apiGet(`/api/files?q=${encodeURIComponent(q)}&limit=18`);
+      const files = data.files || [];
+      if (!files.length) return;
+      files.forEach((f) => {
+        const btn = el("button", "btn-ghost", `${f.path} (${f.touches} touches · ${f.commits} commits)`);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          $("fg-path").value = f.path;
+          loadFileHistoryGraph(f.path);
+        });
+        picker.appendChild(btn);
+      });
+      if (!$("fg-path").value.trim() && files[0]) {
+        $("fg-path").value = files[0].path;
+        loadFileHistoryGraph(files[0].path);
+      }
+    } catch (err) {
+      setStateBox("fg-state", `Failed loading file list: ${err.message}`, true);
+    }
+  }
+
+  async function loadFileHistoryGraph(path) {
+    const targetPath = (path || $("fg-path").value).trim();
+    const svgWrap = $("fg-svg-wrap");
+    const details = $("fg-details");
+    clear(svgWrap);
+    clear(details);
+    svgWrap.hidden = true;
+    if (!targetPath) {
+      setStateBox("fg-state", "Choose or enter a file path above to inspect its cross-agent history graph.", false);
+      return;
+    }
+    setStateBox("fg-state", `Loading file-history graph for ${targetPath}…`, false);
+
+    try {
+      const data = await apiGet(`/api/file-history?path=${encodeURIComponent(targetPath)}&limit=60`);
+      const touches = data.touches || [];
+      if (!touches.length) {
+        setStateBox("fg-state", `No touches recorded for '${targetPath}'.`, false);
+        return;
+      }
+      setStateBox("fg-state", null, false);
+
+      // Build interactive SVG: Agents -> Sessions -> Anchored Commits
+      const agents = Array.from(new Set(touches.map((t) => t.agent)));
+      const sessions = [];
+      const sessSeen = new Set();
+      touches.forEach((t) => {
+        if (!sessSeen.has(t.session_id)) {
+          sessSeen.add(t.session_id);
+          sessions.push({ id: t.session_id, agent: t.agent, label: `${t.agent}: ${t.session_id.slice(0, 12)}` });
+        }
+      });
+      const commits = [];
+      const comSeen = new Set();
+      touches.forEach((t) => {
+        if (t.commit_sha && !comSeen.has(t.commit_sha)) {
+          comSeen.add(t.commit_sha);
+          commits.push({
+            sha: t.commit_sha,
+            status: t.commit_status || "landed",
+            subject: t.commit_subject || "",
+            session_id: t.session_id,
+          });
+        }
+      });
+
+      const rows = Math.max(agents.length, sessions.length, commits.length, 1);
+      const h = Math.max(180, rows * 52 + 44);
+      const w = 980;
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+      const addLabel = (x, y, txt) => {
+        const t = document.createElementNS(svgNS, "text");
+        t.setAttribute("x", String(x));
+        t.setAttribute("y", String(y));
+        t.setAttribute("fill", "currentColor");
+        t.setAttribute("font-size", "12");
+        t.setAttribute("font-weight", "700");
+        t.textContent = txt;
+        svg.appendChild(t);
+      };
+      addLabel(20, 20, "Agents");
+      addLabel(290, 20, "Sessions (click to inspect)");
+      addLabel(660, 20, "Anchored Commits");
+
+      const agentPos = new Map();
+      agents.forEach((a, i) => {
+        const y = 40 + i * 48;
+        agentPos.set(a, { x: 200, y: y + 15 });
+        const g = document.createElementNS(svgNS, "g");
+        const r = document.createElementNS(svgNS, "rect");
+        r.setAttribute("x", "20");
+        r.setAttribute("y", String(y));
+        r.setAttribute("width", "180");
+        r.setAttribute("height", "30");
+        r.setAttribute("rx", "6");
+        r.setAttribute("fill", "oklch(0.55 0.14 240 / 0.18)");
+        r.setAttribute("stroke", "oklch(0.58 0.15 240)");
+        const tx = document.createElementNS(svgNS, "text");
+        tx.setAttribute("x", "32");
+        tx.setAttribute("y", String(y + 19));
+        tx.setAttribute("fill", "currentColor");
+        tx.setAttribute("font-size", "12");
+        tx.textContent = a;
+        g.append(r, tx);
+        svg.appendChild(g);
+      });
+
+      const sessPos = new Map();
+      sessions.slice(0, 18).forEach((s, i) => {
+        const y = 40 + i * 48;
+        sessPos.set(s.id, { inX: 290, outX: 570, y: y + 15 });
+        const aP = agentPos.get(s.agent);
+        if (aP) {
+          const line = document.createElementNS(svgNS, "path");
+          line.setAttribute("d", `M ${aP.x} ${aP.y} C 245 ${aP.y}, 245 ${y + 15}, 290 ${y + 15}`);
+          line.setAttribute("fill", "none");
+          line.setAttribute("stroke", "currentColor");
+          line.setAttribute("opacity", "0.35");
+          svg.appendChild(line);
+        }
+        const g = document.createElementNS(svgNS, "g");
+        g.style.cursor = "pointer";
+        g.addEventListener("click", () => openSession(s.id));
+        const r = document.createElementNS(svgNS, "rect");
+        r.setAttribute("x", "290");
+        r.setAttribute("y", String(y));
+        r.setAttribute("width", "280");
+        r.setAttribute("height", "30");
+        r.setAttribute("rx", "6");
+        r.setAttribute("fill", "oklch(0.6 0.12 160 / 0.16)");
+        r.setAttribute("stroke", "oklch(0.62 0.14 160)");
+        const tx = document.createElementNS(svgNS, "text");
+        tx.setAttribute("x", "302");
+        tx.setAttribute("y", String(y + 19));
+        tx.setAttribute("fill", "currentColor");
+        tx.setAttribute("font-size", "12");
+        tx.textContent = s.label;
+        g.append(r, tx);
+        svg.appendChild(g);
+      });
+
+      commits.slice(0, 18).forEach((c, i) => {
+        const y = 40 + i * 48;
+        const sP = sessPos.get(c.session_id);
+        if (sP) {
+          const line = document.createElementNS(svgNS, "path");
+          line.setAttribute("d", `M ${sP.outX} ${sP.y} C 615 ${sP.y}, 615 ${y + 15}, 660 ${y + 15}`);
+          line.setAttribute("fill", "none");
+          line.setAttribute("stroke", c.status === "reverted" ? "oklch(0.62 0.18 25)" : "oklch(0.62 0.15 150)");
+          line.setAttribute("stroke-width", "1.8");
+          svg.appendChild(line);
+        }
+        const r = document.createElementNS(svgNS, "rect");
+        r.setAttribute("x", "660");
+        r.setAttribute("y", String(y));
+        r.setAttribute("width", "300");
+        r.setAttribute("height", "30");
+        r.setAttribute("rx", "6");
+        r.setAttribute("fill", c.status === "reverted" ? "oklch(0.62 0.18 25 / 0.16)" : "oklch(0.62 0.15 150 / 0.16)");
+        r.setAttribute("stroke", c.status === "reverted" ? "oklch(0.62 0.18 25)" : "oklch(0.62 0.15 150)");
+        const tx = document.createElementNS(svgNS, "text");
+        tx.setAttribute("x", "670");
+        tx.setAttribute("y", String(y + 19));
+        tx.setAttribute("fill", "currentColor");
+        tx.setAttribute("font-size", "12");
+        tx.textContent = `${c.sha.slice(0, 8)} [${c.status}] ${c.subject.slice(0, 26)}`;
+        svg.append(r, tx);
+      });
+
+      svgWrap.appendChild(svg);
+      svgWrap.hidden = false;
+
+      const tPanel = el("section", "panel table-wrap");
+      tPanel.appendChild(el("h3", "", `Touches & Linked Commits (${touches.length})`));
+      const tbl = el("table");
+      const th = tbl.createTHead().insertRow();
+      ["When", "Agent", "Op / Fidelity", "Session", "Commit & Attribution"].forEach((col) => th.appendChild(el("th", "", col)));
+      const tb = tbl.createTBody();
+      touches.forEach((t) => {
+        const tr = tb.insertRow();
+        tr.insertCell().textContent = t.ts || "-";
+        tr.insertCell().appendChild(badge(t.agent));
+        tr.insertCell().textContent = `${t.op} (${t.fidelity})`;
+        const sBtn = el("button", "btn-ghost", t.session_id.slice(0, 16));
+        sBtn.type = "button";
+        sBtn.addEventListener("click", () => openSession(t.session_id));
+        tr.insertCell().appendChild(sBtn);
+
+        const cCell = tr.insertCell();
+        if (t.commit_sha) {
+          cCell.appendChild(badge(`${t.commit_sha.slice(0, 8)} (${t.commit_status})`, t.commit_status === "reverted" ? "err" : "ok"));
+          cCell.appendChild(document.createTextNode(` ${t.commit_subject || ""} [agent:${t.agent_lines ?? 0} human:${t.human_lines ?? 0}]`));
+          if (t.diff_preview) {
+            const det = el("details");
+            det.appendChild(el("summary", "", "Diff preview"));
+            det.appendChild(el("pre", "", t.diff_preview));
+            cCell.appendChild(det);
+          }
+        } else {
+          cCell.textContent = "-";
+        }
+      });
+      tPanel.appendChild(tbl);
+      details.appendChild(tPanel);
+    } catch (err) {
+      setStateBox("fg-state", `Failed loading file history: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- Event Wiring ----------------
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  $("btn-apply-filters").addEventListener("click", loadSessions);
+  $("f-q").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadSessions();
+  });
+  $("btn-back-browser").addEventListener("click", () => switchView("browser"));
+  $("find-input").addEventListener("input", runFindInSession);
+  $("btn-find-prev").addEventListener("click", () => jumpFind(-1));
+  $("btn-find-next").addEventListener("click", () => jumpFind(1));
+  $("btn-expand-all").addEventListener("click", () => {
+    document.querySelectorAll("#reader-steps details").forEach((d) => { d.open = true; });
+  });
+  $("btn-collapse-all").addEventListener("click", () => {
+    document.querySelectorAll("#reader-steps details").forEach((d) => { d.open = false; });
+  });
+  $("btn-load-analytics").addEventListener("click", loadAnalytics);
+  $("btn-fg-search").addEventListener("click", () => loadFileHistoryGraph());
+  $("fg-path").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadFileHistoryGraph();
+  });
+
+  loadOverview().then(loadSessions);
+})();

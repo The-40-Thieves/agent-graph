@@ -1,0 +1,1279 @@
+//! Local read-only web UI (`THE-1838`) bound strictly to loopback (`127.0.0.1`, `::1`)
+//! or Tailscale tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+//! Serves the project/session browser, threaded session reader with diffs and
+//! find-in-session, `THE-1833` analytics views, and `THE-1836` file-history graph view.
+
+use crate::analytics::{AnalyticsQuery, AnalyticsReport, query_full_analytics};
+use crate::git_anchor::{CommitTouchBadge, query_session_commit_badges};
+use crate::paths::path_key;
+use crate::redact::{RedactionMode, redact_text_for_mode};
+use crate::session_ops::{AnnotationsStore, BookmarkEntry, load_annotations};
+use crate::store::{con_has_provenance, is_schema_v1};
+use anyhow::{Context, bail};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderValue, Request, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use duckdb::types::Value as DuckVal;
+use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const STYLES_CSS: &str = include_str!("../assets/styles.css");
+const APP_JS: &str = include_str!("../assets/app.js");
+
+const MAX_LIST_LIMIT: usize = 200;
+const MAX_STEP_LIMIT: usize = 500;
+const MAX_DIFF_LINES: usize = 160;
+
+// ---------------------------------------------------------------------------
+// 1. Strict Localhost / Tailnet Bind Guard
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `ip` is a loopback (`127.0.0.0/8`, `::1`) or Tailscale tailnet
+/// address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Rejects `0.0.0.0`, `::`, LAN, and public IPs.
+#[must_use]
+pub fn is_allowed_local_or_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_ipv4(v4),
+        IpAddr::V6(v6) => is_allowed_ipv6(v6),
+    }
+}
+
+fn is_allowed_ipv4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return true;
+    }
+    // Tailscale CGNAT space: 100.64.0.0/10
+    let bits = u32::from(v4);
+    (bits & 0xFFC0_0000) == 0x6440_0000
+}
+
+fn is_allowed_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() {
+        return true;
+    }
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_allowed_ipv4(mapped);
+    }
+    let segs = v6.segments();
+    // Tailscale ULA prefix: fd7a:115c:a1e0::/48
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+}
+
+/// Parse and validate `--bind` host/IP strictly against loopback or Tailscale ranges.
+pub fn parse_and_validate_bind_ip(raw: &str) -> anyhow::Result<IpAddr> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        trimmed
+    };
+    let ip: IpAddr = candidate
+        .parse()
+        .with_context(|| format!("invalid bind IP '{raw}' (expected 127.0.0.1, ::1, or tailnet IP)"))?;
+    if !is_allowed_local_or_tailnet_ip(ip) {
+        bail!(
+            "refusing non-local bind address '{ip}': UI may bind only to loopback (127.0.0.1, ::1) or Tailscale tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48)"
+        );
+    }
+    Ok(ip)
+}
+
+// ---------------------------------------------------------------------------
+// 2. App State & Server Construction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WebUiConfig {
+    pub db_path: PathBuf,
+    pub out_dir: PathBuf,
+    pub bind_ip: IpAddr,
+    pub port: u16,
+    pub redaction: RedactionMode,
+}
+
+#[derive(Clone)]
+pub struct UiState {
+    pub db_path: PathBuf,
+    pub out_dir: PathBuf,
+    pub redaction: RedactionMode,
+}
+
+impl UiState {
+    fn redact(&self, s: &str) -> String {
+        redact_text_for_mode(s, self.redaction)
+    }
+
+    fn redact_opt(&self, s: Option<String>) -> Option<String> {
+        s.map(|v| self.redact(&v))
+    }
+}
+
+/// Bind an Axum TCP listener on validated local/tailnet IP + `cfg.port` and return `(addr, router)`.
+pub async fn bind_web_ui(cfg: WebUiConfig) -> anyhow::Result<(SocketAddr, Router)> {
+    if !is_allowed_local_or_tailnet_ip(cfg.bind_ip) {
+        bail!("refusing disallowed bind IP {}", cfg.bind_ip);
+    }
+    if !cfg.db_path.is_file() {
+        bail!("DuckDB store not found at {}", cfg.db_path.display());
+    }
+    let state = Arc::new(UiState {
+        db_path: cfg.db_path,
+        out_dir: cfg.out_dir,
+        redaction: cfg.redaction,
+    });
+    let app = build_router(state);
+    let listener = TcpListener::bind(SocketAddr::new(cfg.bind_ip, cfg.port)).await?;
+    let local_addr = listener.local_addr()?;
+    // Retain ownership boundary by dropping listener here? No — callers call `serve_web_ui` or drop?
+    // Return router + listener in separate helper `bind_listener`.
+    drop(listener);
+    Ok((local_addr, app))
+}
+
+/// Bind TCP listener and return `(SocketAddr, TcpListener, Router)` cleanly for tests & CLI.
+pub async fn prepare_web_ui(cfg: WebUiConfig) -> anyhow::Result<(SocketAddr, TcpListener, Router)> {
+    if !is_allowed_local_or_tailnet_ip(cfg.bind_ip) {
+        bail!("refusing disallowed bind IP {}", cfg.bind_ip);
+    }
+    if !cfg.db_path.is_file() {
+        bail!("DuckDB store not found at {}", cfg.db_path.display());
+    }
+    let state = Arc::new(UiState {
+        db_path: cfg.db_path,
+        out_dir: cfg.out_dir,
+        redaction: cfg.redaction,
+    });
+    let app = build_router(state);
+    let listener = TcpListener::bind(SocketAddr::new(cfg.bind_ip, cfg.port)).await?;
+    let local_addr = listener.local_addr()?;
+    Ok((local_addr, listener, app))
+}
+
+/// Start the read-only local web UI server blocking on a multi-threaded Tokio runtime.
+pub fn run_web_ui_blocking(cfg: WebUiConfig) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let (addr, listener, app) = prepare_web_ui(cfg).await?;
+        eprintln!("agent-graph UI listening (read-only) on http://{addr}");
+        axum::serve(listener, app).await?;
+        Ok(())
+    })
+}
+
+/// Build the strictly read-only GET router with CSP and security headers.
+pub fn build_router(state: Arc<UiState>) -> Router {
+    Router::new()
+        .route("/", get(handle_index))
+        .route("/styles.css", get(handle_styles))
+        .route("/app.js", get(handle_js))
+        .route("/api/overview", get(handle_overview))
+        .route("/api/sessions", get(handle_sessions))
+        .route("/api/sessions/{session_id}", get(handle_session_detail))
+        .route("/api/analytics", get(handle_analytics))
+        .route("/api/files", get(handle_files))
+        .route("/api/file-history", get(handle_file_history))
+        .layer(middleware::from_fn(security_headers_mw))
+        .with_state(state)
+}
+
+async fn security_headers_mw(req: Request<axum::body::Body>, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+async fn handle_index() -> impl IntoResponse {
+    Html(INDEX_HTML)
+}
+
+async fn handle_styles() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLES_CSS,
+    )
+}
+
+async fn handle_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+}
+
+struct ApiError(anyhow::Error, StatusCode);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.1, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+    }
+}
+
+fn open_ro(db_path: &Path) -> anyhow::Result<Connection> {
+    Ok(Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?)
+}
+
+fn table_exists(con: &Connection, table: &str) -> bool {
+    con.query_row(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE lower(table_name) = lower(?)",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn has_step_cost(con: &Connection) -> bool {
+    con.prepare("SELECT cost_usd FROM steps LIMIT 0").is_ok()
+}
+
+fn opt_duck(s: Option<&str>) -> DuckVal {
+    match s.filter(|v| !v.trim().is_empty()) {
+        Some(v) => DuckVal::Text(v.to_string()),
+        None => DuckVal::Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Handlers: Overview & Sessions Browser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct OverviewPayload {
+    pub sessions: i64,
+    pub steps: i64,
+    pub tool_calls: i64,
+    pub file_touches: i64,
+    pub commit_links: i64,
+    pub bookmarks: usize,
+    pub redaction_mode: String,
+    pub agents: Vec<String>,
+    pub sources: Vec<String>,
+    pub projects: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+async fn handle_overview(State(st): State<Arc<UiState>>) -> Result<Json<OverviewPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || compute_overview(&st))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|e| ApiError(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(payload))
+}
+
+pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
+    let con = open_ro(&st.db_path)?;
+    let v1 = is_schema_v1(&st.db_path)?;
+    let has_prov = con_has_provenance(&con)?;
+    let ann = load_annotations(&st.out_dir).unwrap_or_default();
+
+    let sessions: i64 = con.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+    let steps: i64 = con.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))?;
+    let tool_calls: i64 = con.query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))?;
+    let file_touches: i64 =
+        con.query_row("SELECT COUNT(*) FROM file_touches", [], |r| r.get(0))?;
+    let commit_links: i64 = if table_exists(&con, "commit_links") {
+        con.query_row("SELECT COUNT(*) FROM commit_links", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut agents = BTreeSet::new();
+    let mut stmt = con.prepare("SELECT DISTINCT agent FROM sessions WHERE agent IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Ok(a) = r.get::<_, String>(0) {
+            agents.insert(a);
+        }
+    }
+
+    let mut sources = BTreeSet::new();
+    if !v1 && has_prov {
+        let mut s_stmt =
+            con.prepare("SELECT DISTINCT coalesce(source_id, 'local') FROM sessions")?;
+        let mut s_rows = s_stmt.query([])?;
+        while let Some(r) = s_rows.next()? {
+            if let Ok(src) = r.get::<_, String>(0) {
+                sources.insert(src);
+            }
+        }
+    } else {
+        sources.insert("local".to_string());
+    }
+
+    let mut projects = BTreeSet::new();
+    let mut p_stmt =
+        con.prepare("SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND project != ''")?;
+    let mut p_rows = p_stmt.query([])?;
+    while let Some(r) = p_rows.next()? {
+        if let Ok(p) = r.get::<_, String>(0) {
+            projects.insert(st.redact(&p));
+        }
+    }
+    for sa in ann.sessions.values() {
+        if let Some(ref mp) = sa.manual_project {
+            projects.insert(st.redact(mp));
+        }
+    }
+
+    let mut tags = BTreeSet::new();
+    for bm in &ann.bookmarks {
+        for t in &bm.tags {
+            tags.insert(t.clone());
+        }
+    }
+    for sa in ann.sessions.values() {
+        for t in &sa.tags {
+            tags.insert(t.clone());
+        }
+    }
+
+    Ok(OverviewPayload {
+        sessions,
+        steps,
+        tool_calls,
+        file_touches,
+        commit_links,
+        bookmarks: ann.bookmarks.len(),
+        redaction_mode: st.redaction.as_str().to_string(),
+        agents: agents.into_iter().collect(),
+        sources: sources.into_iter().collect(),
+        projects: projects.into_iter().collect(),
+        tags: tags.into_iter().collect(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionsParams {
+    pub project: Option<String>,
+    pub agent: Option<String>,
+    pub source_id: Option<String>,
+    pub q: Option<String>,
+    pub tag: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionCard {
+    pub session_id: String,
+    pub agent: String,
+    pub source_id: String,
+    pub source_kind: String,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub git_branch: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+    pub n_steps: i64,
+    pub n_tool_calls: i64,
+    pub source_pruned: bool,
+    pub tags: Vec<String>,
+    pub commit_badge: Option<CommitTouchBadge>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionsPayload {
+    pub sessions: Vec<SessionCard>,
+}
+
+async fn handle_sessions(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<SessionsParams>,
+) -> Result<Json<SessionsPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_sessions_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|e| ApiError(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(payload))
+}
+
+pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<SessionsPayload> {
+    let con = open_ro(&st.db_path)?;
+    let v1 = is_schema_v1(&st.db_path)?;
+    let has_prov = con_has_provenance(&con)?;
+    let ann = load_annotations(&st.out_dir).unwrap_or_default();
+
+    let limit = q.limit.unwrap_or(60).clamp(1, MAX_LIST_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let proj_low = q
+        .project
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let tag_low = q
+        .tag
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let extra_cols = if v1 {
+        "FALSE AS is_subagent, NULL::VARCHAR AS parent_session_id, FALSE AS source_pruned"
+    } else {
+        "coalesce(is_subagent, FALSE), parent_session_id, coalesce(source_pruned, FALSE)"
+    };
+    let prov_cols = if !v1 && has_prov {
+        "coalesce(source_id, 'local'), coalesce(source_kind, 'local')"
+    } else {
+        "'local', 'local'"
+    };
+    let src_col = if !v1 && has_prov {
+        "coalesce(source_id, 'local')"
+    } else {
+        "'local'"
+    };
+
+    let sql = format!(
+        "SELECT session_id, agent, title, project, model, git_branch, \
+                started_at::VARCHAR, ended_at::VARCHAR, \
+                coalesce(n_steps, 0)::BIGINT, coalesce(n_tool_calls, 0)::BIGINT, \
+                {extra_cols}, {prov_cols} \
+         FROM sessions \
+         WHERE (? IS NULL OR agent = ?) \
+           AND (? IS NULL OR {src_col} = ?) \
+         ORDER BY ended_at DESC NULLS LAST, session_id ASC"
+    );
+
+    let params_vec = vec![
+        opt_duck(q.agent.as_deref()),
+        opt_duck(q.agent.as_deref()),
+        opt_duck(q.source_id.as_deref()),
+        opt_duck(q.source_id.as_deref()),
+    ];
+    let mut stmt = con.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(params_vec))?;
+
+    let mut candidates = Vec::new();
+    let mut skipped = 0usize;
+    while let Some(r) = rows.next()? {
+        let sid: String = r.get(0)?;
+        let agent: String = r.get(1)?;
+        let title: Option<String> = r.get(2)?;
+        let project: Option<String> = r.get(3)?;
+        let model: Option<String> = r.get(4)?;
+        let git_branch: Option<String> = r.get(5)?;
+        let started_at: Option<String> = r.get(6)?;
+        let ended_at: Option<String> = r.get(7)?;
+        let n_steps: i64 = r.get(8)?;
+        let n_tool_calls: i64 = r.get(9)?;
+        let is_subagent: bool = r.get(10)?;
+        let parent_session_id: Option<String> = r.get(11)?;
+        let source_pruned: bool = r.get(12)?;
+        let source_id: String = r.get(13)?;
+        let source_kind: String = r.get(14)?;
+
+        let s_ann = ann.sessions.get(&sid);
+        let eff_proj = s_ann
+            .and_then(|a| a.manual_project.clone())
+            .or(project);
+        let tags = s_ann.map(|a| a.tags.clone()).unwrap_or_default();
+
+        if let Some(ref pf) = proj_low {
+            let matched = eff_proj
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(pf));
+            if !matched {
+                continue;
+            }
+        }
+        if let Some(ref tf) = tag_low
+            && !tags.iter().any(|t| t.to_ascii_lowercase() == *tf)
+        {
+            continue;
+        }
+        if let Some(ref ql) = q_low {
+            let hay = format!(
+                "{} {} {} {} {}",
+                sid,
+                title.as_deref().unwrap_or(""),
+                model.as_deref().unwrap_or(""),
+                git_branch.as_deref().unwrap_or(""),
+                eff_proj.as_deref().unwrap_or(""),
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(ql) {
+                continue;
+            }
+        }
+
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        candidates.push((
+            sid,
+            agent,
+            source_id,
+            source_kind,
+            title,
+            eff_proj,
+            model,
+            git_branch,
+            started_at,
+            ended_at,
+            is_subagent,
+            parent_session_id,
+            n_steps,
+            n_tool_calls,
+            source_pruned,
+            tags,
+        ));
+        if candidates.len() >= limit {
+            break;
+        }
+    }
+
+    let sids: Vec<String> = candidates.iter().map(|c| c.0.clone()).collect();
+    let badges = query_session_commit_badges(&st.db_path, Some(&sids));
+
+    let sessions = candidates
+        .into_iter()
+        .map(
+            |(
+                session_id,
+                agent,
+                source_id,
+                source_kind,
+                title,
+                project,
+                model,
+                git_branch,
+                started_at,
+                ended_at,
+                is_subagent,
+                parent_session_id,
+                n_steps,
+                n_tool_calls,
+                source_pruned,
+                tags,
+            )| {
+                let mut cb = badges.get(&session_id).cloned();
+                if let Some(ref mut badge) = cb {
+                    badge.subject = st.redact(&badge.subject);
+                }
+                SessionCard {
+                    session_id,
+                    agent,
+                    source_id,
+                    source_kind,
+                    title: st.redact_opt(title),
+                    project: st.redact_opt(project),
+                    model,
+                    git_branch: st.redact_opt(git_branch),
+                    started_at,
+                    ended_at,
+                    is_subagent,
+                    parent_session_id,
+                    n_steps,
+                    n_tool_calls,
+                    source_pruned,
+                    tags,
+                    commit_badge: cb,
+                }
+            },
+        )
+        .collect();
+
+    Ok(SessionsPayload { sessions })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Handler: Threaded Session Reader (Diffs, Subagents, Tokens, Commits)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SessionDetailParams {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiToolCall {
+    pub call_id: String,
+    pub raw_tool: String,
+    pub tool_class: String,
+    pub ok: Option<bool>,
+    pub nested: bool,
+    pub arg_preview: Option<String>,
+    pub diff_lines: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiFileTouch {
+    pub path: String,
+    pub op: String,
+    pub fidelity: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiStep {
+    pub step_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub kind: String,
+    pub ts: Option<String>,
+    pub is_thinking: bool,
+    pub text: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+    pub tool_calls: Vec<UiToolCall>,
+    pub file_touches: Vec<UiFileTouch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SubagentSummary {
+    pub session_id: String,
+    pub agent: String,
+    pub title: Option<String>,
+    pub n_steps: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionCommitSummary {
+    pub commit_sha: String,
+    pub status: String,
+    pub subject: String,
+    pub agent_lines: i64,
+    pub human_lines: i64,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionDetailPayload {
+    pub session_id: String,
+    pub agent: String,
+    pub source_id: String,
+    pub source_kind: String,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub git_branch: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub tags: Vec<String>,
+    pub bookmarks: Vec<BookmarkEntry>,
+    pub subagents: Vec<SubagentSummary>,
+    pub commits: Vec<SessionCommitSummary>,
+    pub steps: Vec<UiStep>,
+}
+
+fn extract_tool_diff_lines(preview: Option<&str>, redact_fn: &dyn Fn(&str) -> String) -> Vec<String> {
+    let Some(raw) = preview else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        if let Some(patch) = val.get("patch").or_else(|| val.get("diff")).and_then(Value::as_str) {
+            for l in patch.lines().take(MAX_DIFF_LINES) {
+                lines.push(redact_fn(l));
+            }
+            return lines;
+        }
+        let old_s = val.get("old_string").or_else(|| val.get("TargetContent")).and_then(Value::as_str);
+        let new_s = val.get("new_string").or_else(|| val.get("ReplacementContent")).and_then(Value::as_str);
+        if old_s.is_some() || new_s.is_some() {
+            lines.push("@@ edit @@".to_string());
+            if let Some(o) = old_s {
+                for l in o.lines().take(MAX_DIFF_LINES / 2) {
+                    lines.push(format!("-{}", redact_fn(l)));
+                }
+            }
+            if let Some(n) = new_s {
+                for l in n.lines().take(MAX_DIFF_LINES / 2) {
+                    lines.push(format!("+{}", redact_fn(l)));
+                }
+            }
+            return lines;
+        }
+        if let Some(edits) = val.get("edits").and_then(Value::as_array) {
+            for (idx, ed) in edits.iter().enumerate() {
+                if lines.len() >= MAX_DIFF_LINES {
+                    break;
+                }
+                lines.push(format!("@@ edit {} @@", idx + 1));
+                if let Some(o) = ed.get("Target").or_else(|| ed.get("old_string")).and_then(Value::as_str) {
+                    for l in o.lines().take(40) {
+                        lines.push(format!("-{}", redact_fn(l)));
+                    }
+                }
+                if let Some(n) = ed.get("Replacement").or_else(|| ed.get("new_string")).and_then(Value::as_str) {
+                    for l in n.lines().take(40) {
+                        lines.push(format!("+{}", redact_fn(l)));
+                    }
+                }
+            }
+            return lines;
+        }
+        if let Some(content) = val.get("content").or_else(|| val.get("file_text")).and_then(Value::as_str) {
+            lines.push("@@ write @@".to_string());
+            for l in content.lines().take(MAX_DIFF_LINES - 1) {
+                lines.push(format!("+{}", redact_fn(l)));
+            }
+        }
+    } else if raw.contains("+++") || raw.contains("--- ") || raw.contains("@@") {
+        for l in raw.lines().take(MAX_DIFF_LINES) {
+            lines.push(redact_fn(l));
+        }
+    }
+    lines
+}
+
+async fn handle_session_detail(
+    State(st): State<Arc<UiState>>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<SessionDetailParams>,
+) -> Result<Json<SessionDetailPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_session_detail(&st, &session_id, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?;
+    match payload {
+        Ok(Some(v)) => Ok(Json(v)),
+        Ok(None) => Err(ApiError(
+            anyhow::anyhow!("session not found"),
+            StatusCode::NOT_FOUND,
+        )),
+        Err(e) => Err(ApiError(e, StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+pub fn query_session_detail(
+    st: &UiState,
+    session_id: &str,
+    q: SessionDetailParams,
+) -> anyhow::Result<Option<SessionDetailPayload>> {
+    let con = open_ro(&st.db_path)?;
+    let v1 = is_schema_v1(&st.db_path)?;
+    let has_prov = con_has_provenance(&con)?;
+    let has_cost = !v1 && has_step_cost(&con);
+    let ann: AnnotationsStore = load_annotations(&st.out_dir).unwrap_or_default();
+
+    let extra_cols = if v1 {
+        "NULL::VARCHAR AS parent_session_id"
+    } else {
+        "parent_session_id"
+    };
+    let prov_cols = if !v1 && has_prov {
+        "coalesce(source_id, 'local'), coalesce(source_kind, 'local')"
+    } else {
+        "'local', 'local'"
+    };
+    let sess_sql = format!(
+        "SELECT session_id, agent, title, project, model, git_branch, \
+                started_at::VARCHAR, ended_at::VARCHAR, {extra_cols}, {prov_cols} \
+         FROM sessions WHERE session_id = ?"
+    );
+    let meta = con.query_row(&sess_sql, params![session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+        ))
+    });
+    let Ok((sid, agent, title, project, model, git_branch, started_at, ended_at, parent_session_id, source_id, source_kind)) = meta else {
+        return Ok(None);
+    };
+
+    let s_ann = ann.sessions.get(&sid);
+    let eff_proj = s_ann
+        .and_then(|a| a.manual_project.clone())
+        .or(project);
+    let tags = s_ann.map(|a| a.tags.clone()).unwrap_or_default();
+    let bookmarks: Vec<BookmarkEntry> = ann
+        .bookmarks
+        .into_iter()
+        .filter(|b| b.session_id == sid)
+        .map(|mut b| {
+            b.note = st.redact(&b.note);
+            b
+        })
+        .collect();
+
+    let mut subagents = Vec::new();
+    if !v1 {
+        let mut sub_stmt = con.prepare(
+            "SELECT session_id, agent, title, coalesce(n_steps, 0)::BIGINT \
+             FROM sessions WHERE parent_session_id = ? ORDER BY started_at ASC NULLS LAST",
+        )?;
+        let mut sub_rows = sub_stmt.query(params![&sid])?;
+        while let Some(r) = sub_rows.next()? {
+            subagents.push(SubagentSummary {
+                session_id: r.get(0)?,
+                agent: r.get(1)?,
+                title: st.redact_opt(r.get(2)?),
+                n_steps: r.get(3)?,
+            });
+        }
+    }
+
+    let mut commits = Vec::new();
+    if table_exists(&con, "commit_links") {
+        let mut c_stmt = con.prepare(
+            "SELECT commit_sha, coalesce(status, 'landed'), coalesce(subject, ''), \
+                    coalesce(agent_lines, 0)::BIGINT, coalesce(human_lines, 0)::BIGINT, \
+                    coalesce(confidence, 0.0) \
+             FROM commit_links WHERE session_id = ? ORDER BY commit_ts DESC NULLS LAST",
+        )?;
+        let mut c_rows = c_stmt.query(params![&sid])?;
+        while let Some(r) = c_rows.next()? {
+            commits.push(SessionCommitSummary {
+                commit_sha: r.get(0)?,
+                status: r.get(1)?,
+                subject: st.redact(&r.get::<_, String>(2)?),
+                agent_lines: r.get(3)?,
+                human_lines: r.get(4)?,
+                confidence: r.get(5)?,
+            });
+        }
+    }
+
+    let limit = q.limit.unwrap_or(400).clamp(1, MAX_STEP_LIMIT) as i64;
+    let offset = q.offset.unwrap_or(0) as i64;
+    let tok_sql = if v1 {
+        "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT"
+    } else {
+        "input_tokens, output_tokens, cache_write_tokens, cache_read_tokens"
+    };
+    let cost_sql = if has_cost { "cost_usd" } else { "NULL::DOUBLE" };
+    let step_sql = format!(
+        "SELECT step_id, seq, coalesce(role, ''), coalesce(kind, ''), ts::VARCHAR, text, {tok_sql}, {cost_sql} \
+         FROM steps WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?"
+    );
+    let mut step_stmt = con.prepare(&step_sql)?;
+    let mut step_rows = step_stmt.query(params![&sid, limit, offset])?;
+
+    let mut steps = Vec::new();
+    let mut idx_map = HashMap::new();
+    while let Some(r) = step_rows.next()? {
+        let step_id: String = r.get(0)?;
+        let kind: String = r.get(3)?;
+        let is_thinking = kind.contains("thinking") || kind.contains("reasoning");
+        idx_map.insert(step_id.clone(), steps.len());
+        steps.push(UiStep {
+            step_id,
+            seq: r.get(1)?,
+            role: r.get(2)?,
+            kind,
+            ts: r.get(4)?,
+            is_thinking,
+            text: st.redact_opt(r.get(5)?),
+            input_tokens: r.get(6)?,
+            output_tokens: r.get(7)?,
+            cache_write_tokens: r.get(8)?,
+            cache_read_tokens: r.get(9)?,
+            cost_usd: r.get(10)?,
+            tool_calls: Vec::new(),
+            file_touches: Vec::new(),
+        });
+    }
+
+    if !steps.is_empty() {
+        let mut tc_stmt = con.prepare(
+            "SELECT step_id, call_id, coalesce(raw_tool, ''), coalesce(tool_class, ''), \
+                    ok, coalesce(nested, FALSE), arg_preview \
+             FROM tool_calls WHERE session_id = ? ORDER BY ts ASC NULLS LAST, call_id ASC",
+        )?;
+        let mut tc_rows = tc_stmt.query(params![&sid])?;
+        let red_fn = |line: &str| st.redact(line);
+        while let Some(r) = tc_rows.next()? {
+            let st_id: String = r.get(0)?;
+            if let Some(&idx) = idx_map.get(&st_id) {
+                let raw_prev: Option<String> = r.get(6)?;
+                let diff_lines = extract_tool_diff_lines(raw_prev.as_deref(), &red_fn);
+                steps[idx].tool_calls.push(UiToolCall {
+                    call_id: r.get(1)?,
+                    raw_tool: r.get(2)?,
+                    tool_class: r.get(3)?,
+                    ok: r.get(4)?,
+                    nested: r.get(5)?,
+                    arg_preview: st.redact_opt(raw_prev),
+                    diff_lines,
+                });
+            }
+        }
+
+        let ft_sql = "SELECT step_id, path, coalesce(op, ''), coalesce(fidelity, '') FROM file_touches WHERE session_id = ?";
+        let mut ft_stmt = con.prepare(ft_sql)?;
+        let mut ft_rows = ft_stmt.query(params![&sid])?;
+        while let Some(r) = ft_rows.next()? {
+            let st_opt: Option<String> = r.get(0)?;
+            if let Some(ref st_id) = st_opt
+                && let Some(&idx) = idx_map.get(st_id)
+            {
+                steps[idx].file_touches.push(UiFileTouch {
+                    path: st.redact(&r.get::<_, String>(1)?),
+                    op: r.get(2)?,
+                    fidelity: r.get(3)?,
+                });
+            }
+        }
+    }
+
+    Ok(Some(SessionDetailPayload {
+        session_id: sid,
+        agent,
+        source_id,
+        source_kind,
+        title: st.redact_opt(title),
+        project: st.redact_opt(eff_proj),
+        model,
+        git_branch: st.redact_opt(git_branch),
+        started_at,
+        ended_at,
+        parent_session_id,
+        tags,
+        bookmarks,
+        subagents,
+        commits,
+        steps,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Handler: Analytics View (`THE-1833`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct AnalyticsParams {
+    pub days: Option<u32>,
+    pub agent: Option<String>,
+    pub source_id: Option<String>,
+    pub project: Option<String>,
+}
+
+async fn handle_analytics(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<AnalyticsParams>,
+) -> Result<Json<AnalyticsReport>, ApiError> {
+    let report = tokio::task::spawn_blocking(move || {
+        let since = q.days.filter(|&d| d > 0).map(|d| {
+            (Utc::now() - chrono::Duration::days(i64::from(d)))
+                .naive_utc()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        });
+        query_full_analytics(
+            &st.db_path,
+            &AnalyticsQuery {
+                project_prefix: q.project,
+                agent: q.agent,
+                source_id: q.source_id,
+                since,
+                until: None,
+                include_pruned: false,
+                session_ids: None,
+                incident_limit: 20,
+                skill_limit: 25,
+                mcp_limit: 25,
+            },
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+    .map_err(|e| ApiError(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(report))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Handlers: File Picker & File-History Graph View (`THE-1838`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct FilesParams {
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileEntrySummary {
+    pub path: String,
+    pub touches: i64,
+    pub commits: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FilesPayload {
+    pub files: Vec<FileEntrySummary>,
+}
+
+async fn handle_files(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<FilesParams>,
+) -> Result<Json<FilesPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_files_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|e| ApiError(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(payload))
+}
+
+pub fn query_files_ui(st: &UiState, q: FilesParams) -> anyhow::Result<FilesPayload> {
+    let con = open_ro(&st.db_path)?;
+    let has_cfl = table_exists(&con, "commit_file_links");
+    let limit = q.limit.unwrap_or(25).clamp(1, MAX_LIST_LIMIT) as i64;
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut commit_counts: HashMap<String, i64> = HashMap::new();
+    if has_cfl {
+        let mut cstmt = con.prepare(
+            "SELECT lower(path_key), COUNT(DISTINCT commit_sha)::BIGINT FROM commit_file_links GROUP BY 1",
+        )?;
+        let mut crows = cstmt.query([])?;
+        while let Some(r) = crows.next()? {
+            if let (Ok(pk), Ok(cnt)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
+                commit_counts.insert(pk, cnt);
+            }
+        }
+    }
+
+    let sql = "SELECT min(path), lower(path_key), COUNT(*)::BIGINT AS cnt \
+               FROM file_touches \
+               WHERE (? IS NULL OR lower(path) LIKE '%' || ? || '%') \
+               GROUP BY lower(path_key) \
+               ORDER BY cnt DESC LIMIT ?";
+    let mut stmt = con.prepare(sql)?;
+    let mut rows = stmt.query(params![opt_duck(q_low.as_deref()), opt_duck(q_low.as_deref()), limit])?;
+    let mut files = Vec::new();
+    while let Some(r) = rows.next()? {
+        let p: String = r.get(0)?;
+        let pk: String = r.get(1)?;
+        let touches: i64 = r.get(2)?;
+        let commits = commit_counts.get(&pk).copied().unwrap_or(0);
+        files.push(FileEntrySummary {
+            path: st.redact(&p),
+            touches,
+            commits,
+        });
+    }
+    Ok(FilesPayload { files })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FileHistoryParams {
+    pub path: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileGraphTouch {
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub agent: String,
+    pub source_id: String,
+    pub path: String,
+    pub op: String,
+    pub fidelity: String,
+    pub ts: Option<String>,
+    pub raw_tool: Option<String>,
+    pub commit_sha: Option<String>,
+    pub commit_status: Option<String>,
+    pub commit_subject: Option<String>,
+    pub agent_lines: Option<i64>,
+    pub human_lines: Option<i64>,
+    pub diff_preview: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileHistoryPayload {
+    pub query: String,
+    pub touches: Vec<FileGraphTouch>,
+}
+
+async fn handle_file_history(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<FileHistoryParams>,
+) -> Result<Json<FileHistoryPayload>, ApiError> {
+    if q.path.trim().is_empty() {
+        return Err(ApiError(
+            anyhow::anyhow!("path query parameter is required"),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let payload = tokio::task::spawn_blocking(move || query_file_history_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|e| ApiError(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Clone)]
+struct FileCommitMatch {
+    commit_sha: String,
+    commit_status: String,
+    commit_subject: String,
+    agent_lines: i64,
+    human_lines: i64,
+    diff_preview: Option<String>,
+}
+
+pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Result<FileHistoryPayload> {
+    let con = open_ro(&st.db_path)?;
+    let v1 = is_schema_v1(&st.db_path)?;
+    let has_prov = con_has_provenance(&con)?;
+    let has_cfl = table_exists(&con, "commit_file_links") && table_exists(&con, "commit_links");
+
+    let limit = q.limit.unwrap_or(80).clamp(1, MAX_LIST_LIMIT) as i64;
+    let needle = path_key(&q.path.trim().replace('\\', "/"));
+
+    let mut commit_map: BTreeMap<(String, String), FileCommitMatch> = BTreeMap::new();
+    if has_cfl {
+        let mut cstmt = con.prepare(
+            "SELECT f.session_id, lower(f.path_key), f.commit_sha, coalesce(f.status, 'landed'), \
+                    coalesce(l.subject, ''), coalesce(f.agent_lines, 0)::BIGINT, \
+                    coalesce(f.human_lines, 0)::BIGINT, f.diff_preview \
+             FROM commit_file_links f \
+             JOIN commit_links l ON l.link_id = f.link_id \
+             ORDER BY CASE WHEN f.status = 'reverted' THEN 0 ELSE 1 END ASC, l.commit_ts DESC NULLS LAST",
+        )?;
+        let mut crows = cstmt.query([])?;
+        while let Some(r) = crows.next()? {
+            if let (Ok(sid), Ok(pk), Ok(sha), Ok(status), Ok(subj), Ok(al), Ok(hl), Ok(dp)) = (
+                r.get::<_, String>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+                r.get::<_, String>(3),
+                r.get::<_, String>(4),
+                r.get::<_, i64>(5),
+                r.get::<_, i64>(6),
+                r.get::<_, Option<String>>(7),
+            ) {
+                commit_map.entry((sid, pk)).or_insert(FileCommitMatch {
+                    commit_sha: sha,
+                    commit_status: status,
+                    commit_subject: subj,
+                    agent_lines: al,
+                    human_lines: hl,
+                    diff_preview: dp,
+                });
+            }
+        }
+    }
+
+    let fid_col = "coalesce(ft.fidelity, '')";
+    let src_col = if !v1 && has_prov { "coalesce(s.source_id, 'local')" } else { "'local'" };
+    let sql = format!(
+        "SELECT ft.session_id, s.title, ft.agent, {src_col}, ft.path, lower(ft.path_key), \
+                coalesce(ft.op, ''), {fid_col}, ft.ts::VARCHAR, tc.raw_tool \
+         FROM file_touches ft \
+         JOIN sessions s ON s.session_id = ft.session_id \
+         LEFT JOIN tool_calls tc ON tc.call_id = ft.call_id \
+         WHERE lower(ft.path_key) = ? \
+            OR ends_with(lower(ft.path_key), '/' || ?) \
+            OR lower(ft.path) LIKE '%' || ? || '%' \
+         ORDER BY ft.ts DESC NULLS LAST \
+         LIMIT ?"
+    );
+    let mut stmt = con.prepare(&sql)?;
+    let mut rows = stmt.query(params![&needle, &needle, &needle, limit])?;
+    let mut touches = Vec::new();
+    let suffix_n = format!("/{needle}");
+
+    while let Some(r) = rows.next()? {
+        let sid: String = r.get(0)?;
+        let s_title: Option<String> = r.get(1)?;
+        let agent: String = r.get(2)?;
+        let source_id: String = r.get(3)?;
+        let path: String = r.get(4)?;
+        let pk: String = r.get(5)?;
+        let op: String = r.get(6)?;
+        let fidelity: String = r.get(7)?;
+        let ts: Option<String> = r.get(8)?;
+        let raw_tool: Option<String> = r.get(9)?;
+
+        let c_match = commit_map.get(&(sid.clone(), pk.clone())).or_else(|| {
+            commit_map
+                .iter()
+                .find(|((csid, cpk), _)| {
+                    *csid == sid
+                        && (cpk.ends_with(&suffix_n)
+                            || cpk.ends_with(&format!("/{pk}"))
+                            || pk.ends_with(&format!("/{cpk}")))
+                })
+                .map(|(_, m)| m)
+        });
+
+        touches.push(FileGraphTouch {
+            session_id: sid,
+            session_title: st.redact_opt(s_title),
+            agent,
+            source_id,
+            path: st.redact(&path),
+            op,
+            fidelity,
+            ts,
+            raw_tool: st.redact_opt(raw_tool),
+            commit_sha: c_match.map(|m| m.commit_sha.clone()),
+            commit_status: c_match.map(|m| m.commit_status.clone()),
+            commit_subject: c_match.map(|m| st.redact(&m.commit_subject)),
+            agent_lines: c_match.map(|m| m.agent_lines),
+            human_lines: c_match.map(|m| m.human_lines),
+            diff_preview: c_match.and_then(|m| st.redact_opt(m.diff_preview.clone())),
+        });
+    }
+
+    Ok(FileHistoryPayload {
+        query: st.redact(&q.path),
+        touches,
+    })
+}
