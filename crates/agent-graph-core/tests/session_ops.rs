@@ -532,6 +532,20 @@ fn review_regressions_v1_fidelity_abs_handoff_sanitized_annotations_missing_cwd_
     assert!(!exp_json.contains("alice"));
     assert!(exp_json.contains("~/custom-proj"));
 
+    // Schema-v1 store must preserve thread_id for Codex resume plans
+    let v1_codex_plan = build_resume_plan(
+        &db_path,
+        Some(&out_dir),
+        "rollout-2026-12-08-cx",
+        &ResumeOptions {
+            verify_local_file: false,
+            cwd_override: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(v1_codex_plan.native_resume_id, "019c1234-codex-uuid");
+    assert!(v1_codex_plan.args.contains(&"019c1234-codex-uuid".to_string()));
+
     // Unavailable resume directory rejects execution instead of silently launching in caller cwd
     let mut missing_plan = build_resume_plan(
         &db_path,

@@ -444,7 +444,7 @@ fn resolve_session_meta(con: &Connection, db_path: &Path, id_or_prefix: &str) ->
     let has_prov = con_has_provenance(con)?;
 
     let extra_cols = if v1 {
-        "NULL::VARCHAR AS thread_id, FALSE AS source_pruned"
+        "thread_id, FALSE AS source_pruned"
     } else {
         "thread_id, coalesce(source_pruned, FALSE)"
     };
