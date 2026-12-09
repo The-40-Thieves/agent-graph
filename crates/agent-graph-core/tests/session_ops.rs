@@ -586,3 +586,166 @@ fn review_regressions_v1_fidelity_abs_handoff_sanitized_annotations_missing_cwd_
     let all_bms = list_bookmarks(&conc_dir, Some("sess-c"), None).unwrap();
     assert_eq!(all_bms.len(), 8);
 }
+
+#[test]
+fn graphify_regressions_pbkdf2_bounds_annotation_errors_and_metadata_redaction() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // 1. Impractical PBKDF2 iteration counts must fail fast before key derivation
+    for bad_rounds in [0u64, 50_000, 4_000_000_000] {
+        let bad_env = serde_json::json!({
+            "format": "agent-graph-encrypted-v1",
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": bad_rounds,
+            "cipher": "AES-256-GCM",
+            "inner_format": "markdown",
+            "salt_b64": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "nonce_b64": "AAAAAAAAAAAAAAAA",
+            "ciphertext_b64": "AAAAAAAAAAAAAAAAAAAAAA=="
+        })
+        .to_string();
+        let err = decrypt_export_envelope(&bad_env, "pw").unwrap_err();
+        assert!(
+            err.to_string().contains("iteration"),
+            "expected bounded iteration error for {bad_rounds}, got {err}"
+        );
+    }
+
+    // 2. Redacted exports & handoffs sanitize model and git_branch metadata
+    let secret = dynamic_bearer_secret("meta");
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "sess-meta-secret".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/meta.jsonl".to_string(),
+            title: Some("Clean title".to_string()),
+            started_at: Some(ts),
+            ended_at: Some(ts),
+            project: Some(proj_dir.display().to_string()),
+            project_key: Some(path_key(&proj_dir.display().to_string())),
+            git_branch: Some(format!("feat/{secret}/C:\\Users\\alice\\work")),
+            model: Some(format!("model-{secret}")),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "st-m1".to_string(),
+            session_id: "sess-meta-secret".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 1,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts),
+            text_len: 5,
+            text: Some("hello".to_string()),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let md_res = export_session(
+        &db_path,
+        &out_dir,
+        "sess-meta-secret",
+        &ExportOptions {
+            format: ExportFormat::Markdown,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let md = std::fs::read_to_string(&md_res.output_path).unwrap();
+    assert!(!md.contains(&secret));
+    assert!(!md.contains("alice"));
+    assert!(md.contains("[REDACTED:bearer]"));
+
+    let html_res = export_session(
+        &db_path,
+        &out_dir,
+        "sess-meta-secret",
+        &ExportOptions {
+            format: ExportFormat::Html,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let html = std::fs::read_to_string(&html_res.output_path).unwrap();
+    assert!(!html.contains(&secret));
+    assert!(html.contains("[REDACTED:bearer]"));
+
+    let xfer = transfer_session(
+        &db_path,
+        &out_dir,
+        "sess-meta-secret",
+        &TransferOptions {
+            target_agent: AGENT_CODEX.to_string(),
+            mode: TransferMode::Compact,
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handoff = std::fs::read_to_string(&xfer.transcript_path).unwrap();
+    assert!(!handoff.contains(&secret));
+
+    // 3. Malformed annotations.json propagates error instead of silently omitting bookmarks/tags
+    std::fs::write(out_dir.join("annotations.json"), "{not-valid-json").unwrap();
+    assert!(
+        export_session(&db_path, &out_dir, "sess-meta-secret", &ExportOptions::default()).is_err()
+    );
+    assert!(
+        transfer_session(
+            &db_path,
+            &out_dir,
+            "sess-meta-secret",
+            &TransferOptions {
+                target_agent: AGENT_CODEX.to_string(),
+                mode: TransferMode::Compact,
+                dry_run: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        expand_context(
+            &db_path,
+            &out_dir,
+            "sess-meta-secret",
+            &ExpandContextOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        build_resume_plan(
+            &db_path,
+            Some(&out_dir),
+            "sess-meta-secret",
+            &ResumeOptions {
+                verify_local_file: false,
+                cwd_override: None,
+            }
+        )
+        .is_err()
+    );
+}

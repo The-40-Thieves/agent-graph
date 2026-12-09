@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>agent-graph — Local Session, Analytics & File-History Viewer</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">AG</span>
+      <div>
+        <h1>agent-graph</h1>
+        <p class="subtitle">Local read-only cross-agent session, analytics &amp; commit-graph viewer</p>
+      </div>
+    </div>
+    <nav class="nav-tabs" aria-label="Primary views">
+      <button type="button" class="tab-btn is-active" data-view="browser">Browser</button>
+      <button type="button" class="tab-btn" data-view="reader">Session Reader</button>
+      <button type="button" class="tab-btn" data-view="analytics">Analytics</button>
+      <button type="button" class="tab-btn" data-view="file-graph">File-History Graph</button>
+    </nav>
+    <div class="status-pill" id="overview-pill" aria-live="polite">Loading store…</div>
+  </header>
+
+  <main class="shell">
+    <!-- 1. Project & Session Browser -->
+    <section id="view-browser" class="view is-active" aria-labelledby="browser-heading">
+      <div class="panel filters">
+        <h2 id="browser-heading">Projects &amp; Sessions</h2>
+        <div class="filter-row">
+          <label>
+            <span>Search</span>
+            <input id="f-q" type="search" placeholder="Title, ID, model, branch…">
+          </label>
+          <label>
+            <span>Agent</span>
+            <select id="f-agent"><option value="">All agents</option></select>
+          </label>
+          <label>
+            <span>Source</span>
+            <select id="f-source"><option value="">All sources</option></select>
+          </label>
+          <label>
+            <span>Project</span>
+            <select id="f-project"><option value="">All projects</option></select>
+          </label>
+          <label>
+            <span>Tag</span>
+            <select id="f-tag"><option value="">All tags</option></select>
+          </label>
+          <button type="button" id="btn-apply-filters" class="btn-primary">Filter</button>
+        </div>
+      </div>
+      <div id="browser-state" class="state-box" hidden></div>
+      <div id="session-list" class="card-grid"></div>
+    </section>
+
+    <!-- 2. Threaded Session Reader -->
+    <section id="view-reader" class="view" hidden aria-labelledby="reader-heading">
+      <div class="panel reader-bar">
+        <div class="reader-head">
+          <button type="button" id="btn-back-browser" class="btn-ghost">← Browser</button>
+          <div>
+            <h2 id="reader-heading">Select a session from Browser</h2>
+            <div id="reader-badges" class="badges"></div>
+          </div>
+        </div>
+        <div class="find-bar">
+          <input id="find-input" type="search" placeholder="Find in session (auto-expands collapsed blocks)…" aria-label="Find in session">
+          <span id="find-count" class="muted">0 matches</span>
+          <button type="button" id="btn-find-prev" class="btn-ghost" title="Previous match">Prev</button>
+          <button type="button" id="btn-find-next" class="btn-ghost" title="Next match">Next</button>
+          <button type="button" id="btn-expand-all" class="btn-ghost">Expand all</button>
+          <button type="button" id="btn-collapse-all" class="btn-ghost">Collapse details</button>
+        </div>
+      </div>
+      <div id="reader-context" class="context-grid"></div>
+      <div id="reader-state" class="state-box" hidden></div>
+      <div id="reader-steps" class="thread"></div>
+      <div id="reader-more" class="panel reader-more" hidden>
+        <span id="reader-more-info" class="muted"></span>
+        <div class="chips">
+          <button type="button" id="btn-load-more" class="btn-ghost">Load next 400 steps</button>
+          <button type="button" id="btn-load-all" class="btn-primary">Load all remaining</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Analytics View (THE-1833) -->
+    <section id="view-analytics" class="view" hidden aria-labelledby="analytics-heading">
+      <div class="panel filters">
+        <div class="analytics-top">
+          <h2 id="analytics-heading">Token, List-Price Cost &amp; Efficiency Analytics</h2>
+          <div class="filter-row compact">
+            <label>
+              <span>Window</span>
+              <select id="a-days">
+                <option value="7">Last 7 days</option>
+                <option value="30" selected>Last 30 days</option>
+                <option value="90">Last 90 days</option>
+                <option value="0">All time</option>
+              </select>
+            </label>
+            <label>
+              <span>Agent</span>
+              <select id="a-agent"><option value="">All agents</option></select>
+            </label>
+            <label>
+              <span>Source</span>
+              <select id="a-source"><option value="">All sources</option></select>
+            </label>
+            <button type="button" id="btn-load-analytics" class="btn-primary">Refresh</button>
+          </div>
+        </div>
+        <p id="pricing-disclaimer" class="notice"></p>
+      </div>
+      <div id="analytics-state" class="state-box" hidden></div>
+      <div id="analytics-kpis" class="kpi-grid"></div>
+      <div id="analytics-charts" class="two-col"></div>
+      <div id="analytics-tables" class="stack"></div>
+    </section>
+
+    <!-- 4. File-History Graph View (THE-1838 signature view) -->
+    <section id="view-file-graph" class="view" hidden aria-labelledby="fg-heading">
+      <div class="panel filters">
+        <h2 id="fg-heading">File-History Provenance Graph (Agents → Sessions → Touches → Commits)</h2>
+        <div class="filter-row">
+          <label class="grow">
+            <span>File path or filter</span>
+            <input id="fg-path" type="search" placeholder="e.g. crates/agent-graph-core/src/store.rs">
+          </label>
+          <button type="button" id="btn-fg-search" class="btn-primary">Load Graph</button>
+        </div>
+        <div id="fg-picker" class="file-chips"></div>
+      </div>
+      <div id="fg-state" class="state-box" hidden></div>
+      <div id="fg-svg-wrap" class="panel svg-panel" hidden></div>
+      <div id="fg-details" class="stack"></div>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

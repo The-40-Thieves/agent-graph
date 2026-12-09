@@ -17,6 +17,7 @@ pub mod search;
 pub mod session_ops;
 pub mod store;
 pub mod timestamp;
+pub mod web_ui;
 
 pub use model::{
     DERIVATION_VERSION, Emit, FileTouchRow, SCHEMA_VERSION_CURRENT, SCHEMA_VERSION_PARITY,

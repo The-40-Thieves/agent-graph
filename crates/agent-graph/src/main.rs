@@ -57,6 +57,7 @@ use agent_graph_core::store::{
     default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
     partition_sessions_by_agents, print_report, write_store_meta,
 };
+use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use anyhow::{Context, bail};
 use chrono::Utc;
@@ -145,6 +146,8 @@ enum Commands {
     Tag(TagArgs),
     /// Expand redacted context steps, tool calls, and bookmarks around a step.
     Expand(ExpandArgs),
+    /// Start the local read-only web UI (127.0.0.1 / tailnet only).
+    Ui(UiCliArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -828,6 +831,23 @@ struct ExpandArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct UiCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    db: Option<PathBuf>,
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    #[arg(long, default_value = "8787")]
+    port: u16,
+    #[arg(long, default_value = "full")]
+    redaction: String,
+    /// Optional token required on /api/* (falls back to AGENT_GRAPH_UI_TOKEN; auto-generated on tailnet bind).
+    #[arg(long)]
+    token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3252,6 +3272,27 @@ fn run_commits_cmd(args: CommitsCliArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_ui_cmd(args: UiCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = args.db.unwrap_or_else(|| out_dir.join("agentgraph.duckdb"));
+    let bind_ip = parse_and_validate_bind_ip(&args.bind)?;
+    let redaction = RedactionMode::parse(&args.redaction).map_err(|e| anyhow::anyhow!(e))?;
+    let auth_token = args.token.or_else(|| {
+        std::env::var("AGENT_GRAPH_UI_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    run_web_ui_blocking(WebUiConfig {
+        db_path,
+        out_dir,
+        bind_ip,
+        port: args.port,
+        redaction,
+        auth_token,
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -3294,6 +3335,7 @@ fn main() -> ExitCode {
         Commands::Bookmark(args) => run_bookmark_cmd(args),
         Commands::Tag(args) => run_tag_cmd(args),
         Commands::Expand(args) => run_expand_cmd(args),
+        Commands::Ui(args) => run_ui_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };

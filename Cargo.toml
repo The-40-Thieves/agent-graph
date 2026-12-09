@@ -16,6 +16,7 @@ repository = "https://github.com/The-40-Thieves/agent-graph"
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
+axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -34,6 +35,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net"] }
 walkdir = "2"
 zstd = "0.13"
