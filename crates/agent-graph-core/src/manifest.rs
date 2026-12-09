@@ -28,11 +28,15 @@ fn default_redaction_mode() -> String {
     "full".to_string()
 }
 
+fn legacy_unspecified_redaction_mode() -> String {
+    "legacy-unverified".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
     pub text_mode: String,
-    #[serde(default = "default_redaction_mode")]
+    #[serde(default = "legacy_unspecified_redaction_mode")]
     pub redaction_mode: String,
     pub schema_fingerprint: String,
     pub derivation_version: i64,

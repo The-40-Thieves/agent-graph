@@ -35,7 +35,8 @@ use agent_graph_core::search::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    default_local_source_id, mark_pruned_flags, migrate_in_place, print_report, write_store_meta,
+    default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
+    partition_sessions_by_agents, print_report, write_store_meta,
 };
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
 use anyhow::{Context, bail};
@@ -688,20 +689,27 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         redaction_mode.as_str()
     );
 
-    let guard = plan.full && db_path.exists() && !args.allow_history_loss;
-    if guard {
-        let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
-        let at_risk = history_at_risk(&db_path, &planned)?;
-        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
-            return Ok(ExitCode::from(3));
-        }
-    }
-
     let prior_files = prior_manifest
         .as_ref()
         .map(|m| &m.files)
         .cloned()
         .unwrap_or_default();
+
+    let excluded_archived_paths: Vec<PathBuf> = prior_files
+        .iter()
+        .filter(|(_, e)| excluded_set.contains(&e.agent))
+        .map(|(k, _)| PathBuf::from(k))
+        .collect();
+
+    let guard = plan.full && db_path.exists() && !args.allow_history_loss;
+    if guard {
+        let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        planned.extend(excluded_archived_paths.iter().cloned());
+        let at_risk = history_at_risk(&db_path, &planned)?;
+        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
+            return Ok(ExitCode::from(3));
+        }
+    }
 
     let newly_pruned_sessions: Vec<String> = plan
         .pruned_paths
@@ -771,15 +779,32 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     const BATCH_MAX_FILES: usize = 32;
     const BATCH_MAX_STEPS: usize = 50_000;
 
-    let mut full_loader = if plan.full {
+    let (preserve_excluded_sessions, mut batch_stale): (bool, BTreeSet<String>) = if plan.full
+        && db_path.is_file()
+        && !args.schema_v1
+        && !excluded_set.is_empty()
+        && !plan.reason.contains("schema")
+        && !is_schema_v1(&db_path).unwrap_or(true)
+    {
+        let (active_sids, excluded_cnt) = partition_sessions_by_agents(&db_path, &excluded_set)?;
+        if excluded_cnt > 0 {
+            (true, active_sids.into_iter().collect())
+        } else {
+            (false, BTreeSet::new())
+        }
+    } else {
+        (false, BTreeSet::new())
+    };
+
+    let mut full_loader = if plan.full && !preserve_excluded_sessions {
         Some(FullStreamLoader::new(&db_path, args.schema_v1)?)
     } else {
         None
     };
-    let mut inc_loader = if plan.full {
-        None
-    } else {
+    let mut inc_loader = if full_loader.is_none() {
         Some(IncrementalStreamLoader::new(&db_path, args.schema_v1)?)
+    } else {
+        None
     };
 
     if let Some(ref mut m_idx) = mirror_idx {
@@ -788,7 +813,6 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
     let mut batch_steps = 0usize;
-    let mut batch_stale: BTreeSet<String> = BTreeSet::new();
     let mut parsed_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     let mut staged_keys: BTreeSet<String> = BTreeSet::new();
@@ -921,9 +945,21 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     if guard {
-        let at_risk = history_at_risk(&db_path, &staged_paths)?;
-        if refuse_rebuild(&at_risk, &plan.reason, "readable") {
-            drop(full_loader);
+        if full_loader.is_some() {
+            let mut present = staged_paths.clone();
+            present.extend(excluded_archived_paths);
+            let at_risk = history_at_risk(&db_path, &present)?;
+            if refuse_rebuild(&at_risk, &plan.reason, "readable") {
+                drop(full_loader);
+                return Ok(ExitCode::from(3));
+            }
+        } else if !failed_files.is_empty() {
+            eprintln!(
+                "REFUSING rebuild ({}): {} active transcript(s) failed to parse. Database untouched; pass --allow-history-loss to proceed.",
+                plan.reason,
+                failed_files.len()
+            );
+            drop(inc_loader);
             return Ok(ExitCode::from(3));
         }
     }
@@ -932,6 +968,19 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
         (counts, parsed_files)
+    } else if preserve_excluded_sessions {
+        let loader = inc_loader.expect("incremental loader initialized");
+        let counts = loader.finish(&[], &[])?;
+        let mut combined = BTreeMap::new();
+        for (k, entry) in &prior_files {
+            if excluded_set.contains(&entry.agent) {
+                combined.insert(k.clone(), entry.clone());
+            }
+        }
+        for (k, entry) in parsed_files {
+            combined.insert(k, entry);
+        }
+        (counts, combined)
     } else {
         let loader = inc_loader.expect("incremental loader initialized");
         let mut restored_sessions: Vec<String> = Vec::new();
@@ -1370,7 +1419,17 @@ fn run_refresh(args: RefreshArgs) -> anyhow::Result<ExitCode> {
     let db_path = out_dir.join("agentgraph.duckdb");
     if !args.no_index && db_path.is_file() {
         let idx_path = default_search_index_path(&db_path);
-        let stats = build_or_refresh_search_index(&db_path, &idx_path, None, args.force_index)?;
+        let model = std::env::var("AGENT_GRAPH_EMBED_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "embeddinggemma".to_string());
+        let embedder = resolve_cli_embedder(false, None, model)?;
+        let stats = build_or_refresh_search_index(
+            &db_path,
+            &idx_path,
+            Some(&*embedder),
+            args.force_index,
+        )?;
         if !args.quiet {
             println!(
                 "search_index: {} (docs={}, sessions={}, rebuilt={}, {}ms)",
@@ -1507,8 +1566,9 @@ fn run_doctor_cmd(args: DoctorArgs) -> anyhow::Result<ExitCode> {
             }
             if let Some(p) = written_plan {
                 println!(
-                    "Saved plan to {}\nApply with: agent-graph doctor --apply-plan \"{}\" --fingerprint {}",
+                    "Saved plan to {}\nApply with: agent-graph doctor --out \"{}\" --apply-plan \"{}\" --fingerprint {}",
                     p.display(),
+                    out_dir.display(),
                     p.display(),
                     plan.fingerprint
                 );

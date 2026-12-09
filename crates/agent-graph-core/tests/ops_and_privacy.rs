@@ -1,8 +1,9 @@
 use agent_graph_core::adapters::{AGENT_CLAUDE, AGENT_CODEX, parse_agent_file};
 use agent_graph_core::host::{
-    BuiltinRedactionPolicy, ConfigRootRegistry, Ed25519Signer, HostContext, NoopRedactionPolicy,
-    PackRequest, RegisteredRoot, build_signed_pack,
+    BuiltinRedactionPolicy, ConfigRootRegistry, Ed25519Signer, Embedder, HostContext,
+    NoopRedactionPolicy, PackRequest, RegisteredRoot, build_signed_pack,
 };
+use agent_graph_core::search::{build_or_refresh_search_index, default_search_index_path};
 use agent_graph_core::manifest::{
     FileEntry, MANIFEST_VERSION, Manifest, build_plan_with_options, load_manifest, manifest_key,
     write_manifest,
@@ -601,4 +602,232 @@ fn selftest_runs_full_pipeline_cleanly() {
     let report = run_selftest().unwrap();
     assert!(report.passed, "selftest failed: {:?}", report.checks);
     assert!(report.checks.len() >= 5);
+}
+
+#[test]
+fn legacy_manifest_missing_redaction_mode_triggers_full_privacy_rebuild() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let now = Utc::now().naive_utc();
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "s-leg-1".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/leg.jsonl".to_string(),
+            title: Some("legacy".to_string()),
+            started_at: Some(now),
+            ended_at: Some(now),
+            project: None,
+            project_key: None,
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 0,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&db_path, &[emit], false).unwrap();
+
+    // Write pre-THE-1837 manifest JSON lacking `redaction_mode`.
+    let fp = current_fingerprint(false);
+    let legacy_json = serde_json::json!({
+        "version": MANIFEST_VERSION,
+        "text_mode": "redacted",
+        "schema_fingerprint": fp,
+        "derivation_version": DERIVATION_VERSION,
+        "built_at": "2026-12-01T00:00:00Z",
+        "files": {}
+    });
+    let man_path = out_dir.join("manifest.json");
+    std::fs::write(&man_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+    let loaded = load_manifest(&man_path).unwrap();
+    assert_eq!(loaded.redaction_mode, "legacy-unverified");
+
+    let claude_root = tmp.path().join("claude_root");
+    std::fs::create_dir_all(&claude_root).unwrap();
+    let roots = BTreeMap::from([(AGENT_CLAUDE.to_string(), claude_root)]);
+    let plan = build_plan_with_options(
+        &[AGENT_CLAUDE.to_string()],
+        &roots,
+        true,
+        true,
+        Some(&loaded),
+        "redacted",
+        "full",
+        &fp,
+        DERIVATION_VERSION,
+        None,
+        &[],
+        None,
+    );
+    assert!(plan.full);
+    assert!(plan.reason.contains("legacy-unverified -> full"));
+}
+
+#[test]
+fn apply_repair_plan_rejects_mismatched_out_dir() {
+    let tmp = tempdir().unwrap();
+    let out_a = tmp.path().join("out_a");
+    let out_b = tmp.path().join("out_b");
+    std::fs::create_dir_all(&out_a).unwrap();
+    std::fs::create_dir_all(&out_b).unwrap();
+
+    let now = Utc::now().naive_utc();
+    let make_emit = |sid: &str| Emit {
+        sessions: vec![SessionRow {
+            session_id: sid.to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: format!("/tmp/{sid}.jsonl"),
+            title: Some("dir bind test".to_string()),
+            started_at: Some(now),
+            ended_at: Some(now),
+            project: None,
+            project_key: None,
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: format!("st-{sid}"),
+            session_id: sid.to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 1,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(now),
+            text_len: 5,
+            text: Some("hello".to_string()),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+
+    for (dir, sid) in [(&out_a, "s-a"), (&out_b, "s-b")] {
+        load_full(&dir.join("agentgraph.duckdb"), &[make_emit(sid)], false).unwrap();
+        let man = Manifest {
+            version: MANIFEST_VERSION,
+            text_mode: "redacted".to_string(),
+            redaction_mode: "full".to_string(),
+            schema_fingerprint: current_fingerprint(false),
+            derivation_version: DERIVATION_VERSION,
+            provenance_fingerprint: None,
+            built_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
+            files: BTreeMap::new(),
+        };
+        write_manifest(&dir.join("manifest.json"), &man).unwrap();
+    }
+
+    let doc_a = run_doctor(&out_a).unwrap();
+    let plan_path = write_repair_plan(&out_a, &doc_a).unwrap().unwrap();
+    let fp = doc_a.repair_plan.unwrap().fingerprint;
+
+    // Applying out_a's plan against out_b must fail without touching out_b's index.
+    let mismatch = apply_repair_plan(&out_b, &plan_path, &fp);
+    assert!(mismatch.is_err());
+    assert!(!default_search_index_path(&out_b.join("agentgraph.duckdb")).exists());
+    assert!(!default_search_index_path(&out_a.join("agentgraph.duckdb")).exists());
+}
+
+struct MockFixedEmbedder;
+
+impl Embedder for MockFixedEmbedder {
+    fn model_id(&self) -> &'static str {
+        "mock-embed-v1"
+    }
+
+    fn dimension(&self) -> usize {
+        3
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|_| vec![1.0_f32, 0.0, 0.0]).collect())
+    }
+}
+
+#[test]
+fn refresh_index_without_embedder_preserves_cached_embeddings() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let now = Utc::now().naive_utc();
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "s-emb-1".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/emb.jsonl".to_string(),
+            title: Some("Emb preserve".to_string()),
+            started_at: Some(now),
+            ended_at: Some(now),
+            project: None,
+            project_key: None,
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "st-emb-1".to_string(),
+            session_id: "s-emb-1".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 1,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(now),
+            text_len: 20,
+            text: Some("preserve vector cache".to_string()),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let idx_path = default_search_index_path(&db_path);
+    let emb = MockFixedEmbedder;
+    let first = build_or_refresh_search_index(&db_path, &idx_path, Some(&emb), false).unwrap();
+    assert_eq!(first.embedded_docs, 1);
+    assert_eq!(first.embedder_model, "mock-embed-v1");
+
+    // Simulate automated refresh with embedder=None (NoopEmbedder): vectors MUST survive.
+    let second = build_or_refresh_search_index(&db_path, &idx_path, None, true).unwrap();
+    assert_eq!(second.embedded_docs, 1);
+    assert_eq!(second.embedder_model, "mock-embed-v1");
 }

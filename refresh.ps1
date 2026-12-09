@@ -76,6 +76,7 @@ function Invoke-Refresh {
             $verifyOut = & $exe @verifyArgs 2>&1
             if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
             $doctorOut = & $exe @doctorArgs 2>&1
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
             $output = @($output) + @($verifyOut) + @($doctorOut)
         }
     }

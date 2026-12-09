@@ -6,7 +6,7 @@ use crate::host::{
     ConfigRootRegistry, Ed25519Signer, HostContext, PackRequest, RegisteredRoot, build_signed_pack,
     verify_evidence_pack,
 };
-use crate::manifest::{MANIFEST_VERSION, Manifest, load_manifest};
+use crate::manifest::{MANIFEST_VERSION, Manifest, load_manifest, os_path_key};
 use crate::mirror::{
     GapState, VerifyReport, capture_file, compute_gaps, list_quarantine, load_mirror_index,
     verify_all,
@@ -701,6 +701,16 @@ pub fn apply_repair_plan(
             "repair plan fingerprint mismatch: expected '{}', plan has '{}'",
             expected_fingerprint.trim(),
             plan.fingerprint
+        );
+    }
+
+    let expected_dir = os_path_key(Path::new(&plan.out_dir));
+    let actual_dir = os_path_key(out_dir);
+    if expected_dir != actual_dir {
+        bail!(
+            "repair plan out_dir mismatch: plan targets '{}', refusing to apply to '{}'",
+            plan.out_dir,
+            out_dir.display()
         );
     }
 

@@ -835,6 +835,31 @@ pub fn load_incremental(
     loader.finish(newly_pruned_sessions, restored_sessions)
 }
 
+/// Partition stored `sessions` against `excluded_agents`, returning
+/// `(session_ids_for_active_agents, count_for_excluded_agents)`.
+pub fn partition_sessions_by_agents(
+    db_path: &Path,
+    excluded_agents: &BTreeSet<String>,
+) -> anyhow::Result<(Vec<String>, usize)> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let mut stmt = con.prepare("SELECT session_id, coalesce(agent, '') FROM sessions")?;
+    let mut active = Vec::new();
+    let mut excluded_count = 0usize;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (sid, agent) = row?;
+        if excluded_agents.contains(&agent) {
+            excluded_count += 1;
+        } else {
+            active.push(sid);
+        }
+    }
+    Ok((active, excluded_count))
+}
+
 /// Delete specific sessions and their dependent rows from an existing DuckDB database.
 pub fn delete_sessions(db_path: &Path, session_ids: &[String]) -> anyhow::Result<TableCounts> {
     if session_ids.is_empty() {
