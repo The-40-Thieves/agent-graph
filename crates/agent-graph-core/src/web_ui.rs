@@ -389,7 +389,7 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     let con = open_ro(&st.db_path)?;
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
-    let ann = load_annotations(&st.out_dir).unwrap_or_default();
+    let ann = load_annotations(&st.out_dir)?;
 
     let sessions: i64 = con.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let steps: i64 = con.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))?;
@@ -520,7 +520,7 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
     let con = open_ro(&st.db_path)?;
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
-    let ann = load_annotations(&st.out_dir).unwrap_or_default();
+    let ann = load_annotations(&st.out_dir)?;
 
     let limit = q.limit.unwrap_or(60).clamp(1, MAX_LIST_LIMIT);
     let offset = q.offset.unwrap_or(0);
@@ -691,7 +691,7 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
                     source_kind,
                     title: st.redact_opt(title),
                     project: st.redact_opt(project),
-                    model,
+                    model: st.redact_opt(model),
                     git_branch: st.redact_opt(git_branch),
                     started_at,
                     ended_at,
@@ -885,7 +885,7 @@ pub fn query_session_detail(
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
     let has_cost = !v1 && has_step_cost(&con);
-    let ann: AnnotationsStore = load_annotations(&st.out_dir).unwrap_or_default();
+    let ann: AnnotationsStore = load_annotations(&st.out_dir)?;
 
     let extra_cols = if v1 {
         "NULL::VARCHAR AS parent_session_id"
@@ -1072,7 +1072,7 @@ pub fn query_session_detail(
         source_kind,
         title: st.redact_opt(title),
         project: st.redact_opt(eff_proj),
-        model,
+        model: st.redact_opt(model),
         git_branch: st.redact_opt(git_branch),
         started_at,
         ended_at,
