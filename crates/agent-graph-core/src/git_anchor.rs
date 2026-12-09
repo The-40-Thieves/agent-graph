@@ -365,15 +365,18 @@ fn parse_git_commits(repo: &Path, limit: usize) -> anyhow::Result<Vec<ParsedGitC
     Ok(commits)
 }
 
-fn detect_reverted_shas(commits: &[ParsedGitCommit]) -> HashSet<String> {
-    let mut reverted = HashSet::new();
+fn detect_reverted_targets(commits: &[ParsedGitCommit]) -> RevertSignals {
+    let mut signals = RevertSignals::default();
     for c in commits {
         for cap in REVERT_TRAILER_RE.captures_iter(&c.body) {
             if let Some(m) = cap.get(1) {
                 let prefix = m.as_str().to_ascii_lowercase();
+                if !prefix.is_empty() {
+                    signals.sha_prefixes.insert(prefix.clone());
+                }
                 for target in commits {
                     if target.sha != c.sha && target.sha.starts_with(&prefix) {
-                        reverted.insert(target.sha.clone());
+                        signals.in_scan_shas.insert(target.sha.clone());
                     }
                 }
             }
@@ -381,15 +384,48 @@ fn detect_reverted_shas(commits: &[ParsedGitCommit]) -> HashSet<String> {
         if let Some(cap) = REVERT_SUBJECT_RE.captures(&c.subject)
             && let Some(orig_subj) = cap.get(1)
         {
-            let target_subj = orig_subj.as_str().trim();
-            for target in commits {
-                if target.sha != c.sha && target.subject == target_subj && target.ts_utc <= c.ts_utc {
-                    reverted.insert(target.sha.clone());
+            let target_subj = orig_subj.as_str().trim().to_string();
+            if !target_subj.is_empty() {
+                signals.subjects.push((target_subj.clone(), c.ts_utc));
+                for target in commits {
+                    if target.sha != c.sha
+                        && target.subject == target_subj
+                        && target.ts_utc <= c.ts_utc
+                    {
+                        signals.in_scan_shas.insert(target.sha.clone());
+                    }
                 }
             }
         }
     }
-    reverted
+    signals
+}
+
+#[derive(Debug, Default)]
+struct RevertSignals {
+    in_scan_shas: HashSet<String>,
+    sha_prefixes: BTreeSet<String>,
+    subjects: Vec<(String, NaiveDateTime)>,
+}
+
+impl RevertSignals {
+    fn is_empty_for_db(&self) -> bool {
+        self.sha_prefixes.is_empty() && self.subjects.is_empty()
+    }
+
+    fn matches_row(&self, sha: &str, subject: &str, commit_ts: Option<NaiveDateTime>) -> bool {
+        let sha_low = sha.to_ascii_lowercase();
+        if self
+            .sha_prefixes
+            .iter()
+            .any(|p| sha_low.starts_with(p.as_str()))
+        {
+            return true;
+        }
+        self.subjects.iter().any(|(target_subj, rev_ts)| {
+            subject == target_subj && commit_ts.is_none_or(|ct| ct <= *rev_ts)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -401,7 +437,6 @@ struct CandidateSession {
     started_at: NaiveDateTime,
     ended_at: NaiveDateTime,
     modified_keys: HashSet<String>,
-    modified_rels: HashSet<String>,
 }
 
 fn parse_naive_ts_str(s: &str) -> Option<NaiveDateTime> {
@@ -429,7 +464,7 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
                 started_at::VARCHAR, ended_at::VARCHAR \
          FROM sessions",
     )?;
-    let mut touches_by_sess: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+    let mut touches_by_sess: HashMap<String, HashSet<String>> = HashMap::new();
     {
         let mut tstmt = con.prepare(
             "SELECT session_id, lower(coalesce(path_key, '')) \
@@ -441,11 +476,7 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
             let sid: String = r.get(0)?;
             let pk: String = r.get(1)?;
             if !pk.is_empty() {
-                let e = touches_by_sess.entry(sid).or_default();
-                e.0.insert(pk.clone());
-                if let Some(tail) = pk.rsplit('/').next() {
-                    e.1.insert(tail.to_string());
-                }
+                touches_by_sess.entry(sid).or_default().insert(pk);
             }
         }
     }
@@ -464,7 +495,7 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
         let (Some(sa), Some(ea)) = (started.or(ended), ended.or(started)) else {
             continue;
         };
-        let (keys, tails) = touches_by_sess.remove(&sid).unwrap_or_default();
+        let keys = touches_by_sess.remove(&sid).unwrap_or_default();
         if keys.is_empty() {
             continue;
         }
@@ -476,7 +507,6 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
             started_at: sa,
             ended_at: ea,
             modified_keys: keys,
-            modified_rels: tails,
         });
     }
     Ok(out)
@@ -502,36 +532,333 @@ fn push_lines_from_text(text: &str, out: &mut HashMap<String, usize>) {
     }
 }
 
-fn extract_agent_lines_for_session(
-    con: &Connection,
-    session_id: &str,
+#[derive(Debug, Default)]
+struct SessionLineEvidence {
+    by_file: HashMap<String, HashMap<String, usize>>,
+    truncated_files: HashSet<String>,
+    any_truncated_unscoped: bool,
+}
+
+fn norm_file_hint(raw: &str) -> String {
+    let s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    s.strip_prefix("b/").unwrap_or(&s).trim_start_matches("./").to_string()
+}
+
+fn parse_patch_lines_by_file(
+    patch: &str,
+    default_file: Option<&str>,
+    by_file: &mut HashMap<String, HashMap<String, usize>>,
+) {
+    let mut active_file = default_file.map(norm_file_hint).filter(|s| !s.is_empty());
+    let mut saw_header = false;
+    for raw_line in patch.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("+++ "))
+        {
+            let hint = norm_file_hint(rest);
+            if !hint.is_empty() && hint != "/dev/null" {
+                active_file = Some(hint);
+                saw_header = true;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('+')
+            && !trimmed.starts_with("+++")
+        {
+            let norm = rest.trim();
+            if !norm.is_empty()
+                && let Some(ref f) = active_file
+            {
+                let map = by_file.entry(f.clone()).or_default();
+                *map.entry(norm.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    if !saw_header && let Some(df) = default_file.map(norm_file_hint).filter(|s| !s.is_empty()) {
+        let map = by_file.entry(df).or_default();
+        push_lines_from_text(patch, map);
+    }
+}
+
+/// Recover `"key": "value"` string fields from a truncated JSON argument preview.
+fn scan_json_string_fields(raw: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut key = String::new();
+        let mut closed_key = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                closed_key = true;
+                i += 1;
+                break;
+            }
+            if let Some(ch) = raw[i..].chars().next() {
+                key.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !closed_key {
+            break;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let mut val = String::new();
+        let mut closed_val = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 >= bytes.len() {
+                    i += 1;
+                    break;
+                }
+                match bytes[i + 1] {
+                    b'n' => {
+                        val.push('\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        val.push('\r');
+                        i += 2;
+                    }
+                    b't' => {
+                        val.push('\t');
+                        i += 2;
+                    }
+                    b'"' => {
+                        val.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        val.push('\\');
+                        i += 2;
+                    }
+                    b'/' => {
+                        val.push('/');
+                        i += 2;
+                    }
+                    b'u' if i + 6 <= bytes.len() => {
+                        if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                            && let Ok(code) = u16::from_str_radix(hex_str, 16)
+                            && let Some(ch) = char::from_u32(u32::from(code))
+                        {
+                            val.push(ch);
+                        }
+                        i += 6;
+                    }
+                    other => {
+                        val.push(other as char);
+                        i += 2;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                closed_val = true;
+                i += 1;
+                break;
+            }
+            if let Some(ch) = raw[i..].chars().next() {
+                val.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out.push((key, val, !closed_val));
+    }
+    out
+}
+
+fn collect_file_pool(
+    by_file: &HashMap<String, HashMap<String, usize>>,
+    repo_key: &str,
+    fk: &str,
+    rel_low: &str,
 ) -> HashMap<String, usize> {
-    let mut lines: HashMap<String, usize> = HashMap::new();
+    let mut merged = HashMap::new();
+    let suffix = format!("/{rel_low}");
+    for (k, map) in by_file {
+        let matched = k == fk
+            || k == rel_low
+            || (k.starts_with(repo_key) && k == fk)
+            || k.ends_with(&suffix);
+        if matched {
+            for (line, cnt) in map {
+                *merged.entry(line.clone()).or_insert(0) += *cnt;
+            }
+        }
+    }
+    merged
+}
+
+fn file_evidence_truncated(
+    evidence: &SessionLineEvidence,
+    fk: &str,
+    rel_low: &str,
+) -> bool {
+    if evidence.any_truncated_unscoped {
+        return true;
+    }
+    let suffix = format!("/{rel_low}");
+    evidence
+        .truncated_files
+        .iter()
+        .any(|k| k == fk || k == rel_low || k.ends_with(&suffix))
+}
+
+fn extract_agent_lines_for_session(con: &Connection, session_id: &str) -> SessionLineEvidence {
+    let mut ev = SessionLineEvidence::default();
+
+    let mut call_files: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut stmt) = con.prepare(
+        "SELECT call_id, lower(coalesce(path_key, path)) FROM file_touches \
+         WHERE session_id = ? AND call_id IS NOT NULL",
+    ) && let Ok(mut rows) = stmt.query([session_id])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let (Ok(cid), Ok(pk)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                let norm = norm_file_hint(&pk);
+                if !norm.is_empty() {
+                    call_files.entry(cid).or_default().push(norm);
+                }
+            }
+        }
+    }
 
     if let Ok(mut stmt) = con.prepare(
-        "SELECT coalesce(arg_preview, '') FROM tool_calls \
+        "SELECT call_id, coalesce(arg_preview, '') FROM tool_calls \
          WHERE session_id = ? AND lower(coalesce(tool_class, '')) IN ('write', 'edit', 'patch')",
     ) && let Ok(mut rows) = stmt.query([session_id])
     {
         while let Ok(Some(r)) = rows.next() {
-            if let Ok(arg) = r.get::<_, String>(0) {
+            if let (Ok(cid), Ok(arg)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                let mut targets = call_files.get(&cid).cloned().unwrap_or_default();
+                let arg_trimmed = arg.trim();
+                let looks_truncated =
+                    arg_trimmed.len() >= 1_990 && serde_json::from_str::<Value>(arg_trimmed).is_err();
+
                 if let Ok(val) = serde_json::from_str::<Value>(&arg) {
-                    for key in ["new_string", "content", "file_text", "replacement", "patch", "diff", "code"] {
+                    for pkey in ["file_path", "path", "target_file", "TargetFile", "AbsolutePath", "file"] {
+                        if let Some(p) = val.get(pkey).and_then(Value::as_str) {
+                            let np = norm_file_hint(p);
+                            if !np.is_empty() && !targets.contains(&np) {
+                                targets.push(np);
+                            }
+                        }
+                    }
+                    for key in ["new_string", "content", "file_text", "replacement", "code"] {
                         if let Some(s) = val.get(key).and_then(Value::as_str) {
-                            push_lines_from_text(s, &mut lines);
+                            for t in &targets {
+                                push_lines_from_text(s, ev.by_file.entry(t.clone()).or_default());
+                            }
+                        }
+                    }
+                    for key in ["patch", "diff"] {
+                        if let Some(s) = val.get(key).and_then(Value::as_str) {
+                            parse_patch_lines_by_file(
+                                s,
+                                targets.first().map(String::as_str),
+                                &mut ev.by_file,
+                            );
                         }
                     }
                     if let Some(edits) = val.get("edits").and_then(Value::as_array) {
                         for ed in edits {
                             for key in ["Replacement", "replacement", "new_string"] {
                                 if let Some(s) = ed.get(key).and_then(Value::as_str) {
-                                    push_lines_from_text(s, &mut lines);
+                                    for t in &targets {
+                                        push_lines_from_text(
+                                            s,
+                                            ev.by_file.entry(t.clone()).or_default(),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
-                    push_lines_from_text(&arg, &mut lines);
+                    let fields = scan_json_string_fields(&arg);
+                    for (k, v, field_trunc) in &fields {
+                        if matches!(
+                            k.as_str(),
+                            "file_path" | "path" | "target_file" | "TargetFile" | "AbsolutePath" | "file"
+                        ) {
+                            let np = norm_file_hint(v);
+                            if !np.is_empty() && !targets.contains(&np) {
+                                targets.push(np);
+                            }
+                        } else if *field_trunc {
+                            if targets.is_empty() {
+                                ev.any_truncated_unscoped = true;
+                            } else {
+                                for t in &targets {
+                                    ev.truncated_files.insert(t.clone());
+                                }
+                            }
+                        }
+                    }
+                    if looks_truncated {
+                        if targets.is_empty() {
+                            ev.any_truncated_unscoped = true;
+                        } else {
+                            for t in &targets {
+                                ev.truncated_files.insert(t.clone());
+                            }
+                        }
+                    }
+                    let mut saw_code_field = false;
+                    for (k, v, _) in &fields {
+                        if matches!(
+                            k.as_str(),
+                            "new_string" | "content" | "file_text" | "replacement" | "Replacement" | "code"
+                        ) {
+                            saw_code_field = true;
+                            for t in &targets {
+                                push_lines_from_text(v, ev.by_file.entry(t.clone()).or_default());
+                            }
+                        } else if matches!(k.as_str(), "patch" | "diff") {
+                            saw_code_field = true;
+                            parse_patch_lines_by_file(
+                                v,
+                                targets.first().map(String::as_str),
+                                &mut ev.by_file,
+                            );
+                        }
+                    }
+                    if !saw_code_field && fields.is_empty() {
+                        parse_patch_lines_by_file(
+                            &arg,
+                            targets.first().map(String::as_str),
+                            &mut ev.by_file,
+                        );
+                    }
                 }
             }
         }
@@ -544,23 +871,13 @@ fn extract_agent_lines_for_session(
     {
         while let Ok(Some(r)) = rows.next() {
             if let Ok(txt) = r.get::<_, String>(0) {
-                // Capture explicitly formatted patch additions from assistant/tool text if present
-                for line in txt.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix('+')
-                        && !trimmed.starts_with("+++")
-                    {
-                        let norm = rest.trim();
-                        if !norm.is_empty() {
-                            *lines.entry(norm.to_string()).or_insert(0) += 1;
-                        }
-                    }
-                }
+                // Only attribute explicitly file-headed diff/patch blocks; never mix lines across files.
+                parse_patch_lines_by_file(&txt, None, &mut ev.by_file);
             }
         }
     }
 
-    lines
+    ev
 }
 
 fn inspect_file_diff_and_attribution(
@@ -680,6 +997,7 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
 
     let mut all_links: Vec<CommitLinkRow> = Vec::new();
     let mut all_file_links: Vec<CommitFileLinkRow> = Vec::new();
+    let mut repo_reverts: Vec<(String, RevertSignals)> = Vec::new();
     let mut seen_repos = HashSet::new();
 
     for repo_arg in &cfg.repos {
@@ -697,8 +1015,8 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
 
         let commits = parse_git_commits(&top_root, cfg.limit_commits)?;
         report.commits_inspected += commits.len();
-        let reverted = detect_reverted_shas(&commits);
-        report.reverted_commits += reverted.len();
+        let rev_signals = detect_reverted_targets(&commits);
+        report.reverted_commits += rev_signals.in_scan_shas.len();
 
         let repo_tail = repo_key.rsplit('/').next().unwrap_or("");
         let repo_sessions: Vec<&CandidateSession> = sessions
@@ -712,16 +1030,19 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
             .collect();
 
         if repo_sessions.is_empty() {
+            if !rev_signals.is_empty_for_db() {
+                repo_reverts.push((repo_norm, rev_signals));
+            }
             continue;
         }
 
-        let mut session_line_pools: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut session_line_pools: HashMap<String, SessionLineEvidence> = HashMap::new();
 
         for commit in &commits {
             if commit.files.is_empty() {
                 continue;
             }
-            let status = if reverted.contains(&commit.sha) {
+            let status = if rev_signals.in_scan_shas.contains(&commit.sha) {
                 "reverted".to_string()
             } else {
                 "landed".to_string()
@@ -746,10 +1067,23 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                 let mut matched_files: Vec<(String, &ParsedCommitFile)> = Vec::new();
                 for (fk, cf) in &commit_file_keys {
                     let rel_low = cf.rel_path.to_ascii_lowercase();
-                    let tail = rel_low.rsplit('/').next().unwrap_or(&rel_low);
+                    let repo_pref_rel = if repo_tail.is_empty() {
+                        format!("/{rel_low}")
+                    } else {
+                        format!("/{repo_tail}/{rel_low}")
+                    };
                     let touched = sess.modified_keys.contains(fk)
-                        || sess.modified_keys.iter().any(|mk| mk.ends_with(&format!("/{rel_low}")))
-                        || (sess.project_key == repo_key && sess.modified_rels.contains(tail));
+                        || (sess.project_key == repo_key
+                            && (sess.modified_keys.contains(&rel_low)
+                                || sess
+                                    .modified_keys
+                                    .iter()
+                                    .any(|mk| mk.ends_with(&format!("/{rel_low}")))))
+                        || (!repo_tail.is_empty()
+                            && sess
+                                .modified_keys
+                                .iter()
+                                .any(|mk| mk.ends_with(&repo_pref_rel)));
                     if touched {
                         matched_files.push((fk.clone(), cf));
                     }
@@ -773,29 +1107,34 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                 let confidence = (0.35 + 0.45 * jaccard + time_score + branch_bonus).clamp(0.1, 1.0);
 
                 let link_id = sha256_short(&format!("{repo_key}|{}|{}", commit.sha, sess.session_id));
-                let pool = session_line_pools
+                let evidence = session_line_pools
                     .entry(sess.session_id.clone())
                     .or_insert_with(|| extract_agent_lines_for_session(&con, &sess.session_id));
-                let mut pool_clone = pool.clone();
 
                 let mut total_agent_lines = 0_i64;
                 let mut total_human_lines = 0_i64;
                 let mut total_added_lines = 0_i64;
 
                 for (fk, cf) in &matched_files {
+                    let rel_low = cf.rel_path.to_ascii_lowercase();
+                    let mut file_pool = collect_file_pool(&evidence.by_file, &repo_key, fk, &rel_low);
+                    let truncated = file_evidence_truncated(evidence, fk, &rel_low);
                     let (a_lines, mut h_lines, diff_preview) = inspect_file_diff_and_attribution(
                         &top_root,
                         &commit.sha,
                         &cf.rel_path,
-                        &mut pool_clone,
+                        &mut file_pool,
                     );
-                    if a_lines == 0 && h_lines == 0 && cf.added > 0 {
+                    if a_lines == 0 && truncated && cf.added > 0 {
+                        // Argument preview was truncated by retention policy; avoid misattributing agent lines as human.
+                        h_lines = 0;
+                    } else if a_lines == 0 && h_lines == 0 && cf.added > 0 {
                         h_lines = cf.added;
                     }
-                    let file_total_added = a_lines + h_lines;
+                    let file_added = cf.added.max(a_lines + h_lines);
                     total_agent_lines += a_lines;
                     total_human_lines += h_lines;
-                    total_added_lines += file_total_added;
+                    total_added_lines += file_added;
 
                     let abs_path = format!("{repo_norm}/{}", cf.rel_path);
                     all_file_links.push(CommitFileLinkRow {
@@ -805,7 +1144,7 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                         path: abs_path,
                         path_key: fk.clone(),
                         status: status.clone(),
-                        added_lines: cf.added.max(file_total_added),
+                        added_lines: file_added,
                         deleted_lines: cf.deleted,
                         agent_lines: a_lines,
                         human_lines: h_lines,
@@ -813,8 +1152,9 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                     });
                 }
 
-                let attribution_ratio = if total_added_lines > 0 {
-                    Some((total_agent_lines as f64 / total_added_lines as f64).clamp(0.0, 1.0))
+                let attributed_total = total_agent_lines + total_human_lines;
+                let attribution_ratio = if attributed_total > 0 {
+                    Some((total_agent_lines as f64 / attributed_total as f64).clamp(0.0, 1.0))
                 } else {
                     None
                 };
@@ -845,79 +1185,119 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                 all_links.push(link_row);
             }
         }
+        if !rev_signals.is_empty_for_db() {
+            repo_reverts.push((repo_norm, rev_signals));
+        }
     }
 
-    if !all_links.is_empty() {
+    if !all_links.is_empty() || !repo_reverts.is_empty() {
         con.execute_batch("BEGIN TRANSACTION")?;
-        {
-            let link_ids: BTreeSet<String> = all_links.iter().map(|l| l.link_id.clone()).collect();
-            let mut del_f = con.prepare("DELETE FROM commit_file_links WHERE link_id = ?")?;
-            let mut del_l = con.prepare("DELETE FROM commit_links WHERE link_id = ?")?;
-            for lid in &link_ids {
-                del_f.execute([lid.as_str()])?;
-                del_l.execute([lid.as_str()])?;
+        if !all_links.is_empty() {
+            {
+                let link_ids: BTreeSet<String> = all_links.iter().map(|l| l.link_id.clone()).collect();
+                let mut del_f = con.prepare("DELETE FROM commit_file_links WHERE link_id = ?")?;
+                let mut del_l = con.prepare("DELETE FROM commit_links WHERE link_id = ?")?;
+                for lid in &link_ids {
+                    del_f.execute([lid.as_str()])?;
+                    del_l.execute([lid.as_str()])?;
+                }
+            }
+            {
+                let mut app = con.appender("commit_links")?;
+                for l in &all_links {
+                    let ts_val = l
+                        .commit_ts
+                        .as_deref()
+                        .and_then(parse_naive_ts_str)
+                        .map_or(duckdb::types::Value::Null, |dt| {
+                            duckdb::types::Value::Timestamp(
+                                duckdb::types::TimeUnit::Microsecond,
+                                dt.and_utc().timestamp_micros(),
+                            )
+                        });
+                    let ratio_val = match l.attribution_ratio {
+                        Some(v) => duckdb::types::Value::Double(v),
+                        None => duckdb::types::Value::Null,
+                    };
+                    app.append_row([
+                        duckdb::types::Value::Text(l.link_id.clone()),
+                        duckdb::types::Value::Text(l.session_id.clone()),
+                        duckdb::types::Value::Text(l.agent.clone()),
+                        duckdb::types::Value::Text(l.repo_path.clone()),
+                        duckdb::types::Value::Text(l.commit_sha.clone()),
+                        ts_val,
+                        duckdb::types::Value::Text(l.subject.clone()),
+                        duckdb::types::Value::Text(l.status.clone()),
+                        duckdb::types::Value::Double(l.confidence),
+                        duckdb::types::Value::BigInt(l.overlap_files),
+                        duckdb::types::Value::BigInt(l.agent_lines),
+                        duckdb::types::Value::BigInt(l.human_lines),
+                        duckdb::types::Value::BigInt(l.total_added_lines),
+                        ratio_val,
+                        duckdb::types::Value::Boolean(l.note_written),
+                    ])?;
+                }
+                app.flush()?;
+            }
+            {
+                let mut app = con.appender("commit_file_links")?;
+                for f in &all_file_links {
+                    let diff_val = match f.diff_preview {
+                        Some(ref d) => duckdb::types::Value::Text(d.clone()),
+                        None => duckdb::types::Value::Null,
+                    };
+                    app.append_row([
+                        duckdb::types::Value::Text(f.link_id.clone()),
+                        duckdb::types::Value::Text(f.session_id.clone()),
+                        duckdb::types::Value::Text(f.commit_sha.clone()),
+                        duckdb::types::Value::Text(f.path.clone()),
+                        duckdb::types::Value::Text(f.path_key.clone()),
+                        duckdb::types::Value::Text(f.status.clone()),
+                        duckdb::types::Value::BigInt(f.added_lines),
+                        duckdb::types::Value::BigInt(f.deleted_lines),
+                        duckdb::types::Value::BigInt(f.agent_lines),
+                        duckdb::types::Value::BigInt(f.human_lines),
+                        diff_val,
+                    ])?;
+                }
+                app.flush()?;
             }
         }
-        {
-            let mut app = con.appender("commit_links")?;
-            for l in &all_links {
-                let ts_val = l
-                    .commit_ts
-                    .as_deref()
-                    .and_then(parse_naive_ts_str)
-                    .map_or(duckdb::types::Value::Null, |dt| {
-                        duckdb::types::Value::Timestamp(
-                            duckdb::types::TimeUnit::Microsecond,
-                            dt.and_utc().timestamp_micros(),
-                        )
-                    });
-                let ratio_val = match l.attribution_ratio {
-                    Some(v) => duckdb::types::Value::Double(v),
-                    None => duckdb::types::Value::Null,
-                };
-                app.append_row([
-                    duckdb::types::Value::Text(l.link_id.clone()),
-                    duckdb::types::Value::Text(l.session_id.clone()),
-                    duckdb::types::Value::Text(l.agent.clone()),
-                    duckdb::types::Value::Text(l.repo_path.clone()),
-                    duckdb::types::Value::Text(l.commit_sha.clone()),
-                    ts_val,
-                    duckdb::types::Value::Text(l.subject.clone()),
-                    duckdb::types::Value::Text(l.status.clone()),
-                    duckdb::types::Value::Double(l.confidence),
-                    duckdb::types::Value::BigInt(l.overlap_files),
-                    duckdb::types::Value::BigInt(l.agent_lines),
-                    duckdb::types::Value::BigInt(l.human_lines),
-                    duckdb::types::Value::BigInt(l.total_added_lines),
-                    ratio_val,
-                    duckdb::types::Value::Boolean(l.note_written),
-                ])?;
+        // Apply revert status to previously persisted DB links even when original commits fall outside the scan window.
+        let mut newly_reverted_shas: HashSet<String> = HashSet::new();
+        for (repo_norm, signals) in &repo_reverts {
+            let mut targets: Vec<(String, String)> = Vec::new();
+            {
+                let mut sel = con.prepare(
+                    "SELECT link_id, commit_sha, coalesce(subject, ''), commit_ts::VARCHAR \
+                     FROM commit_links \
+                     WHERE repo_path = ? AND status != 'reverted'",
+                )?;
+                let mut rows = sel.query([repo_norm.as_str()])?;
+                while let Some(r) = rows.next()? {
+                    let lid: String = r.get(0)?;
+                    let sha: String = r.get(1)?;
+                    let subj: String = r.get(2)?;
+                    let ts_str: Option<String> = r.get(3)?;
+                    let cts = ts_str.as_deref().and_then(parse_naive_ts_str);
+                    if signals.matches_row(&sha, &subj, cts) {
+                        targets.push((lid, sha));
+                    }
+                }
             }
-            app.flush()?;
-        }
-        {
-            let mut app = con.appender("commit_file_links")?;
-            for f in &all_file_links {
-                let diff_val = match f.diff_preview {
-                    Some(ref d) => duckdb::types::Value::Text(d.clone()),
-                    None => duckdb::types::Value::Null,
-                };
-                app.append_row([
-                    duckdb::types::Value::Text(f.link_id.clone()),
-                    duckdb::types::Value::Text(f.session_id.clone()),
-                    duckdb::types::Value::Text(f.commit_sha.clone()),
-                    duckdb::types::Value::Text(f.path.clone()),
-                    duckdb::types::Value::Text(f.path_key.clone()),
-                    duckdb::types::Value::Text(f.status.clone()),
-                    duckdb::types::Value::BigInt(f.added_lines),
-                    duckdb::types::Value::BigInt(f.deleted_lines),
-                    duckdb::types::Value::BigInt(f.agent_lines),
-                    duckdb::types::Value::BigInt(f.human_lines),
-                    diff_val,
-                ])?;
+            if !targets.is_empty() {
+                let mut upd_l = con.prepare("UPDATE commit_links SET status = 'reverted' WHERE link_id = ?")?;
+                let mut upd_f = con.prepare("UPDATE commit_file_links SET status = 'reverted' WHERE link_id = ?")?;
+                for (lid, sha) in targets {
+                    upd_l.execute([lid.as_str()])?;
+                    upd_f.execute([lid.as_str()])?;
+                    if !signals.in_scan_shas.contains(&sha) {
+                        newly_reverted_shas.insert(sha);
+                    }
+                }
             }
-            app.flush()?;
         }
+        report.reverted_commits += newly_reverted_shas.len();
         con.execute_batch("COMMIT")?;
     }
 

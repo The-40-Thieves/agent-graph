@@ -1832,12 +1832,6 @@ impl McpService {
             .map(|d| d.join("agentgraph.duckdb"))
             .map(|db| crate::git_anchor::query_file_touch_commit_badges(&db))
             .unwrap_or_default();
-        let sess_commit_badges_fh = self
-            .out_dir
-            .as_deref()
-            .map(|d| d.join("agentgraph.duckdb"))
-            .map(|db| crate::git_anchor::query_session_commit_badges(&db, None))
-            .unwrap_or_default();
         for t in touches {
             if matched_root
                 .is_some_and(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none())
@@ -1881,6 +1875,7 @@ impl McpService {
             }
             let is_observed = t.fidelity == "observed";
             let touch_pk_low = t.path_key.to_ascii_lowercase();
+            let suffix_t = format!("/{touch_pk_low}");
             let badge = touch_commit_badges
                 .get(&(t.session_id.clone(), touch_pk_low.clone()))
                 .or_else(|| {
@@ -1888,11 +1883,11 @@ impl McpService {
                         .iter()
                         .find(|((sid, pk), _)| {
                             *sid == t.session_id
-                                && (pk.ends_with(&touch_pk_low) || touch_pk_low.ends_with(pk))
+                                && (pk.ends_with(&suffix_t)
+                                    || touch_pk_low.ends_with(&format!("/{pk}")))
                         })
                         .map(|(_, b)| b)
-                })
-                .or_else(|| sess_commit_badges_fh.get(&t.session_id));
+                });
             let tier = compute_trust_tier_with_commit(
                 t.ts.as_deref(),
                 is_observed,
