@@ -64,6 +64,8 @@ fn load_droid_settings(jsonl_path: &Path) -> (Option<String>, Option<TokenUsage>
                     output_tokens: output,
                     cache_write_tokens: cache_write,
                     cache_read_tokens: cache_read,
+                    cost_usd: None,
+                    cost_source: None,
                 })
             }
         });

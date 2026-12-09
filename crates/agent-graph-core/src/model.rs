@@ -56,13 +56,56 @@ impl TextMode {
     }
 }
 
-/// Optional token counts captured per assistant/turn step.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Attribution layer explaining how a step's list-price cost estimate was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    LocalZeroRated,
+    LitellmExact,
+    LocalOverride,
+    FamilyFallback,
+    DefaultRate,
+    Unpriced,
+}
+
+impl CostSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalZeroRated => "local_zero_rated",
+            Self::LitellmExact => "litellm_exact",
+            Self::LocalOverride => "local_override",
+            Self::FamilyFallback => "family_fallback",
+            Self::DefaultRate => "default",
+            Self::Unpriced => "unpriced",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local_zero_rated" => Some(Self::LocalZeroRated),
+            "litellm_exact" => Some(Self::LitellmExact),
+            "local_override" => Some(Self::LocalOverride),
+            "family_fallback" => Some(Self::FamilyFallback),
+            "default" | "default_rate" => Some(Self::DefaultRate),
+            "unpriced" => Some(Self::Unpriced),
+            _ => None,
+        }
+    }
+}
+
+/// Optional token counts and stamped list-price cost estimate per turn step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<CostSource>,
 }
 
 /// One row in the `sessions` table.
@@ -91,7 +134,7 @@ pub struct SessionRow {
 }
 
 /// One row in the `steps` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepRow {
     pub step_id: String,
     pub session_id: String,

@@ -138,6 +138,8 @@ fn read_opencode_sessions_from_table(
                 output_tokens: outp,
                 cache_write_tokens: cw,
                 cache_read_tokens: cr,
+                cost_usd: None,
+                cost_source: None,
             })
         } else {
             None
@@ -795,6 +797,8 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                 output_tokens: u.get("output").and_then(Value::as_i64),
                 cache_write_tokens: None,
                 cache_read_tokens: u.get("cached").and_then(Value::as_i64),
+                cost_usd: None,
+                cost_source: None,
             });
             emit.steps.push(StepRow {
                 step_id: step_id.clone(),

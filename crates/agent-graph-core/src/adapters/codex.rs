@@ -88,6 +88,8 @@ fn extract_codex_usage(payload: &Map<String, Value>) -> Option<TokenUsage> {
             output_tokens: output,
             cache_write_tokens: None,
             cache_read_tokens: cache_read,
+            cost_usd: None,
+            cost_source: None,
         })
     }
 }
@@ -229,11 +231,24 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             is_failed,
             emit,
         );
-        let usage = if inner == "token_count" {
+        let mut usage = if inner == "token_count" {
             extract_codex_usage(payload)
         } else {
             None
         };
+        if let Some(tok) = usage.take() {
+            if let Some(prev_asst) = emit
+                .steps
+                .iter_mut()
+                .rev()
+                .find(|s| s.role == "assistant")
+                .filter(|s| s.usage.is_none())
+            {
+                prev_asst.usage = Some(tok);
+            } else if !emit.steps.iter().any(|s| s.role == "assistant") {
+                usage = Some(tok);
+            }
+        }
 
         let full_kind = if inner.is_empty() {
             kind

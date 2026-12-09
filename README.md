@@ -466,6 +466,20 @@ agent-graph brief --project .                     # read-only pre-task brief (in
 - **Memories & instructions in search (`SCHEMA_VERSION = 3`)**: indexes redacted live instruction files and Claude/Codex memories alongside transcripts (`content_kind = 'instruction' | 'memory' | 'transcript'`) with deep links to producing and last-modifying sessions.
 - **Lessons mining**: emits idempotent, redacted `PlurCandidate` JSONL rows (`plane = "experiential"`) for `plur` admission rather than creating a separate memory store.
 
+## Token, Cost & Efficiency Analytics (`THE-1833`)
+
+> **Note:** Cost columns (`steps.cost_usd`, `steps.cost_source`) and analytics reports show **list-price estimates** based on public API rate cards, **not subscription charges**. Unknown models remain visibly `unpriced`, and metrics unsupported by an agent render `n/a (<reason>)` rather than `0`.
+
+```powershell
+agent-graph pricing --refresh --backfill          # update daily LiteLLM cache + stamp missing step costs
+agent-graph analytics --days 30                   # scorecard, cache ratio, skill/MCP usage, timeline & bounded incidents
+agent-graph digest --days 7 --out-file digest.md  # generate vault-ready Markdown digest
+```
+
+- **Layered list-price catalog**: local runtimes (`ollama/*`, `lmstudio/*`, `vllm/*`, `local/*`) zero-rated → daily fetched LiteLLM table (`~/.agent-graph/pricing-cache/model_prices_and_context_window.json`) → local overrides (`~/.agent-graph/pricing-overrides.json`) → bundled model-family fallback → visibly `unpriced`.
+- **Token capture**: Claude Code `usage`, Codex `token_count` attached to the preceding assistant turn (without double counting), Grok `updates.jsonl`, and Hermes `state.db`.
+- **Windmill digest job**: see `hooks/windmill-weekly-digest.sh`.
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under
