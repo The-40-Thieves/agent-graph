@@ -187,6 +187,7 @@ struct SearchParams {
     #[serde(default)]
     query: String,
     mode: Option<String>,
+    content: Option<String>,
     rank_by: Option<String>,
     agent: Option<String>,
     source_id: Option<String>,
@@ -357,6 +358,7 @@ impl AgentGraphMcp {
             root_id: p.root_id,
             query: p.query,
             mode: p.mode,
+            content: p.content,
             rank_by: p.rank_by,
             agent: p.agent,
             source_id: p.source_id,

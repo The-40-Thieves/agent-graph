@@ -1,0 +1,2029 @@
+//! Skills inventory (symlink-resolved, plugin-attributed, usage-counted, model-pin aware),
+//! live instruction-file & agent-memory discovery with session provenance, redacted `plur`
+//! lessons-mining candidates, and pre-task briefs (`THE-1835`).
+
+use crate::adapters::{AGENT_CLAUDE, AGENT_CODEX, home_dir};
+use crate::model::take_chars;
+use crate::paths::{normalize_path, path_key};
+use crate::redact::redact;
+use crate::search::extract_skills_from_call;
+use crate::store::is_schema_v1;
+use anyhow::Context;
+use chrono::{DateTime, SecondsFormat, Utc};
+use duckdb::{AccessMode, Config, Connection};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use walkdir::{DirEntry, WalkDir};
+
+const MAX_READ_BYTES: u64 = 1_048_576; // 1 MiB safe cap before full-file redaction
+const MAX_SKILL_READ_BYTES: u64 = 131_072; // 128 KiB cap for SKILL.md frontmatter/inspection
+const MAX_SEARCH_DOC_CHARS: usize = 32_768;
+const MAX_PREVIEW_CHARS: usize = 320;
+const MAX_PROJECT_DISCOVERY: usize = 250;
+const MAX_LESSONS_SESSION_SCAN: usize = 400;
+const MAX_GIT_COMMITS_PER_REPO: usize = 40;
+const GIT_TIMEOUT_SECS: u64 = 10;
+const PLUR_TIMEOUT_SECS: u64 = 15;
+
+static SKILL_TOUCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|/)skills/([A-Za-z0-9._-]+)/SKILL\.md$").expect("valid skill touch regex")
+});
+
+fn utc_now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn sha256_prefix(input: &str, chars: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    format!("{:x}", h.finalize()).chars().take(chars).collect()
+}
+
+fn strip_win_verbatim(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn normalized_canon(path: &Path) -> (String, String) {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cleaned = strip_win_verbatim(&resolved.to_string_lossy());
+    let norm = normalize_path(Some(&cleaned)).unwrap_or_else(|| cleaned.replace('\\', "/"));
+    let key = path_key(&norm);
+    (norm, key)
+}
+
+fn normalized_raw(path: &Path) -> (String, String) {
+    let cleaned = strip_win_verbatim(&path.to_string_lossy());
+    let norm = normalize_path(Some(&cleaned)).unwrap_or_else(|| cleaned.replace('\\', "/"));
+    let key = path_key(&norm);
+    (norm, key)
+}
+
+fn should_skip_walk_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    matches!(
+        name,
+        ".git" | ".trash" | "node_modules" | "target" | ".venv" | "__pycache__" | ".pytest_cache"
+    )
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn modified_rfc3339(path: &Path) -> Option<String> {
+    let st = std::fs::metadata(path).ok()?.modified().ok()?;
+    let dur = st.duration_since(UNIX_EPOCH).ok()?;
+    DateTime::<Utc>::from_timestamp(dur.as_secs() as i64, 0)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+fn open_duckdb_ro(db_path: &Path) -> anyhow::Result<Connection> {
+    Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )
+    .with_context(|| format!("opening DuckDB read-only at {}", db_path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Skills Inventory
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct SkillsScanConfig {
+    /// Pairs of `(agent_or_scope, directory)` to walk for `SKILL.md` files.
+    pub roots: Vec<(String, PathBuf)>,
+    /// Optional Claude `installed_plugins.json` path for plugin attribution + cache paths.
+    pub installed_plugins_json: Option<PathBuf>,
+    /// Optional Gemini plugins directory (subdirectories identify plugin names).
+    pub gemini_plugins_dir: Option<PathBuf>,
+    /// Extra project roots whose `.claude/skills`, `.agents/skills`, `.codex/skills` should be scanned.
+    pub project_roots: Vec<PathBuf>,
+}
+
+/// Build the default multi-harness skills scan configuration for this machine.
+#[must_use]
+pub fn default_skills_scan_config(extra_project_roots: &[PathBuf]) -> SkillsScanConfig {
+    let home = home_dir();
+    let mut roots = vec![
+        ("shared".to_string(), home.join(".agents").join("skills")),
+        (
+            AGENT_CLAUDE.to_string(),
+            home.join(".claude").join("skills"),
+        ),
+        (
+            "antigravity".to_string(),
+            home.join(".gemini").join("config").join("skills"),
+        ),
+        (
+            "antigravity".to_string(),
+            home.join(".gemini").join("config").join("plugins"),
+        ),
+        (AGENT_CODEX.to_string(), home.join(".codex").join("skills")),
+    ];
+    for proj in extra_project_roots {
+        for (agent, rel) in [
+            ("shared", ".agents/skills"),
+            (AGENT_CLAUDE, ".claude/skills"),
+            (AGENT_CODEX, ".codex/skills"),
+            ("antigravity", ".gemini/skills"),
+        ] {
+            let p = proj.join(rel);
+            if p.is_dir() {
+                roots.push((agent.to_string(), p));
+            }
+        }
+    }
+    SkillsScanConfig {
+        roots,
+        installed_plugins_json: Some(home.join(".claude").join("plugins").join("installed_plugins.json")),
+        gemini_plugins_dir: Some(home.join(".gemini").join("config").join("plugins")),
+        project_roots: extra_project_roots.to_vec(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillFrontmatter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledSkill {
+    pub name: String,
+    pub canonical_path: String,
+    #[serde(default)]
+    pub link_paths: Vec<String>,
+    #[serde(default)]
+    pub shared_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub invocation_count: usize,
+    pub session_count: usize,
+    #[serde(default)]
+    pub agents_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingSkill {
+    pub name: String,
+    pub invocation_count: usize,
+    pub session_count: usize,
+    #[serde(default)]
+    pub agents_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPinnedSkill {
+    pub name: String,
+    pub pinned_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub canonical_path: String,
+    #[serde(default)]
+    pub shared_agents: Vec<String>,
+    pub invocation_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkillsSummary {
+    pub total_installed: usize,
+    pub total_unused: usize,
+    pub total_missing: usize,
+    pub total_model_pinned: usize,
+    pub total_symlinks_collapsed: usize,
+    #[serde(default)]
+    pub by_agent: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub by_plugin: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsInventoryReport {
+    pub generated_at: String,
+    pub summary: SkillsSummary,
+    pub installed_skills: Vec<InstalledSkill>,
+    pub unused_skills: Vec<InstalledSkill>,
+    pub missing_skills: Vec<MissingSkill>,
+    pub model_pinned_skills: Vec<ModelPinnedSkill>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillCountRow {
+    pub skill: String,
+    pub calls: usize,
+    pub sessions: usize,
+    pub agents: Vec<String>,
+}
+
+#[derive(Default)]
+struct SkillUsageAccum {
+    invocations: usize,
+    sessions: BTreeSet<String>,
+    agents: BTreeSet<String>,
+    last_used_at: Option<String>,
+}
+
+fn parse_skill_frontmatter(raw: &str) -> SkillFrontmatter {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.lines();
+    let Some(first) = lines.next() else {
+        return SkillFrontmatter {
+            name: None,
+            description: None,
+            model: None,
+        };
+    };
+    if first.trim() != "---" {
+        return SkillFrontmatter {
+            name: None,
+            description: None,
+            model: None,
+        };
+    }
+
+    let mut fm_lines = Vec::new();
+    for line in lines {
+        if line.trim() == "---" || line.trim() == "..." {
+            break;
+        }
+        fm_lines.push(line);
+        if fm_lines.len() >= 80 {
+            break;
+        }
+    }
+
+    let mut name = None;
+    let mut description = None;
+    let mut model = None;
+    for line in fm_lines {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = stripped.split_once(':') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if val.is_empty() || matches!(val.as_str(), ">" | "|" | ">-" | "|-") {
+            continue;
+        }
+        match key.as_str() {
+            "name" if name.is_none() => name = Some(val),
+            "description" if description.is_none() => description = Some(redact(&val).0),
+            "model" | "preferred_model" | "model_pin"
+                if model.is_none()
+                    && !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "inherit" | "default" | "none" | "null"
+                    ) =>
+            {
+                model = Some(val);
+            }
+            _ => {}
+        }
+    }
+
+    SkillFrontmatter {
+        name,
+        description,
+        model,
+    }
+}
+
+fn load_installed_plugins(path: Option<&Path>) -> Vec<(String, String, PathBuf)> {
+    let Some(p) = path else {
+        return Vec::new();
+    };
+    let Some(text) = read_bounded_utf8(p, MAX_READ_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(plugins_obj) = val.get("plugins").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (plugin_id, entries) in plugins_obj {
+        let Some(arr) = entries.as_array() else {
+            continue;
+        };
+        for entry in arr {
+            if let Some(ip) = entry.get("installPath").and_then(Value::as_str) {
+                let (_, pk) = normalized_raw(Path::new(ip));
+                out.push((plugin_id.clone(), pk, PathBuf::from(ip)));
+            }
+        }
+    }
+    out
+}
+
+fn infer_plugin_for_path(
+    canon_key: &str,
+    link_keys: &[String],
+    claude_plugins: &[(String, String)],
+    gemini_plugins_key: Option<&str>,
+) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in std::iter::once(canon_key).chain(link_keys.iter().map(String::as_str)) {
+        for (pid, pkey) in claude_plugins {
+            if (candidate == pkey.as_str() || candidate.starts_with(&format!("{pkey}/")))
+                && best.is_none_or(|(bl, _)| pkey.len() > bl)
+            {
+                best = Some((pkey.len(), pid.as_str()));
+            }
+        }
+    }
+    if let Some((_, pid)) = best {
+        return Some(pid.to_string());
+    }
+
+    if let Some(gp_key) = gemini_plugins_key {
+        let prefix = format!("{gp_key}/");
+        for candidate in std::iter::once(canon_key).chain(link_keys.iter().map(String::as_str)) {
+            if let Some(rest) = candidate.strip_prefix(&prefix)
+                && let Some(plugin_dir) = rest.split('/').next()
+                && !plugin_dir.is_empty()
+            {
+                return Some(format!("{plugin_dir}@gemini-plugin"));
+            }
+        }
+    }
+    None
+}
+
+fn canonical_skill_lookup_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let tail = trimmed.rsplit(':').next().unwrap_or(trimmed);
+    tail.to_ascii_lowercase()
+}
+
+fn query_skill_usage(
+    db_path: &Path,
+    session_filter: Option<&HashSet<String>>,
+) -> anyhow::Result<HashMap<String, SkillUsageAccum>> {
+    let mut usage: HashMap<String, SkillUsageAccum> = HashMap::new();
+    if !db_path.is_file() {
+        return Ok(usage);
+    }
+    let con = open_duckdb_ro(db_path)?;
+
+    {
+        let mut stmt = con.prepare(
+            "SELECT session_id, coalesce(agent, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), \
+                    coalesce(arg_preview, ''), ts::VARCHAR \
+             FROM tool_calls",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut tmp_skills = BTreeSet::new();
+        while let Some(r) = rows.next()? {
+            let sid: String = r.get(0)?;
+            if let Some(filter) = session_filter
+                && !filter.contains(&sid)
+            {
+                continue;
+            }
+            let agent: String = r.get(1)?;
+            let raw_tool: String = r.get(2)?;
+            let tool_class: String = r.get(3)?;
+            let arg_preview: String = r.get(4)?;
+            let ts: Option<String> = r.get(5)?;
+
+            tmp_skills.clear();
+            extract_skills_from_call(&raw_tool, &tool_class, &arg_preview, &mut tmp_skills);
+            for sk in &tmp_skills {
+                let key = canonical_skill_lookup_key(sk);
+                if key.is_empty() {
+                    continue;
+                }
+                let entry = usage.entry(key).or_default();
+                entry.invocations += 1;
+                entry.sessions.insert(sid.clone());
+                if !agent.is_empty() {
+                    entry.agents.insert(agent.clone());
+                }
+                if let Some(ref t) = ts
+                    && entry.last_used_at.as_ref().is_none_or(|prev| t > prev)
+                {
+                    entry.last_used_at = Some(t.clone());
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = con.prepare(
+            "SELECT session_id, coalesce(agent, ''), coalesce(path_key, ''), ts::VARCHAR \
+             FROM file_touches WHERE lower(path_key) LIKE '%/skill.md'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let sid: String = r.get(0)?;
+            if let Some(filter) = session_filter
+                && !filter.contains(&sid)
+            {
+                continue;
+            }
+            let agent: String = r.get(1)?;
+            let pk: String = r.get(2)?;
+            let ts: Option<String> = r.get(3)?;
+            if let Some(cap) = SKILL_TOUCH_RE.captures(&pk)
+                && let Some(m) = cap.get(1)
+            {
+                let key = canonical_skill_lookup_key(m.as_str());
+                let entry = usage.entry(key).or_default();
+                if entry.sessions.insert(sid) {
+                    // Count explicit SKILL.md read once per session when not already invoked via Skill tool
+                    entry.invocations += 1;
+                }
+                if !agent.is_empty() {
+                    entry.agents.insert(agent);
+                }
+                if let Some(ref t) = ts
+                    && entry.last_used_at.as_ref().is_none_or(|prev| t > prev)
+                {
+                    entry.last_used_at = Some(t.clone());
+                }
+            }
+        }
+    }
+
+    Ok(usage)
+}
+
+/// Return top skill invocation counts from DuckDB (used by `McpService::get_analytics`).
+pub fn query_top_skill_counts(
+    db_path: &Path,
+    session_ids: Option<&[String]>,
+    limit: usize,
+) -> anyhow::Result<Vec<SkillCountRow>> {
+    let filter: Option<HashSet<String>> =
+        session_ids.map(|ids| ids.iter().cloned().collect());
+    let usage = query_skill_usage(db_path, filter.as_ref())?;
+    let mut rows: Vec<SkillCountRow> = usage
+        .into_iter()
+        .map(|(skill, u)| SkillCountRow {
+            skill,
+            calls: u.invocations,
+            sessions: u.sessions.len(),
+            agents: u.agents.into_iter().collect(),
+        })
+        .collect();
+    rows.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.skill.cmp(&b.skill)));
+    rows.truncate(limit);
+    Ok(rows)
+}
+
+#[derive(Default)]
+struct RawSkillBucket {
+    canonical_path: String,
+    canonical_key: String,
+    link_paths: BTreeSet<String>,
+    link_keys: Vec<String>,
+    shared_agents: BTreeSet<String>,
+    dir_names: BTreeSet<String>,
+    frontmatter: Option<SkillFrontmatter>,
+}
+
+/// Scan installed skill roots, resolve symlinks, attribute plugins and frontmatter model pins,
+/// cross-reference transcript usage from `db_path`, and report unused & missing skills.
+pub fn build_skills_inventory(
+    db_path: Option<&Path>,
+    cfg: &SkillsScanConfig,
+) -> anyhow::Result<SkillsInventoryReport> {
+    let plugins_raw = load_installed_plugins(cfg.installed_plugins_json.as_deref());
+    let claude_plugins: Vec<(String, String)> = plugins_raw
+        .iter()
+        .map(|(pid, pkey, _)| (pid.clone(), pkey.clone()))
+        .collect();
+    let gemini_plugins_key = cfg
+        .gemini_plugins_dir
+        .as_deref()
+        .filter(|p| p.exists())
+        .map(|p| normalized_canon(p).1);
+
+    let mut scan_roots = cfg.roots.clone();
+    let mut seen_root_keys: HashSet<(String, String)> = scan_roots
+        .iter()
+        .map(|(a, p)| (a.clone(), normalized_raw(p).1))
+        .collect();
+    for (_pid, pk, path) in &plugins_raw {
+        if path.is_dir() && seen_root_keys.insert((AGENT_CLAUDE.to_string(), pk.clone())) {
+            scan_roots.push((AGENT_CLAUDE.to_string(), path.clone()));
+        }
+    }
+
+    let mut buckets: BTreeMap<String, RawSkillBucket> = BTreeMap::new();
+    let mut total_occurrences = 0usize;
+
+    for (agent, root) in scan_roots {
+        if !root.exists() {
+            continue;
+        }
+        // Note: follow_links(true) allows symlinked skill folders (e.g. ~/.claude/skills/<x> -> ~/.agents/skills/<x>)
+        // to be discovered and deduplicated by their canonical path.
+        for dent in WalkDir::new(&root)
+            .max_depth(6)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| !should_skip_walk_dir(e))
+            .flatten()
+        {
+            if !dent.file_type().is_file() {
+                continue;
+            }
+            if !dent
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+            {
+                continue;
+            }
+            total_occurrences += 1;
+            let link_path = dent.path();
+            let (link_norm, link_key) = normalized_raw(link_path);
+            let (canon_norm, canon_key) = normalized_canon(link_path);
+
+            let dir_name = link_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string);
+
+            let bucket = buckets.entry(canon_key.clone()).or_insert_with(|| {
+                let fm = read_bounded_utf8(link_path, MAX_SKILL_READ_BYTES)
+                    .map(|raw| parse_skill_frontmatter(&raw));
+                RawSkillBucket {
+                    canonical_path: canon_norm.clone(),
+                    canonical_key: canon_key.clone(),
+                    frontmatter: fm,
+                    ..RawSkillBucket::default()
+                }
+            });
+            bucket.link_paths.insert(link_norm);
+            bucket.link_keys.push(link_key);
+            bucket.shared_agents.insert(agent.clone());
+            if let Some(dn) = dir_name {
+                bucket.dir_names.insert(dn);
+            }
+        }
+    }
+
+    let usage = match db_path {
+        Some(p) => query_skill_usage(p, None)?,
+        None => HashMap::new(),
+    };
+
+    let mut installed_skills = Vec::with_capacity(buckets.len());
+    let mut matched_usage_keys: HashSet<String> = HashSet::new();
+
+    for bucket in buckets.into_values() {
+        let fm = bucket.frontmatter.as_ref();
+        let name = fm
+            .and_then(|f| f.name.clone())
+            .or_else(|| bucket.dir_names.iter().next().cloned())
+            .unwrap_or_else(|| "unknown-skill".to_string());
+        let plugin = infer_plugin_for_path(
+            &bucket.canonical_key,
+            &bucket.link_keys,
+            &claude_plugins,
+            gemini_plugins_key.as_deref(),
+        );
+
+        let mut candidate_keys = BTreeSet::new();
+        candidate_keys.insert(canonical_skill_lookup_key(&name));
+        for dn in &bucket.dir_names {
+            candidate_keys.insert(canonical_skill_lookup_key(dn));
+        }
+
+        let mut invocations = 0usize;
+        let mut sess_set = BTreeSet::new();
+        let mut agent_set = BTreeSet::new();
+        let mut last_used: Option<String> = None;
+
+        for ck in candidate_keys {
+            if let Some(u) = usage.get(&ck) {
+                matched_usage_keys.insert(ck);
+                invocations += u.invocations;
+                sess_set.extend(u.sessions.iter().cloned());
+                agent_set.extend(u.agents.iter().cloned());
+                if let Some(ref ts) = u.last_used_at
+                    && last_used.as_ref().is_none_or(|prev| ts > prev)
+                {
+                    last_used = Some(ts.clone());
+                }
+            }
+        }
+
+        installed_skills.push(InstalledSkill {
+            name,
+            canonical_path: bucket.canonical_path,
+            link_paths: bucket.link_paths.into_iter().collect(),
+            shared_agents: bucket.shared_agents.into_iter().collect(),
+            plugin,
+            pinned_model: fm.and_then(|f| f.model.clone()),
+            description: fm.and_then(|f| f.description.clone()),
+            invocation_count: invocations,
+            session_count: sess_set.len(),
+            agents_used: agent_set.into_iter().collect(),
+            last_used_at: last_used,
+        });
+    }
+
+    installed_skills.sort_by(|a, b| {
+        b.invocation_count
+            .cmp(&a.invocation_count)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.canonical_path.cmp(&b.canonical_path))
+    });
+
+    let unused_skills: Vec<InstalledSkill> = installed_skills
+        .iter()
+        .filter(|s| s.invocation_count == 0)
+        .cloned()
+        .collect();
+
+    let model_pinned_skills: Vec<ModelPinnedSkill> = installed_skills
+        .iter()
+        .filter_map(|s| {
+            s.pinned_model.as_ref().map(|pm| ModelPinnedSkill {
+                name: s.name.clone(),
+                pinned_model: pm.clone(),
+                plugin: s.plugin.clone(),
+                canonical_path: s.canonical_path.clone(),
+                shared_agents: s.shared_agents.clone(),
+                invocation_count: s.invocation_count,
+            })
+        })
+        .collect();
+
+    let mut missing_skills: Vec<MissingSkill> = usage
+        .into_iter()
+        .filter(|(k, _)| !matched_usage_keys.contains(k))
+        .map(|(name, u)| MissingSkill {
+            name,
+            invocation_count: u.invocations,
+            session_count: u.sessions.len(),
+            agents_used: u.agents.into_iter().collect(),
+            last_used_at: u.last_used_at,
+        })
+        .collect();
+    missing_skills.sort_by(|a, b| {
+        b.invocation_count
+            .cmp(&a.invocation_count)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_plugin: BTreeMap<String, usize> = BTreeMap::new();
+    for s in &installed_skills {
+        for a in &s.shared_agents {
+            *by_agent.entry(a.clone()).or_insert(0) += 1;
+        }
+        if let Some(ref p) = s.plugin {
+            *by_plugin.entry(p.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let summary = SkillsSummary {
+        total_installed: installed_skills.len(),
+        total_unused: unused_skills.len(),
+        total_missing: missing_skills.len(),
+        total_model_pinned: model_pinned_skills.len(),
+        total_symlinks_collapsed: total_occurrences.saturating_sub(installed_skills.len()),
+        by_agent,
+        by_plugin,
+    };
+
+    Ok(SkillsInventoryReport {
+        generated_at: utc_now_rfc3339(),
+        summary,
+        installed_skills,
+        unused_skills,
+        missing_skills,
+        model_pinned_skills,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Instruction Files & Agent Memories
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct MemoryScanConfig {
+    pub project_roots: Vec<PathBuf>,
+    pub claude_projects_dir: Option<PathBuf>,
+    pub codex_memories_dir: Option<PathBuf>,
+    pub global_instruction_files: Vec<(String, PathBuf)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub content_kind: String, // "instruction" | "memory"
+    pub source_kind: String,
+    pub agent: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producing_session_id: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexableMemoryDoc {
+    pub doc_key: String,
+    pub content_kind: String, // "instruction" | "memory"
+    pub session_id: String,
+    pub agent: String,
+    pub source_id: String,
+    pub ts: Option<String>,
+    pub project: Option<String>,
+    pub project_key: Option<String>,
+    pub source_path: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryInventorySummary {
+    pub instruction_files: usize,
+    pub agent_memories: usize,
+    pub claude_memories: usize,
+    pub codex_memories: usize,
+    pub with_session_link: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryInventoryReport {
+    pub generated_at: String,
+    pub summary: MemoryInventorySummary,
+    pub instruction_files: Vec<MemoryEntry>,
+    pub agent_memories: Vec<MemoryEntry>,
+}
+
+fn discover_db_projects(db_path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if !db_path.is_file() {
+        return map;
+    }
+    let Ok(con) = open_duckdb_ro(db_path) else {
+        return map;
+    };
+    let Ok(mut stmt) = con.prepare(
+        "SELECT project, max(started_at)::VARCHAR AS last_ts \
+         FROM sessions WHERE project IS NOT NULL AND trim(project) <> '' \
+         GROUP BY project ORDER BY last_ts DESC NULLS LAST LIMIT ?",
+    ) else {
+        return map;
+    };
+    let limit_i = MAX_PROJECT_DISCOVERY as i64;
+    if let Ok(mut rows) = stmt.query([limit_i]) {
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(proj) = r.get::<_, String>(0) {
+                let norm = normalize_path(Some(&proj)).unwrap_or_else(|| proj.replace('\\', "/"));
+                let pk = path_key(&norm);
+                map.entry(pk).or_insert(norm);
+            }
+        }
+    }
+    map
+}
+
+fn db_has_codex_sessions(db_path: &Path) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(con) = open_duckdb_ro(db_path) else {
+        return false;
+    };
+    con.query_row(
+        "SELECT count(*) FROM sessions WHERE agent = 'codex'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|c| c > 0)
+}
+
+/// Default memory & instruction-file scan config anchored on projects in `db_path`.
+pub fn default_memory_scan_config(
+    db_path: Option<&Path>,
+    extra_project_roots: &[PathBuf],
+) -> anyhow::Result<MemoryScanConfig> {
+    let home = home_dir();
+    let mut project_roots: Vec<PathBuf> = extra_project_roots.to_vec();
+    let mut seen_pkeys: HashSet<String> = project_roots
+        .iter()
+        .map(|p| normalized_raw(p).1)
+        .collect();
+
+    if let Some(db) = db_path {
+        for (pk, norm) in discover_db_projects(db) {
+            if seen_pkeys.insert(pk) {
+                let p = PathBuf::from(norm);
+                if p.is_dir() {
+                    project_roots.push(p);
+                }
+            }
+        }
+    }
+
+    let is_default_out = db_path
+        .and_then(|d| d.parent())
+        .is_some_and(|dir| normalized_raw(dir).1 == normalized_raw(&home.join(".agent-graph")).1);
+    let has_codex = db_path.is_some_and(db_has_codex_sessions);
+
+    let has_db_projects = db_path.is_some_and(|db| !discover_db_projects(db).is_empty());
+
+    let claude_projects_dir = if is_default_out
+        || db_path.is_none()
+        || has_db_projects
+        || !extra_project_roots.is_empty()
+    {
+        let p = home.join(".claude").join("projects");
+        if p.is_dir() { Some(p) } else { None }
+    } else {
+        None
+    };
+    let codex_memories_dir = if is_default_out || has_codex {
+        let p = home.join(".codex").join("memories");
+        if p.is_dir() { Some(p) } else { None }
+    } else {
+        None
+    };
+
+    let mut global_instruction_files = Vec::new();
+    if is_default_out || extra_project_roots.is_empty() && db_path.is_none() {
+        for (agent, path) in [
+            (AGENT_CLAUDE, home.join(".claude").join("CLAUDE.md")),
+            (AGENT_CODEX, home.join(".codex").join("AGENTS.md")),
+            ("antigravity", home.join(".gemini").join("GEMINI.md")),
+        ] {
+            if path.is_file() {
+                global_instruction_files.push((agent.to_string(), path));
+            }
+        }
+    }
+
+    Ok(MemoryScanConfig {
+        project_roots,
+        claude_projects_dir,
+        codex_memories_dir,
+        global_instruction_files,
+    })
+}
+
+fn encode_claude_project_dir_key(proj_norm: &str) -> String {
+    proj_norm
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect()
+}
+
+struct TouchProvenance {
+    session_id: String,
+    agent: String,
+    ts: Option<String>,
+}
+
+fn load_file_last_touches(db_path: &Path) -> HashMap<String, TouchProvenance> {
+    let mut out = HashMap::new();
+    if !db_path.is_file() {
+        return out;
+    }
+    let Ok(con) = open_duckdb_ro(db_path) else {
+        return out;
+    };
+    let Ok(mut stmt) = con.prepare(
+        "SELECT path_key, session_id, coalesce(agent, ''), ts::VARCHAR \
+         FROM file_touches \
+         WHERE op IN ('write', 'edit', 'patch') OR lower(path_key) LIKE '%claude.md' \
+            OR lower(path_key) LIKE '%agents.md' OR lower(path_key) LIKE '%gemini.md' \
+            OR lower(path_key) LIKE '%copilot-instructions.md' OR lower(path_key) LIKE '%/.cursorrules' \
+            OR lower(path_key) LIKE '%/memory/%' \
+         ORDER BY ts DESC NULLS LAST",
+    ) else {
+        return out;
+    };
+    if let Ok(mut rows) = stmt.query([]) {
+        while let Ok(Some(r)) = rows.next() {
+            if let (Ok(pk), Ok(sid), Ok(agent), Ok(ts)) = (
+                r.get::<_, String>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+                r.get::<_, Option<String>>(3),
+            ) {
+                out.entry(pk).or_insert(TouchProvenance {
+                    session_id: sid,
+                    agent,
+                    ts,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn match_codex_rollout_session(db_path: Option<&Path>, stem: &str) -> Option<(String, Option<String>)> {
+    let db = db_path?;
+    if !db.is_file() {
+        return None;
+    }
+    let con = open_duckdb_ro(db).ok()?;
+    let pattern = format!("%{stem}%");
+    con.query_row(
+        "SELECT session_id, project FROM sessions WHERE agent = 'codex' AND source_path LIKE ?1 LIMIT 1",
+        [pattern],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )
+    .ok()
+}
+
+fn make_memory_item(
+    content_kind: &str,
+    source_kind: &str,
+    agent: &str,
+    path: &Path,
+    project: Option<String>,
+    touches: &HashMap<String, TouchProvenance>,
+    producing_override: Option<String>,
+) -> Option<(MemoryEntry, IndexableMemoryDoc)> {
+    let raw = read_bounded_utf8(path, MAX_READ_BYTES)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let (norm_path, pk) = normalized_canon(path);
+    let mod_ts = modified_rfc3339(path);
+    let touch = touches.get(&pk);
+    let (redacted_full, _) = redact(&raw);
+    let preview = take_chars(redacted_full.trim(), MAX_PREVIEW_CHARS).to_string();
+    let doc_text = take_chars(&redacted_full, MAX_SEARCH_DOC_CHARS).to_string();
+
+    let project_norm = project.map(|p| normalize_path(Some(&p)).unwrap_or(p));
+    let project_key = project_norm.as_deref().map(path_key);
+    let last_sid = touch.map(|t| t.session_id.clone());
+    let producing_sid = producing_override.or_else(|| last_sid.clone());
+    let doc_session_id = producing_sid
+        .clone()
+        .unwrap_or_else(|| format!("{content_kind}:{}", sha256_prefix(&pk, 12)));
+    let doc_key = format!("memdoc:{content_kind}:{}", sha256_prefix(&pk, 20));
+    let ts = touch.and_then(|t| t.ts.clone()).or_else(|| mod_ts.clone());
+
+    let entry = MemoryEntry {
+        id: doc_key.clone(),
+        content_kind: content_kind.to_string(),
+        source_kind: source_kind.to_string(),
+        agent: agent.to_string(),
+        path: norm_path.clone(),
+        project: project_norm.clone(),
+        project_key: project_key.clone(),
+        bytes: meta.len(),
+        modified_at: mod_ts,
+        last_changed_session_id: last_sid,
+        last_changed_agent: touch.map(|t| t.agent.clone()),
+        last_changed_at: touch.and_then(|t| t.ts.clone()),
+        producing_session_id: producing_sid,
+        preview,
+    };
+
+    let idx_doc = IndexableMemoryDoc {
+        doc_key,
+        content_kind: content_kind.to_string(),
+        session_id: doc_session_id,
+        agent: agent.to_string(),
+        source_id: "local".to_string(),
+        ts,
+        project: project_norm,
+        project_key,
+        source_path: norm_path,
+        text: doc_text,
+    };
+
+    Some((entry, idx_doc))
+}
+
+fn collect_memories_internal(
+    db_path: Option<&Path>,
+    cfg: &MemoryScanConfig,
+) -> (Vec<MemoryEntry>, Vec<IndexableMemoryDoc>) {
+    let touches = db_path
+        .map(load_file_last_touches)
+        .unwrap_or_default();
+    let db_projects = db_path.map(discover_db_projects).unwrap_or_default();
+
+    let mut entries = Vec::new();
+    let mut docs = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    // A. Global user instruction files (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md)
+    for (agent, path) in &cfg.global_instruction_files {
+        let (_, pk) = normalized_canon(path);
+        if seen_paths.insert(pk)
+            && let Some((e, d)) = make_memory_item(
+                "instruction",
+                "global_instruction",
+                agent,
+                path,
+                None,
+                &touches,
+                None,
+            )
+        {
+            entries.push(e);
+            docs.push(d);
+        }
+    }
+
+    // B. Project instruction files & project-local .claude/{memory,rules}
+    const PROJ_INSTR_CANDIDATES: [(&str, &str, &str); 6] = [
+        ("CLAUDE.md", AGENT_CLAUDE, "project_instruction"),
+        (".claude/CLAUDE.md", AGENT_CLAUDE, "project_instruction"),
+        ("AGENTS.md", AGENT_CODEX, "project_instruction"),
+        ("GEMINI.md", "antigravity", "project_instruction"),
+        (".cursorrules", "cursor", "project_instruction"),
+        (
+            ".github/copilot-instructions.md",
+            "copilot",
+            "project_instruction",
+        ),
+    ];
+
+    let mut known_proj_map: BTreeMap<String, String> = BTreeMap::new();
+    for root in &cfg.project_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let (proj_norm, proj_key) = normalized_canon(root);
+        known_proj_map.insert(proj_key, proj_norm.clone());
+
+        for (rel, agent, source_kind) in PROJ_INSTR_CANDIDATES {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                let (_, pk) = normalized_canon(&candidate);
+                if seen_paths.insert(pk)
+                    && let Some((e, d)) = make_memory_item(
+                        "instruction",
+                        source_kind,
+                        agent,
+                        &candidate,
+                        Some(proj_norm.clone()),
+                        &touches,
+                        None,
+                    )
+                {
+                    entries.push(e);
+                    docs.push(d);
+                }
+            }
+        }
+
+        let proj_mem_dir = root.join(".claude").join("memory");
+        if proj_mem_dir.is_dir() {
+            for dent in WalkDir::new(&proj_mem_dir)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if dent.file_type().is_file()
+                    && dent.path().extension().and_then(|e| e.to_str()) == Some("md")
+                {
+                    let (_, pk) = normalized_canon(dent.path());
+                    if seen_paths.insert(pk)
+                        && let Some((e, d)) = make_memory_item(
+                            "memory",
+                            "claude_project_memory",
+                            AGENT_CLAUDE,
+                            dent.path(),
+                            Some(proj_norm.clone()),
+                            &touches,
+                            None,
+                        )
+                    {
+                        entries.push(e);
+                        docs.push(d);
+                    }
+                }
+            }
+        }
+    }
+
+    // C. ~/.claude/projects/<encoded-cwd>/memory/*.md
+    if let Some(ref claude_proj_dir) = cfg.claude_projects_dir
+        && claude_proj_dir.is_dir()
+    {
+        // Map encoded workspace slugs back to known project paths for attribution + DB scoping
+        let mut slug_to_project: HashMap<String, String> = HashMap::new();
+        for (_pk, pnorm) in db_projects.iter().chain(known_proj_map.iter()) {
+            slug_to_project.insert(encode_claude_project_dir_key(pnorm).to_ascii_lowercase(), pnorm.clone());
+        }
+
+        if let Ok(read_dirs) = std::fs::read_dir(claude_proj_dir) {
+            for ent in read_dirs.flatten() {
+                let dir_path = ent.path();
+                let mem_dir = dir_path.join("memory");
+                if !mem_dir.is_dir() {
+                    continue;
+                }
+                let slug = dir_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let matched_project = slug_to_project.get(&slug).cloned();
+                // Avoid cross-corpus leakage when running against isolated test DuckDBs that have
+                // recorded projects: only include global ~/.claude/projects entries matching DB projects
+                // unless caller has no DB projects at all.
+                if !db_projects.is_empty() && matched_project.is_none() {
+                    continue;
+                }
+
+                for dent in WalkDir::new(&mem_dir)
+                    .max_depth(3)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
+                    if dent.file_type().is_file()
+                        && dent.path().extension().and_then(|e| e.to_str()) == Some("md")
+                    {
+                        let (_, pk) = normalized_canon(dent.path());
+                        if seen_paths.insert(pk)
+                            && let Some((e, d)) = make_memory_item(
+                                "memory",
+                                "claude_project_memory",
+                                AGENT_CLAUDE,
+                                dent.path(),
+                                matched_project.clone(),
+                                &touches,
+                                None,
+                            )
+                        {
+                            entries.push(e);
+                            docs.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // D. ~/.codex/memories (raw_memories.md, rollout_summaries/**/*.md, extensions/**/*.md)
+    if let Some(ref codex_mem_dir) = cfg.codex_memories_dir
+        && codex_mem_dir.is_dir()
+    {
+        for dent in WalkDir::new(codex_mem_dir)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !should_skip_walk_dir(e))
+            .flatten()
+        {
+            if !dent.file_type().is_file() {
+                continue;
+            }
+            if dent.path().extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let (_, pk) = normalized_canon(dent.path());
+            if !seen_paths.insert(pk) {
+                continue;
+            }
+            let stem = dent
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let matched = match_codex_rollout_session(db_path, stem);
+            let (prod_sid, prod_proj) = match matched {
+                Some((sid, proj)) => (Some(sid), proj),
+                None => (None, None),
+            };
+            let source_kind = if dent
+                .path()
+                .components()
+                .any(|c| c.as_os_str() == "rollout_summaries")
+            {
+                "codex_rollout_memory"
+            } else {
+                "codex_memory"
+            };
+            if let Some((e, d)) = make_memory_item(
+                "memory",
+                source_kind,
+                AGENT_CODEX,
+                dent.path(),
+                prod_proj,
+                &touches,
+                prod_sid,
+            ) {
+                entries.push(e);
+                docs.push(d);
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    (entries, docs)
+}
+
+/// Inspect live instruction files and Claude/Codex agent memories with session links.
+pub fn build_memory_inventory(
+    db_path: Option<&Path>,
+    cfg: &MemoryScanConfig,
+) -> anyhow::Result<MemoryInventoryReport> {
+    let (all, _) = collect_memories_internal(db_path, cfg);
+    let mut instruction_files = Vec::new();
+    let mut agent_memories = Vec::new();
+    let mut claude_memories = 0usize;
+    let mut codex_memories = 0usize;
+    let mut with_session_link = 0usize;
+
+    for e in all {
+        if e.last_changed_session_id.is_some() || e.producing_session_id.is_some() {
+            with_session_link += 1;
+        }
+        if e.content_kind == "instruction" {
+            instruction_files.push(e);
+        } else {
+            if e.agent == AGENT_CLAUDE {
+                claude_memories += 1;
+            } else if e.agent == AGENT_CODEX {
+                codex_memories += 1;
+            }
+            agent_memories.push(e);
+        }
+    }
+
+    let summary = MemoryInventorySummary {
+        instruction_files: instruction_files.len(),
+        agent_memories: agent_memories.len(),
+        claude_memories,
+        codex_memories,
+        with_session_link,
+    };
+
+    Ok(MemoryInventoryReport {
+        generated_at: utc_now_rfc3339(),
+        summary,
+        instruction_files,
+        agent_memories,
+    })
+}
+
+/// Collect redacted, indexable instruction-file & agent-memory docs for SQLite FTS5 indexing.
+pub fn collect_indexable_memory_docs(
+    db_path: &Path,
+    custom_cfg: Option<&MemoryScanConfig>,
+) -> anyhow::Result<Vec<IndexableMemoryDoc>> {
+    let owned_cfg;
+    let cfg = match custom_cfg {
+        Some(c) => c,
+        None => {
+            owned_cfg = default_memory_scan_config(Some(db_path), &[])?;
+            &owned_cfg
+        }
+    };
+    let (_, docs) = collect_memories_internal(Some(db_path), cfg);
+    Ok(docs)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Lessons Mining & `plur` Experiential Plane Admission
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonSourceKind {
+    SessionRecovery,
+    GitCommit,
+    ClosedTicket,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlurCandidate {
+    pub candidate_id: String,
+    pub plane: String,  // "experiential"
+    pub status: String, // "pending_admission"
+    pub source_kind: LessonSourceKind,
+    pub title: String,
+    pub lesson: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LessonsMineConfig {
+    pub repos: Vec<PathBuf>,
+    pub tickets_json: Option<PathBuf>,
+    pub limit: usize,
+    pub project_filter: Option<String>,
+}
+
+impl Default for LessonsMineConfig {
+    fn default() -> Self {
+        Self {
+            repos: Vec::new(),
+            tickets_json: None,
+            limit: 50,
+            project_filter: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LessonsReport {
+    pub generated_at: String,
+    pub total_candidates: usize,
+    pub from_sessions: usize,
+    pub from_commits: usize,
+    pub from_tickets: usize,
+    pub candidates: Vec<PlurCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlurSubmitResult {
+    pub submitted: bool,
+    pub method: String, // "plur_cli" | "deferred_file"
+    pub candidates_path: String,
+    pub candidate_count: usize,
+    pub detail: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_candidate(
+    source_kind: LessonSourceKind,
+    dedup_key: &str,
+    title: &str,
+    lesson: &str,
+    project: Option<String>,
+    agent: Option<String>,
+    session_id: Option<String>,
+    commit_sha: Option<String>,
+    ticket_id: Option<String>,
+    files: Vec<String>,
+    ts: Option<String>,
+) -> PlurCandidate {
+    let clean_title = take_chars(redact(title).0.trim(), 160).to_string();
+    let clean_lesson = take_chars(redact(lesson).0.trim(), 1200).to_string();
+    let clean_files: Vec<String> = files
+        .into_iter()
+        .map(|f| redact(&f).0)
+        .take(12)
+        .collect();
+    PlurCandidate {
+        candidate_id: format!("plur-exp-{}", sha256_prefix(dedup_key, 16)),
+        plane: "experiential".to_string(),
+        status: "pending_admission".to_string(),
+        source_kind,
+        title: clean_title,
+        lesson: clean_lesson,
+        project: project.map(|p| redact(&p).0),
+        agent,
+        session_id,
+        commit_sha,
+        ticket_id,
+        files: clean_files,
+        ts,
+    }
+}
+
+fn mine_session_lessons(
+    db_path: &Path,
+    project_filter: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<PlurCandidate>> {
+    if !db_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let con = open_duckdb_ro(db_path)?;
+    let v1 = is_schema_v1(db_path).unwrap_or(true);
+    let pruned_filter = if v1 {
+        ""
+    } else {
+        "AND coalesce(s.source_pruned, FALSE) = FALSE"
+    };
+    let proj_norm = project_filter.and_then(|p| normalize_path(Some(p))).map(|p| path_key(&p));
+
+    // Find sessions with failed tool calls that also have assistant resolution steps.
+    let sql = format!(
+        "SELECT s.session_id, coalesce(s.agent, ''), s.project, s.title, s.ended_at::VARCHAR \
+         FROM sessions s \
+         WHERE EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.session_id = s.session_id AND tc.ok = FALSE) \
+           AND s.n_steps >= 2 \
+           {pruned_filter} \
+         ORDER BY s.ended_at DESC NULLS LAST \
+         LIMIT ?"
+    );
+    let mut stmt = con.prepare(&sql)?;
+    let mut rows = stmt.query([MAX_LESSONS_SESSION_SCAN as i64])?;
+
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
+        let sid: String = r.get(0)?;
+        let agent: String = r.get(1)?;
+        let project: Option<String> = r.get(2)?;
+        let title: Option<String> = r.get(3)?;
+        let ended_at: Option<String> = r.get(4)?;
+
+        if let Some(ref pkey) = proj_norm {
+            let spk = project
+                .as_deref()
+                .and_then(|p| normalize_path(Some(p)))
+                .map(|p| path_key(&p))
+                .unwrap_or_default();
+            if !spk.starts_with(pkey) {
+                continue;
+            }
+        }
+
+        let fail_tool: Option<(String, Option<String>, i64)> = con
+            .query_row(
+                "SELECT coalesce(tc.raw_tool, tc.tool_class, 'tool'), tc.arg_preview, st.seq \
+                 FROM tool_calls tc \
+                 JOIN steps st ON st.step_id = tc.step_id \
+                 WHERE tc.session_id = ? AND tc.ok = FALSE \
+                 ORDER BY st.seq ASC LIMIT 1",
+                [sid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((tool_name, fail_arg, fail_seq)) = fail_tool else {
+            continue;
+        };
+
+        let resolution: Option<String> = con
+            .query_row(
+                "SELECT text FROM steps \
+                 WHERE session_id = ? AND seq > ? AND role = 'assistant' \
+                   AND text IS NOT NULL AND length(trim(text)) >= 20 \
+                 ORDER BY seq DESC LIMIT 1",
+                duckdb::params![sid.as_str(), fail_seq],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(res_text) = resolution else {
+            continue;
+        };
+
+        let mut files = Vec::new();
+        if let Ok(mut fs) = con.prepare(
+            "SELECT DISTINCT path FROM file_touches WHERE session_id = ? AND fidelity = 'observed' LIMIT 8",
+        ) && let Ok(mut frows) = fs.query([sid.as_str()])
+        {
+            while let Ok(Some(fr)) = frows.next() {
+                if let Ok(p) = fr.get::<_, String>(0) {
+                    files.push(p);
+                }
+            }
+        }
+
+        let heading = title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map_or_else(|| format!("Recovered failed {tool_name} in session {sid}"), ToString::to_string);
+        let arg_note = fail_arg
+            .as_deref()
+            .map(|a| take_chars(a.trim(), 160))
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |s| format!(" (trigger: {s})"));
+        let summary = format!(
+            "Failed `{tool_name}`{arg_note} -> Resolution: {}",
+            take_chars(res_text.trim(), 700)
+        );
+        out.push(make_candidate(
+            LessonSourceKind::SessionRecovery,
+            &format!("session:{sid}:{tool_name}"),
+            &heading,
+            &summary,
+            project,
+            Some(agent),
+            Some(sid),
+            None,
+            None,
+            files,
+            ended_at,
+        ));
+    }
+    Ok(out)
+}
+
+fn mine_git_commit_lessons(repos: &[PathBuf], limit: usize) -> Vec<PlurCandidate> {
+    let mut out = Vec::new();
+    if limit == 0 {
+        return out;
+    }
+    let max_n = limit.min(MAX_GIT_COMMITS_PER_REPO).to_string();
+    let format_arg = "--format=%H%x1f%cI%x1f%s%x1f%b%x1e";
+
+    for repo in repos {
+        if !repo.is_dir() {
+            continue;
+        }
+        let repo_norm = normalized_canon(repo).0;
+        let Ok(mut child) = Command::new("git")
+            .args([
+                "-C",
+                &repo.display().to_string(),
+                "log",
+                "-n",
+                &max_n,
+                "--no-merges",
+                format_arg,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+
+        let start = Instant::now();
+        let mut finished = false;
+        while start.elapsed() < Duration::from_secs(GIT_TIMEOUT_SECS) {
+            if let Ok(Some(_)) = child.try_wait() {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !finished {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        }
+        let Ok(output) = child.wait_with_output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        for rec in raw.split('\x1e') {
+            if out.len() >= limit {
+                break;
+            }
+            let fields: Vec<&str> = rec.trim().split('\x1f').collect();
+            if fields.len() < 3 {
+                continue;
+            }
+            let sha = fields[0].trim();
+            let ts = fields[1].trim();
+            let subj = fields[2].trim();
+            let body = fields.get(3).map_or("", |s| s.trim());
+            let low = format!("{subj} {body}").to_ascii_lowercase();
+            let is_lesson_commit = low.contains("fix")
+                || low.contains("bug")
+                || low.contains("revert")
+                || low.contains("prevent")
+                || low.contains("root cause")
+                || low.contains("lesson")
+                || subj.starts_with("fix");
+            if !is_lesson_commit {
+                continue;
+            }
+            let detail = if body.is_empty() {
+                subj.to_string()
+            } else {
+                format!("{subj} — {}", take_chars(body, 600))
+            };
+            out.push(make_candidate(
+                LessonSourceKind::GitCommit,
+                &format!("commit:{sha}"),
+                subj,
+                &detail,
+                Some(repo_norm.clone()),
+                None,
+                None,
+                Some(sha.to_string()),
+                None,
+                Vec::new(),
+                Some(ts.to_string()),
+            ));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct ClosedTicketInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    resolution: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
+}
+
+fn mine_ticket_lessons(tickets_json: Option<&Path>, limit: usize) -> Vec<PlurCandidate> {
+    let Some(path) = tickets_json else {
+        return Vec::new();
+    };
+    let Some(text) = read_bounded_utf8(path, MAX_READ_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<ClosedTicketInput>>(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in items {
+        if out.len() >= limit {
+            break;
+        }
+        let closed_ok = t.status.is_empty()
+            || matches!(
+                t.status.to_ascii_lowercase().as_str(),
+                "done" | "closed" | "completed" | "resolved"
+            );
+        if !closed_ok || t.title.trim().is_empty() {
+            continue;
+        }
+        let body = if !t.resolution.trim().is_empty() {
+            t.resolution.trim().to_string()
+        } else if !t.summary.trim().is_empty() {
+            t.summary.trim().to_string()
+        } else {
+            t.title.trim().to_string()
+        };
+        let key = if t.id.trim().is_empty() {
+            t.title.trim()
+        } else {
+            t.id.trim()
+        };
+        out.push(make_candidate(
+            LessonSourceKind::ClosedTicket,
+            &format!("ticket:{key}"),
+            &t.title,
+            &body,
+            t.project,
+            None,
+            None,
+            None,
+            if t.id.trim().is_empty() {
+                None
+            } else {
+                Some(t.id)
+            },
+            Vec::new(),
+            t.closed_at,
+        ));
+    }
+    out
+}
+
+/// Mine durable, redacted lessons across DuckDB sessions, git commits, and closed tickets.
+pub fn mine_lessons(db_path: &Path, cfg: &LessonsMineConfig) -> anyhow::Result<LessonsReport> {
+    let session_cands = mine_session_lessons(db_path, cfg.project_filter.as_deref(), cfg.limit)?;
+    let commit_cands = mine_git_commit_lessons(&cfg.repos, cfg.limit);
+    let ticket_cands = mine_ticket_lessons(cfg.tickets_json.as_deref(), cfg.limit);
+
+    let from_sessions = session_cands.len();
+    let from_commits = commit_cands.len();
+    let from_tickets = ticket_cands.len();
+
+    let mut seen_ids = HashSet::new();
+    let mut merged = Vec::new();
+    for c in session_cands
+        .into_iter()
+        .chain(commit_cands)
+        .chain(ticket_cands)
+    {
+        if seen_ids.insert(c.candidate_id.clone()) {
+            merged.push(c);
+        }
+        if merged.len() >= cfg.limit {
+            break;
+        }
+    }
+
+    Ok(LessonsReport {
+        generated_at: utc_now_rfc3339(),
+        total_candidates: merged.len(),
+        from_sessions,
+        from_commits,
+        from_tickets,
+        candidates: merged,
+    })
+}
+
+/// Write `plur` admission candidates atomically as JSONL (`one JSON object per line`).
+pub fn write_plur_candidates(path: &Path, candidates: &[PlurCandidate]) -> anyhow::Result<usize> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut body = String::new();
+    for c in candidates {
+        body.push_str(&serde_json::to_string(c)?);
+        body.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, body)?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(candidates.len())
+}
+
+/// Submit JSONL candidates to `plur` if present on `PATH`, otherwise defer cleanly to the file.
+pub fn submit_candidates_to_plur(
+    candidates_path: &Path,
+    plur_bin: Option<&Path>,
+) -> anyhow::Result<PlurSubmitResult> {
+    let raw = std::fs::read_to_string(candidates_path)
+        .with_context(|| format!("reading {}", candidates_path.display()))?;
+    let count = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    let bin = plur_bin.unwrap_or_else(|| Path::new("plur"));
+
+    match Command::new(bin)
+        .args([
+            "admit",
+            "--plane",
+            "experiential",
+            "--input",
+            &candidates_path.display().to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(PLUR_TIMEOUT_SECS) {
+                if let Ok(Some(_)) = child.try_wait() {
+                    let out = child.wait_with_output()?;
+                    if out.status.success() {
+                        return Ok(PlurSubmitResult {
+                            submitted: true,
+                            method: "plur_cli".to_string(),
+                            candidates_path: candidates_path.display().to_string(),
+                            candidate_count: count,
+                            detail: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                        });
+                    }
+                    return Ok(PlurSubmitResult {
+                        submitted: false,
+                        method: "deferred_file".to_string(),
+                        candidates_path: candidates_path.display().to_string(),
+                        candidate_count: count,
+                        detail: format!(
+                            "plur returned {}; candidates preserved at {}",
+                            out.status,
+                            candidates_path.display()
+                        ),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(PlurSubmitResult {
+                submitted: false,
+                method: "deferred_file".to_string(),
+                candidates_path: candidates_path.display().to_string(),
+                candidate_count: count,
+                detail: "plur timed out; candidates preserved for batch admission".to_string(),
+            })
+        }
+        Err(_) => Ok(PlurSubmitResult {
+            submitted: false,
+            method: "deferred_file".to_string(),
+            candidates_path: candidates_path.display().to_string(),
+            candidate_count: count,
+            detail: "plur CLI not installed; candidates written for Reliquary/plur admission"
+                .to_string(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pre-Task Brief (`brief-before-task` pattern; read-only)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefSessionSummary {
+    pub session_id: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskBriefReport {
+    pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub instruction_files: Vec<MemoryEntry>,
+    pub agent_memories: Vec<MemoryEntry>,
+    pub recent_sessions: Vec<BriefSessionSummary>,
+    pub relevant_lessons: Vec<PlurCandidate>,
+}
+
+/// Build a read-only pre-task brief combining live instructions, memories, recent sessions,
+/// and redacted experiential lessons for `project` / `file` / `task`.
+pub fn build_task_brief(
+    out_dir: &Path,
+    project: Option<&Path>,
+    file: Option<&Path>,
+    task: Option<&str>,
+) -> anyhow::Result<TaskBriefReport> {
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let extra_roots: Vec<PathBuf> = project.into_iter().map(Path::to_path_buf).collect();
+    let mem_cfg = default_memory_scan_config(
+        db_path.is_file().then_some(db_path.as_path()),
+        &extra_roots,
+    )?;
+    let mem_report = build_memory_inventory(
+        db_path.is_file().then_some(db_path.as_path()),
+        &mem_cfg,
+    )?;
+
+    let proj_norm = project.map(|p| normalized_canon(p).0);
+    let proj_key = project.map(|p| normalized_canon(p).1);
+
+    let filter_mem = |items: Vec<MemoryEntry>, cap: usize| -> Vec<MemoryEntry> {
+        items
+            .into_iter()
+            .filter(|m| {
+                if let Some(ref pk) = proj_key {
+                    m.project_key.as_deref().is_none_or(|mk| mk == pk.as_str())
+                } else {
+                    true
+                }
+            })
+            .take(cap)
+            .collect()
+    };
+
+    let mut recent_sessions = Vec::new();
+    if db_path.is_file()
+        && let Ok(con) = open_duckdb_ro(&db_path)
+    {
+        if let Some(f) = file {
+            let fk = normalized_raw(f).1;
+            if let Ok(mut stmt) = con.prepare(
+                "SELECT DISTINCT s.session_id, coalesce(s.agent, ''), s.title, s.ended_at::VARCHAR \
+                 FROM file_touches ft JOIN sessions s ON s.session_id = ft.session_id \
+                 WHERE ft.path_key = ? \
+                 ORDER BY s.ended_at DESC NULLS LAST LIMIT 8",
+            ) && let Ok(mut rows) = stmt.query([fk])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
+                        r.get::<_, String>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, Option<String>>(2),
+                        r.get::<_, Option<String>>(3),
+                    ) {
+                        recent_sessions.push(BriefSessionSummary {
+                            session_id: sid,
+                            agent: ag,
+                            title: title.map(|t| redact(&t).0),
+                            ended_at: ended,
+                        });
+                    }
+                }
+            }
+        }
+        if recent_sessions.is_empty()
+            && let Some(ref pk) = proj_key
+            && let Ok(mut stmt) = con.prepare(
+                "SELECT session_id, coalesce(agent, ''), title, ended_at::VARCHAR \
+                 FROM sessions WHERE project_key = ? \
+                 ORDER BY ended_at DESC NULLS LAST LIMIT 8",
+            )
+            && let Ok(mut rows) = stmt.query([pk.as_str()])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, Option<String>>(2),
+                    r.get::<_, Option<String>>(3),
+                ) {
+                    recent_sessions.push(BriefSessionSummary {
+                        session_id: sid,
+                        agent: ag,
+                        title: title.map(|t| redact(&t).0),
+                        ended_at: ended,
+                    });
+                }
+            }
+        }
+    }
+
+    let lessons_cfg = LessonsMineConfig {
+        repos: extra_roots,
+        tickets_json: None,
+        limit: 8,
+        project_filter: proj_norm.clone(),
+    };
+    let lessons_report = mine_lessons(&db_path, &lessons_cfg)?;
+
+    Ok(TaskBriefReport {
+        generated_at: utc_now_rfc3339(),
+        project: proj_norm,
+        file: file.map(|f| normalized_raw(f).0),
+        task: task.map(|t| redact(t).0),
+        instruction_files: filter_mem(mem_report.instruction_files, 12),
+        agent_memories: filter_mem(mem_report.agent_memories, 12),
+        recent_sessions,
+        relevant_lessons: lessons_report.candidates,
+    })
+}
