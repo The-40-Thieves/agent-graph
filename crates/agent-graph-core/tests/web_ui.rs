@@ -39,7 +39,12 @@ async fn http_get_headers(
     headers: &[(&str, &str)],
 ) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut req = if has_host {
+        format!("GET {path} HTTP/1.1\r\n")
+    } else {
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n")
+    };
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -290,6 +295,33 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     assert!(body_ses.contains("ui-parent"));
     assert!(!body_ses.contains(&secret));
     assert!(body_ses.contains("[REDACTED:bearer]"));
+
+    // Bookmark-only tags must also match sessions in /api/sessions?tag=<tag>
+    let (st_bm_tag, _, body_bm_tag) = http_get(addr, "/api/sessions?tag=ui-test").await;
+    assert!(st_bm_tag.contains("200 OK"));
+    assert!(body_bm_tag.contains("ui-parent"));
+
+    // DNS rebinding & cross-site protection on unauthenticated loopback API
+    let (st_bad_host, _, _) =
+        http_get_headers(addr, "/api/overview", &[("Host", "attacker.example:8787")]).await;
+    assert!(st_bad_host.contains("403 Forbidden"), "{st_bad_host}");
+    let (st_bad_origin, _, _) = http_get_headers(
+        addr,
+        "/api/overview",
+        &[("Origin", "http://attacker.example")],
+    )
+    .await;
+    assert!(st_bad_origin.contains("403 Forbidden"), "{st_bad_origin}");
+    let (st_cross_site, _, _) = http_get_headers(
+        addr,
+        "/api/overview",
+        &[("Sec-Fetch-Site", "cross-site")],
+    )
+    .await;
+    assert!(st_cross_site.contains("403 Forbidden"), "{st_cross_site}");
+    let (st_localhost, _, _) =
+        http_get_headers(addr, "/api/overview", &[("Host", "localhost:8787")]).await;
+    assert!(st_localhost.contains("200 OK"), "{st_localhost}");
 
     let (st_det, _, body_det) = http_get(addr, "/api/sessions/ui-parent?limit=1").await;
     assert!(st_det.contains("200 OK"));

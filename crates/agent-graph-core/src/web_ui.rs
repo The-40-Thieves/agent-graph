@@ -188,24 +188,103 @@ fn extract_request_token(req: &Request<axum::body::Body>) -> Option<&str> {
     None
 }
 
+fn is_loopback_authority(authority: &str) -> bool {
+    let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let Ok(v6) = inside.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        if !v6.is_loopback() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    let host = match trimmed.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => trimmed,
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let after_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    is_loopback_authority(after_scheme)
+}
+
 async fn api_auth_mw(
     State(st): State<Arc<UiState>>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    if req.uri().path().starts_with("/api/")
-        && let Some(ref expected) = st.auth_token
-    {
-        let authorized = extract_request_token(&req)
-            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
-        if !authorized {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": "authentication required: supply Authorization: Bearer <token> or X-Agent-Graph-Token"
-                })),
-            )
-                .into_response();
+    if req.uri().path().starts_with("/api/") {
+        if let Some(ref expected) = st.auth_token {
+            let authorized = extract_request_token(&req)
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+            if !authorized {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": "authentication required: supply Authorization: Bearer <token> or X-Agent-Graph-Token"
+                    })),
+                )
+                    .into_response();
+            }
+        } else {
+            // Protect unauthenticated loopback mode against DNS rebinding and cross-site requests.
+            let host_ok = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_loopback_authority);
+            let origin_ok = req
+                .headers()
+                .get(header::ORIGIN)
+                .is_none_or(|v| v.to_str().ok().is_some_and(is_loopback_origin));
+            let cross_site = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"));
+            if !host_ok || !origin_ok || cross_site {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden: non-loopback Host/Origin rejected on unauthenticated local API"
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
     next.run(req).await
@@ -390,6 +469,13 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
     let ann = load_annotations(&st.out_dir)?;
+    let mut bookmark_tags_by_sid: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for bm in &ann.bookmarks {
+        let entry = bookmark_tags_by_sid.entry(bm.session_id.clone()).or_default();
+        for t in &bm.tags {
+            entry.insert(t.clone());
+        }
+    }
 
     let sessions: i64 = con.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let steps: i64 = con.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))?;
@@ -521,6 +607,13 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
     let ann = load_annotations(&st.out_dir)?;
+    let mut bookmark_tags_by_sid: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for bm in &ann.bookmarks {
+        let entry = bookmark_tags_by_sid.entry(bm.session_id.clone()).or_default();
+        for t in &bm.tags {
+            entry.insert(t.clone());
+        }
+    }
 
     let limit = q.limit.unwrap_or(60).clamp(1, MAX_LIST_LIMIT);
     let offset = q.offset.unwrap_or(0);
@@ -599,7 +692,18 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
         let eff_proj = s_ann
             .and_then(|a| a.manual_project.clone())
             .or(project);
-        let tags = s_ann.map(|a| a.tags.clone()).unwrap_or_default();
+        let mut combined_tags = BTreeSet::new();
+        if let Some(a) = s_ann {
+            for t in &a.tags {
+                combined_tags.insert(t.clone());
+            }
+        }
+        if let Some(b_tags) = bookmark_tags_by_sid.get(&sid) {
+            for t in b_tags {
+                combined_tags.insert(t.clone());
+            }
+        }
+        let tags: Vec<String> = combined_tags.into_iter().collect();
 
         if let Some(ref pf) = proj_low {
             let matched = eff_proj
