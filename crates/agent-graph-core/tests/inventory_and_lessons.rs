@@ -2,16 +2,16 @@ use agent_graph_core::adapters::{AGENT_CLAUDE, AGENT_CODEX};
 use agent_graph_core::inventory::{
     LessonsMineConfig, MemoryScanConfig, SkillsScanConfig, build_memory_inventory,
     build_skills_inventory, build_task_brief, mine_lessons, query_top_skill_counts,
-    submit_candidates_to_plur, write_plur_candidates,
+    query_top_skill_counts_filtered, submit_candidates_to_plur, write_plur_candidates,
 };
 use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::search::{
     SearchQuery, build_or_refresh_search_index_with_memory_config, default_search_index_path,
-    search_index,
+    is_index_fresh_with_memory_config, search_index,
 };
 use agent_graph_core::store::load_full;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -231,6 +231,10 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
 
     let top = query_top_skill_counts(&db_path, None, 10).unwrap();
     assert_eq!(top.len(), 3);
+
+    let future_since = (now + ChronoDuration::days(1)).format("%Y-%m-%d %H:%M:%S").to_string();
+    let empty_window = query_top_skill_counts_filtered(&db_path, None, Some(&future_since), None, 10).unwrap();
+    assert!(empty_window.is_empty());
 }
 
 #[test]
@@ -355,18 +359,33 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
                 usage: None,
             },
         ],
-        file_touches: vec![FileTouchRow {
-            call_id: None,
-            step_id: Some("st-tr-1".to_string()),
-            session_id: "sess-instr-edit".to_string(),
-            agent: AGENT_CLAUDE.to_string(),
-            path: canon_clmd.clone(),
-            path_key: path_key(&canon_clmd),
-            op: "edit".to_string(),
-            collection_method: "tool_arg".to_string(),
-            fidelity: "observed".to_string(),
-            ts: Some(now),
-        }],
+        file_touches: vec![
+            FileTouchRow {
+                call_id: None,
+                step_id: Some("st-tr-1".to_string()),
+                session_id: "sess-instr-edit".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                path: canon_clmd.clone(),
+                path_key: path_key(&canon_clmd),
+                op: "edit".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(now),
+            },
+            // Subsequent read-only touch by another session must NOT overwrite last_changed_session_id
+            FileTouchRow {
+                call_id: None,
+                step_id: None,
+                session_id: "sess-cx-99".to_string(),
+                agent: AGENT_CODEX.to_string(),
+                path: canon_clmd.clone(),
+                path_key: path_key(&canon_clmd),
+                op: "read".to_string(),
+                collection_method: "tool_arg".to_string(),
+                fidelity: "observed".to_string(),
+                ts: Some(now + ChronoDuration::seconds(30)),
+            },
+        ],
         ..Default::default()
     };
 
@@ -474,6 +493,75 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
     )
     .unwrap();
     assert!(only_mem.hits.is_empty());
+
+    // Live file edit/delete without changing DuckDB must invalidate freshness and refresh sidecar on force=false
+    assert!(is_index_fresh_with_memory_config(&idx_path, &db_path, None, Some(&mem_cfg)));
+    std::fs::write(
+        &claude_md,
+        "# Rules\nUpdatedLiveInstrRuleToken replaces old text.\n",
+    )
+    .unwrap();
+    std::fs::remove_file(
+        mem_cfg
+            .codex_memories_dir
+            .as_ref()
+            .unwrap()
+            .join("rollout_summaries")
+            .join("rollout-2026-12-08-cx99.md"),
+    )
+    .unwrap();
+    assert!(!is_index_fresh_with_memory_config(&idx_path, &db_path, None, Some(&mem_cfg)));
+    let refreshed = build_or_refresh_search_index_with_memory_config(
+        &db_path,
+        &idx_path,
+        None,
+        false,
+        Some(&mem_cfg),
+    )
+    .unwrap();
+    assert!(refreshed.rebuilt);
+
+    let updated_hit = search_index(
+        &db_path,
+        &SearchQuery {
+            query: "UpdatedLiveInstrRuleToken".to_string(),
+            content: Some("instructions".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(updated_hit.hits.len(), 1);
+
+    let deleted_hit = search_index(
+        &db_path,
+        &SearchQuery {
+            query: "UniqueCodexRolloutMemory".to_string(),
+            content: Some("memories".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(deleted_hit.hits.is_empty());
+
+    // Subsequent edit immediately picked up by ordinary `search_index` (honoring persisted custom MemoryScanConfig)
+    std::fs::write(
+        &claude_md,
+        "# Rules\nAutoRefreshedBySearchIndexToken replaces previous rules.\n",
+    )
+    .unwrap();
+    let auto_hit = search_index(
+        &db_path,
+        &SearchQuery {
+            query: "AutoRefreshedBySearchIndexToken".to_string(),
+            content: Some("instructions".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(auto_hit.hits.len(), 1);
 }
 
 #[test]
@@ -645,4 +733,24 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
 
     let brief = build_task_brief(&out_dir, Some(&repo_dir), None, Some("fix test")).unwrap();
     assert!(!brief.relevant_lessons.is_empty());
+
+    // 4. Redact complete git commit body before truncating at 600 chars (PEM closing delimiter past char 600)
+    let long_pad = "x".repeat(650);
+    let pem_begin = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+    let pem_end = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+    let pem_marker = "SYNTHETIC_PEM_BODY_SECRET_LINE";
+    let pem_msg = format!(
+        "fix: strip long secret safely\n\n{pem_begin}\n{pem_marker}\n{long_pad}\n{pem_end}\n"
+    );
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    let _ = Command::new("git")
+        .args(["-C", &repo_dir.display().to_string(), "add", "lib.rs"])
+        .status();
+    let _ = Command::new("git")
+        .args(["-C", &repo_dir.display().to_string(), "commit", "-m", &pem_msg])
+        .status();
+    let pem_report = mine_lessons(&db_path, &cfg).unwrap();
+    let pem_json = serde_json::to_string(&pem_report).unwrap();
+    assert!(!pem_json.contains(pem_marker));
+    assert!(pem_json.contains("[REDACTED:private_key]"));
 }

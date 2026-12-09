@@ -943,6 +943,16 @@ fn populate_index_connection(
         let mut ins_meta =
             tx.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")?;
         let now_str = Utc::now().to_rfc3339();
+        let mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, custom_mem_cfg)
+            .unwrap_or_default();
+        let mem_cfg_custom = if custom_mem_cfg.is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        let mem_cfg_json = custom_mem_cfg
+            .and_then(|c| serde_json::to_string(c).ok())
+            .unwrap_or_default();
         for (k, v) in [
             ("schema_version", SEARCH_INDEX_VERSION.to_string()),
             ("db_size", db_size.to_string()),
@@ -950,6 +960,9 @@ fn populate_index_connection(
             ("counts_sig", csig),
             ("embedder_model", embed_model.clone()),
             ("embedder_dim", final_dim.to_string()),
+            ("memory_fingerprint", mem_fp),
+            ("memory_scan_config_custom", mem_cfg_custom.to_string()),
+            ("memory_scan_config", mem_cfg_json),
             ("built_at", now_str),
         ] {
             ins_meta.execute(params![k, v])?;
@@ -960,11 +973,37 @@ fn populate_index_connection(
     Ok((n_docs, n_sessions, n_files, n_embedded, embed_model))
 }
 
+fn read_saved_custom_memory_config(
+    index_path: &Path,
+) -> Option<crate::inventory::MemoryScanConfig> {
+    if !index_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = SqlConnection::open_with_flags(index_path, flags).ok()?;
+    let meta = read_meta_map(&con);
+    if meta.get("memory_scan_config_custom").map(String::as_str) != Some("true") {
+        return None;
+    }
+    let raw = meta.get("memory_scan_config")?;
+    serde_json::from_str::<crate::inventory::MemoryScanConfig>(raw).ok()
+}
+
 /// Check whether the SQLite FTS5 search index at `index_path` matches `db_path` and `embedder`.
 pub fn is_index_fresh(
     index_path: &Path,
     db_path: &Path,
     embedder: Option<&dyn Embedder>,
+) -> bool {
+    is_index_fresh_with_memory_config(index_path, db_path, embedder, None)
+}
+
+/// Variant of [`is_index_fresh`] checking discovered live memory & instruction files as well.
+pub fn is_index_fresh_with_memory_config(
+    index_path: &Path,
+    db_path: &Path,
+    embedder: Option<&dyn Embedder>,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
 ) -> bool {
     if !index_path.is_file() {
         return false;
@@ -996,7 +1035,33 @@ pub fn is_index_fresh(
     {
         return false;
     }
-    true
+    let saved_custom: Option<crate::inventory::MemoryScanConfig>;
+    let effective_cfg = if let Some(cfg) = custom_mem_cfg {
+        if meta.get("memory_scan_config_custom").map(String::as_str) != Some("true") {
+            return false;
+        }
+        let Ok(expected_json) = serde_json::to_string(cfg) else {
+            return false;
+        };
+        if meta.get("memory_scan_config").map(String::as_str) != Some(expected_json.as_str()) {
+            return false;
+        }
+        Some(cfg)
+    } else if meta.get("memory_scan_config_custom").map(String::as_str) == Some("true") {
+        let Some(raw) = meta.get("memory_scan_config") else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<crate::inventory::MemoryScanConfig>(raw) else {
+            return false;
+        };
+        saved_custom = Some(parsed);
+        saved_custom.as_ref()
+    } else {
+        None
+    };
+    let current_mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, effective_cfg)
+        .unwrap_or_default();
+    meta.get("memory_fingerprint").map(String::as_str) == Some(current_mem_fp.as_str())
 }
 
 /// Build or incrementally refresh the SQLite FTS5 + embedding search sidecar at `index_path`.
@@ -1022,7 +1087,9 @@ pub fn build_or_refresh_search_index_with_memory_config(
         bail!("DuckDB store does not exist at {}", db_path.display());
     }
 
-    if !force && is_index_fresh(index_path, db_path, embedder) {
+    if !force
+        && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
+    {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let con = SqlConnection::open_with_flags(index_path, flags)?;
         let docs: usize = con
@@ -1058,6 +1125,13 @@ pub fn build_or_refresh_search_index_with_memory_config(
         });
     }
 
+    let saved_custom_cfg = if custom_mem_cfg.is_none() {
+        read_saved_custom_memory_config(index_path)
+    } else {
+        None
+    };
+    let effective_mem_cfg = custom_mem_cfg.or(saved_custom_cfg.as_ref());
+
     let (cached_embs, prior_embed) = load_cached_embeddings(index_path);
     let parent = index_path
         .parent()
@@ -1074,7 +1148,7 @@ pub fn build_or_refresh_search_index_with_memory_config(
         &cached_embs,
         prior_embed.as_ref(),
         embedder,
-        custom_mem_cfg,
+        effective_mem_cfg,
     )?;
     drop(con);
 

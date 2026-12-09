@@ -33,6 +33,89 @@ const MAX_LESSONS_SESSION_SCAN: usize = 400;
 const MAX_GIT_COMMITS_PER_REPO: usize = 40;
 const GIT_TIMEOUT_SECS: u64 = 10;
 const PLUR_TIMEOUT_SECS: u64 = 15;
+const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < max_bytes {
+                        let remaining = max_bytes - out.len();
+                        out.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                    // Continue draining past max_bytes so the child process never blocks on pipe backpressure.
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+struct TimedCmdOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> anyhow::Result<Option<TimedCmdOutput>> {
+    cmd.stdout(std::process::Stdio::piped());
+    if capture_stderr {
+        cmd.stderr(std::process::Stdio::piped());
+    } else {
+        cmd.stderr(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_pipe_reader(s, MAX_CMD_OUTPUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_pipe_reader(s, MAX_CMD_OUTPUT_BYTES));
+
+    let start = Instant::now();
+    let mut status_opt = None;
+    while start.elapsed() < timeout {
+        if let Ok(Some(st)) = child.try_wait() {
+            status_opt = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if status_opt.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Ok(None);
+    }
+
+    let status = status_opt.expect("checked is_some above");
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let _stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Some(TimedCmdOutput { status, stdout }))
+}
 
 static SKILL_TOUCH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|/)skills/([A-Za-z0-9._-]+)/SKILL\.md$").expect("valid skill touch regex")
@@ -411,6 +494,8 @@ fn canonical_skill_lookup_key(raw: &str) -> String {
 fn query_skill_usage(
     db_path: &Path,
     session_filter: Option<&HashSet<String>>,
+    since: Option<&str>,
+    until: Option<&str>,
 ) -> anyhow::Result<HashMap<String, SkillUsageAccum>> {
     let mut usage: HashMap<String, SkillUsageAccum> = HashMap::new();
     if !db_path.is_file() {
@@ -420,11 +505,14 @@ fn query_skill_usage(
 
     {
         let mut stmt = con.prepare(
-            "SELECT session_id, coalesce(agent, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), \
-                    coalesce(arg_preview, ''), ts::VARCHAR \
-             FROM tool_calls",
+            "SELECT tc.session_id, coalesce(tc.agent, ''), coalesce(tc.raw_tool, ''), \
+                    coalesce(tc.tool_class, ''), coalesce(tc.arg_preview, ''), tc.ts::VARCHAR \
+             FROM tool_calls tc \
+             JOIN sessions s ON s.session_id = tc.session_id \
+             WHERE (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP))",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(duckdb::params![since, since, until, until])?;
         let mut tmp_skills = BTreeSet::new();
         while let Some(r) = rows.next()? {
             let sid: String = r.get(0)?;
@@ -463,10 +551,14 @@ fn query_skill_usage(
 
     {
         let mut stmt = con.prepare(
-            "SELECT session_id, coalesce(agent, ''), coalesce(path_key, ''), ts::VARCHAR \
-             FROM file_touches WHERE lower(path_key) LIKE '%/skill.md'",
+            "SELECT ft.session_id, coalesce(ft.agent, ''), coalesce(ft.path_key, ''), ft.ts::VARCHAR \
+             FROM file_touches ft \
+             JOIN sessions s ON s.session_id = ft.session_id \
+             WHERE lower(ft.path_key) LIKE '%/skill.md' \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) >= TRY_CAST(? AS TIMESTAMP)) \
+               AND (? IS NULL OR coalesce(s.ended_at, s.started_at) <= TRY_CAST(? AS TIMESTAMP))",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(duckdb::params![since, since, until, until])?;
         while let Some(r) = rows.next()? {
             let sid: String = r.get(0)?;
             if let Some(filter) = session_filter
@@ -507,9 +599,20 @@ pub fn query_top_skill_counts(
     session_ids: Option<&[String]>,
     limit: usize,
 ) -> anyhow::Result<Vec<SkillCountRow>> {
+    query_top_skill_counts_filtered(db_path, session_ids, None, None, limit)
+}
+
+/// Date- and session-filtered skill invocation counts for analytics queries.
+pub fn query_top_skill_counts_filtered(
+    db_path: &Path,
+    session_ids: Option<&[String]>,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<SkillCountRow>> {
     let filter: Option<HashSet<String>> =
         session_ids.map(|ids| ids.iter().cloned().collect());
-    let usage = query_skill_usage(db_path, filter.as_ref())?;
+    let usage = query_skill_usage(db_path, filter.as_ref(), since, until)?;
     let mut rows: Vec<SkillCountRow> = usage
         .into_iter()
         .map(|(skill, u)| SkillCountRow {
@@ -620,7 +723,7 @@ pub fn build_skills_inventory(
     }
 
     let usage = match db_path {
-        Some(p) => query_skill_usage(p, None)?,
+        Some(p) => query_skill_usage(p, None, None, None)?,
         None => HashMap::new(),
     };
 
@@ -759,7 +862,7 @@ pub fn build_skills_inventory(
 // 2. Instruction Files & Agent Memories
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryScanConfig {
     pub project_roots: Vec<PathBuf>,
     pub claude_projects_dir: Option<PathBuf>,
@@ -958,10 +1061,7 @@ fn load_file_last_touches(db_path: &Path) -> HashMap<String, TouchProvenance> {
     let Ok(mut stmt) = con.prepare(
         "SELECT path_key, session_id, coalesce(agent, ''), ts::VARCHAR \
          FROM file_touches \
-         WHERE op IN ('write', 'edit', 'patch') OR lower(path_key) LIKE '%claude.md' \
-            OR lower(path_key) LIKE '%agents.md' OR lower(path_key) LIKE '%gemini.md' \
-            OR lower(path_key) LIKE '%copilot-instructions.md' OR lower(path_key) LIKE '%/.cursorrules' \
-            OR lower(path_key) LIKE '%/memory/%' \
+         WHERE lower(coalesce(op, '')) IN ('write', 'edit', 'patch', 'create', 'delete', 'rename', 'modify') \
          ORDER BY ts DESC NULLS LAST",
     ) else {
         return out;
@@ -1355,6 +1455,35 @@ pub fn collect_indexable_memory_docs(
     Ok(docs)
 }
 
+/// Deterministic content fingerprint over collected live memory & instruction docs.
+pub fn memory_docs_fingerprint(docs: &[IndexableMemoryDoc]) -> String {
+    let mut rows: Vec<(String, String, String)> = docs
+        .iter()
+        .map(|d| (d.doc_key.clone(), d.source_path.clone(), sha256_prefix(&d.text, 64)))
+        .collect();
+    rows.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(format!("count:{}\n", rows.len()).as_bytes());
+    for (k, p, h) in rows {
+        hasher.update(k.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(p.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(h.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Compute the live memory & instruction-file fingerprint for index freshness checks.
+pub fn memory_inventory_fingerprint(
+    db_path: &Path,
+    custom_cfg: Option<&MemoryScanConfig>,
+) -> anyhow::Result<String> {
+    let docs = collect_indexable_memory_docs(db_path, custom_cfg)?;
+    Ok(memory_docs_fingerprint(&docs))
+}
+
 // ---------------------------------------------------------------------------
 // 3. Lessons Mining & `plur` Experiential Plane Admission
 // ---------------------------------------------------------------------------
@@ -1563,15 +1692,17 @@ fn mine_session_lessons(
         let heading = title
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .map_or_else(|| format!("Recovered failed {tool_name} in session {sid}"), ToString::to_string);
-        let arg_note = fail_arg
+            .map_or_else(|| format!("Recovered failed {tool_name} in session {sid}"), |t| redact(t).0);
+        let clean_arg = fail_arg
             .as_deref()
-            .map(|a| take_chars(a.trim(), 160))
+            .map(|a| redact(a.trim()).0)
+            .map(|a| take_chars(&a, 160).to_string())
             .filter(|s| !s.is_empty())
             .map_or_else(String::new, |s| format!(" (trigger: {s})"));
+        let clean_res = redact(res_text.trim()).0;
         let summary = format!(
-            "Failed `{tool_name}`{arg_note} -> Resolution: {}",
-            take_chars(res_text.trim(), 700)
+            "Failed `{tool_name}`{clean_arg} -> Resolution: {}",
+            take_chars(&clean_res, 700)
         );
         out.push(make_candidate(
             LessonSourceKind::SessionRecovery,
@@ -1603,44 +1734,25 @@ fn mine_git_commit_lessons(repos: &[PathBuf], limit: usize) -> Vec<PlurCandidate
             continue;
         }
         let repo_norm = normalized_canon(repo).0;
-        let Ok(mut child) = Command::new("git")
-            .args([
-                "-C",
-                &repo.display().to_string(),
-                "log",
-                "-n",
-                &max_n,
-                "--no-merges",
-                format_arg,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "-C",
+            &repo.display().to_string(),
+            "log",
+            "-n",
+            &max_n,
+            "--no-merges",
+            format_arg,
+        ]);
+        let Ok(Some(TimedCmdOutput { status, stdout })) =
+            run_command_with_timeout(&mut cmd, Duration::from_secs(GIT_TIMEOUT_SECS), false)
         else {
             continue;
         };
-
-        let start = Instant::now();
-        let mut finished = false;
-        while start.elapsed() < Duration::from_secs(GIT_TIMEOUT_SECS) {
-            if let Ok(Some(_)) = child.try_wait() {
-                finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        if !finished {
-            let _ = child.kill();
-            let _ = child.wait();
+        if !status.success() {
             continue;
         }
-        let Ok(output) = child.wait_with_output() else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let raw = String::from_utf8_lossy(&output.stdout);
+        let raw = String::from_utf8_lossy(&stdout);
         for rec in raw.split('\x1e') {
             if out.len() >= limit {
                 break;
@@ -1664,15 +1776,18 @@ fn mine_git_commit_lessons(repos: &[PathBuf], limit: usize) -> Vec<PlurCandidate
             if !is_lesson_commit {
                 continue;
             }
-            let detail = if body.is_empty() {
-                subj.to_string()
+            // Redact complete fields before truncating so multi-line secrets (e.g. PEM keys) match full delimiters.
+            let clean_subj = redact(subj).0;
+            let clean_body = redact(body).0;
+            let detail = if clean_body.is_empty() {
+                clean_subj.clone()
             } else {
-                format!("{subj} — {}", take_chars(body, 600))
+                format!("{clean_subj} — {}", take_chars(&clean_body, 600))
             };
             out.push(make_candidate(
                 LessonSourceKind::GitCommit,
                 &format!("commit:{sha}"),
-                subj,
+                &clean_subj,
                 &detail,
                 Some(repo_norm.clone()),
                 None,
@@ -1825,56 +1940,46 @@ pub fn submit_candidates_to_plur(
     let count = raw.lines().filter(|l| !l.trim().is_empty()).count();
     let bin = plur_bin.unwrap_or_else(|| Path::new("plur"));
 
-    match Command::new(bin)
-        .args([
-            "admit",
-            "--plane",
-            "experiential",
-            "--input",
-            &candidates_path.display().to_string(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(PLUR_TIMEOUT_SECS) {
-                if let Ok(Some(_)) = child.try_wait() {
-                    let out = child.wait_with_output()?;
-                    if out.status.success() {
-                        return Ok(PlurSubmitResult {
-                            submitted: true,
-                            method: "plur_cli".to_string(),
-                            candidates_path: candidates_path.display().to_string(),
-                            candidate_count: count,
-                            detail: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                        });
-                    }
-                    return Ok(PlurSubmitResult {
-                        submitted: false,
-                        method: "deferred_file".to_string(),
-                        candidates_path: candidates_path.display().to_string(),
-                        candidate_count: count,
-                        detail: format!(
-                            "plur returned {}; candidates preserved at {}",
-                            out.status,
-                            candidates_path.display()
-                        ),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(25));
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "admit",
+        "--plane",
+        "experiential",
+        "--input",
+        &candidates_path.display().to_string(),
+    ]);
+
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(PLUR_TIMEOUT_SECS), true) {
+        Ok(Some(TimedCmdOutput { status, stdout })) => {
+            if status.success() {
+                Ok(PlurSubmitResult {
+                    submitted: true,
+                    method: "plur_cli".to_string(),
+                    candidates_path: candidates_path.display().to_string(),
+                    candidate_count: count,
+                    detail: String::from_utf8_lossy(&stdout).trim().to_string(),
+                })
+            } else {
+                Ok(PlurSubmitResult {
+                    submitted: false,
+                    method: "deferred_file".to_string(),
+                    candidates_path: candidates_path.display().to_string(),
+                    candidate_count: count,
+                    detail: format!(
+                        "plur returned {}; candidates preserved at {}",
+                        status,
+                        candidates_path.display()
+                    ),
+                })
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            Ok(PlurSubmitResult {
-                submitted: false,
-                method: "deferred_file".to_string(),
-                candidates_path: candidates_path.display().to_string(),
-                candidate_count: count,
-                detail: "plur timed out; candidates preserved for batch admission".to_string(),
-            })
         }
+        Ok(None) => Ok(PlurSubmitResult {
+            submitted: false,
+            method: "deferred_file".to_string(),
+            candidates_path: candidates_path.display().to_string(),
+            candidate_count: count,
+            detail: "plur timed out; candidates preserved for batch admission".to_string(),
+        }),
         Err(_) => Ok(PlurSubmitResult {
             submitted: false,
             method: "deferred_file".to_string(),

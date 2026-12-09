@@ -2622,7 +2622,16 @@ impl McpService {
             .as_deref()
             .map(|d| d.join("agentgraph.duckdb"))
             .filter(|db| db.is_file())
-            .and_then(|db| crate::inventory::query_top_skill_counts(&db, Some(&allowed_ids), 15).ok())
+            .and_then(|db| {
+                crate::inventory::query_top_skill_counts_filtered(
+                    &db,
+                    Some(&allowed_ids),
+                    req.since.as_deref(),
+                    req.until.as_deref(),
+                    15,
+                )
+                .ok()
+            })
             .unwrap_or_default();
 
         let summary = match self.ctx.store.analytics(&AnalyticsFilter {
