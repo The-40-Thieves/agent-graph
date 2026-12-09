@@ -452,6 +452,20 @@ Excluding a noisy agent persists into `~/.agent-graph/ops.json`, skips future sc
 - **Zero-secret rotation report**: Extractions with secret hits (or `--rotation-report <PATH>`) write `~/.agent-graph/secret-rotation-report.json` with `(kind, 8-char SHA-256 fingerprint_prefix, occurrences, agents, sessions, source_paths)` — zero raw secret material stored.
 - **Independent export redaction**: `agent-graph session-slice --redaction full|off` (and `McpService` `get_session` / `pack` via `RedactionPolicy`) apply output redaction independently of how DuckDB was indexed.
 
+## Memory, Instruction Files, Skills Inventory & Lessons (`THE-1835`)
+
+```powershell
+agent-graph skills                                # symlink-resolved skills, plugin owners, usage counts, unused/missing & model pins
+agent-graph memories                              # live CLAUDE.md/AGENTS.md/GEMINI.md/Copilot instructions & Claude/Codex memories
+agent-graph search "WAL checkpoint" --content memories     # search indexed agent memories (`all`, `transcripts`, `memories`, `instructions`)
+agent-graph lessons --repo . --submit-plur        # mine redacted lessons from sessions/commits/tickets -> plur-candidates.jsonl
+agent-graph brief --project .                     # read-only pre-task brief (instructions, memories, recent sessions, lessons)
+```
+
+- **Skills inventory**: walks `~/.agents/skills`, `~/.claude/{skills,plugins}`, `~/.gemini/config/{skills,plugins}`, and `~/.codex/skills` (resolving symlinks to shared installs), parses YAML frontmatter `model:` pins, and cross-references `tool_calls` + `file_touches` to flag unused installed skills and missing invoked skills.
+- **Memories & instructions in search (`SCHEMA_VERSION = 3`)**: indexes redacted live instruction files and Claude/Codex memories alongside transcripts (`content_kind = 'instruction' | 'memory' | 'transcript'`) with deep links to producing and last-modifying sessions.
+- **Lessons mining**: emits idempotent, redacted `PlurCandidate` JSONL rows (`plane = "experiential"`) for `plur` admission rather than creating a separate memory store.
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const SEARCH_INDEX_VERSION: u32 = 2;
+pub const SEARCH_INDEX_VERSION: u32 = 3;
 const RRF_K: f64 = 60.0;
 const HALF_LIFE_DAYS: f64 = 30.0;
 const MAX_ARG_PREVIEW_CHARS: usize = 1024;
@@ -46,6 +46,8 @@ pub struct SearchQuery {
     pub query: String,
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    pub content: Option<String>,
     #[serde(default)]
     pub rank_by: Option<String>,
     #[serde(default)]
@@ -110,11 +112,17 @@ pub struct SearchAggregations {
     pub by_source: Vec<AggBucket>,
 }
 
+fn default_content_kind() -> String {
+    "transcript".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub step_id: String,
     pub session_id: String,
     pub agent: String,
+    #[serde(default = "default_content_kind")]
+    pub content_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     pub seq: i64,
@@ -351,7 +359,7 @@ fn extract_skill_names_from_text(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn extract_skills_from_call(raw_tool: &str, tool_class: &str, arg_preview: &str, out: &mut BTreeSet<String>) {
+pub(crate) fn extract_skills_from_call(raw_tool: &str, tool_class: &str, arg_preview: &str, out: &mut BTreeSet<String>) {
     extract_skill_names_from_text(arg_preview, out);
     if tool_class.eq_ignore_ascii_case("skill")
         || raw_tool.eq_ignore_ascii_case("skill")
@@ -400,6 +408,7 @@ fn create_index_schema(con: &SqlConnection) -> anyhow::Result<()> {
              seq INTEGER NOT NULL,
              role TEXT NOT NULL,
              kind TEXT NOT NULL,
+             content_kind TEXT NOT NULL DEFAULT 'transcript',
              ts TEXT,
              day TEXT,
              project TEXT,
@@ -454,6 +463,7 @@ fn create_index_schema(con: &SqlConnection) -> anyhow::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_docs_source ON docs(source_id);
          CREATE INDEX IF NOT EXISTS idx_docs_project_key ON docs(project_key);
          CREATE INDEX IF NOT EXISTS idx_docs_failed ON docs(has_failed_tool);
+         CREATE INDEX IF NOT EXISTS idx_docs_content_kind ON docs(content_kind);
          CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions_idx(project_key);
          CREATE INDEX IF NOT EXISTS idx_sfiles_key_obs ON session_files_idx(path_key, observed);
          CREATE INDEX IF NOT EXISTS idx_sfiles_sess ON session_files_idx(session_id);
@@ -543,6 +553,7 @@ fn populate_index_connection(
     cached_embs: &HashMap<(String, String), (usize, Vec<u8>)>,
     prior_embed: Option<&(String, usize)>,
     embedder: Option<&dyn Embedder>,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
 ) -> anyhow::Result<(usize, usize, usize, usize, String)> {
     create_index_schema(sql_con)?;
 
@@ -700,10 +711,10 @@ fn populate_index_connection(
         let mut st_stmt = dcon.prepare(&doc_sql)?;
         let mut st_rows = st_stmt.query([])?;
         let mut ins_doc = tx.prepare(
-            "INSERT INTO docs (doc_id, step_id, session_id, agent, source_id, seq, role, kind, ts, day, \
+            "INSERT INTO docs (doc_id, step_id, session_id, agent, source_id, seq, role, kind, content_kind, ts, day, \
                                project, project_key, source_path, source_pruned, text_len, text, \
                                tool_names, skill_names, arg_previews, has_failed_tool, content_hash) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         )?;
         let mut ins_emb = tx.prepare(
             "INSERT INTO doc_embeddings (doc_id, model, dim, content_hash, vec) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -776,6 +787,7 @@ fn populate_index_connection(
                 seq,
                 role,
                 kind,
+                "transcript",
                 ts,
                 day,
                 project,
@@ -806,6 +818,71 @@ fn populate_index_connection(
                 }
             } else if let Some(ref pmodel) = preserve_model
                 && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
+            {
+                ins_emb.execute(params![
+                    doc_id,
+                    pmodel,
+                    i64::try_from(*cdim).unwrap_or(0),
+                    content_hash,
+                    cvec
+                ])?;
+                n_embedded += 1;
+            }
+        }
+
+        // 4b. Index live instruction files & agent memories alongside transcripts (`THE-1835`)
+        let mem_docs = crate::inventory::collect_indexable_memory_docs(db_path, custom_mem_cfg)
+            .unwrap_or_default();
+        for mdoc in mem_docs {
+            n_docs += 1;
+            let doc_id = i64::try_from(n_docs).unwrap_or(i64::MAX);
+            let day = extract_day(mdoc.ts.as_deref());
+            let text_len = mdoc.text.chars().count() as i64;
+            let embed_input = truncate_str_chars(&mdoc.text, MAX_EMBED_TEXT_CHARS);
+            let content_hash = sha256_str(&embed_input);
+            ins_doc.execute(params![
+                doc_id,
+                mdoc.doc_key,
+                mdoc.session_id,
+                mdoc.agent,
+                mdoc.source_id,
+                0_i64,
+                mdoc.content_kind,
+                mdoc.content_kind,
+                mdoc.content_kind,
+                mdoc.ts,
+                day,
+                mdoc.project,
+                mdoc.project_key,
+                Some(mdoc.source_path),
+                0_i64,
+                text_len,
+                mdoc.text,
+                "",
+                "",
+                "",
+                0_i64,
+                content_hash,
+            ])?;
+
+            if let Some(emb) = active_embedder {
+                if let Some((cdim, cvec)) =
+                    cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
+                {
+                    ins_emb.execute(params![
+                        doc_id,
+                        emb.model_id(),
+                        i64::try_from(*cdim).unwrap_or(0),
+                        content_hash,
+                        cvec
+                    ])?;
+                    n_embedded += 1;
+                } else if !embed_input.trim().is_empty() {
+                    pending_embed.push((doc_id, content_hash, embed_input));
+                }
+            } else if let Some(ref pmodel) = preserve_model
+                && let Some((cdim, cvec)) =
+                    cached_embs.get(&(pmodel.clone(), content_hash.clone()))
             {
                 ins_emb.execute(params![
                     doc_id,
@@ -866,6 +943,16 @@ fn populate_index_connection(
         let mut ins_meta =
             tx.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")?;
         let now_str = Utc::now().to_rfc3339();
+        let mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, custom_mem_cfg)
+            .unwrap_or_default();
+        let mem_cfg_custom = if custom_mem_cfg.is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        let mem_cfg_json = custom_mem_cfg
+            .and_then(|c| serde_json::to_string(c).ok())
+            .unwrap_or_default();
         for (k, v) in [
             ("schema_version", SEARCH_INDEX_VERSION.to_string()),
             ("db_size", db_size.to_string()),
@@ -873,6 +960,9 @@ fn populate_index_connection(
             ("counts_sig", csig),
             ("embedder_model", embed_model.clone()),
             ("embedder_dim", final_dim.to_string()),
+            ("memory_fingerprint", mem_fp),
+            ("memory_scan_config_custom", mem_cfg_custom.to_string()),
+            ("memory_scan_config", mem_cfg_json),
             ("built_at", now_str),
         ] {
             ins_meta.execute(params![k, v])?;
@@ -883,11 +973,37 @@ fn populate_index_connection(
     Ok((n_docs, n_sessions, n_files, n_embedded, embed_model))
 }
 
+fn read_saved_custom_memory_config(
+    index_path: &Path,
+) -> Option<crate::inventory::MemoryScanConfig> {
+    if !index_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = SqlConnection::open_with_flags(index_path, flags).ok()?;
+    let meta = read_meta_map(&con);
+    if meta.get("memory_scan_config_custom").map(String::as_str) != Some("true") {
+        return None;
+    }
+    let raw = meta.get("memory_scan_config")?;
+    serde_json::from_str::<crate::inventory::MemoryScanConfig>(raw).ok()
+}
+
 /// Check whether the SQLite FTS5 search index at `index_path` matches `db_path` and `embedder`.
 pub fn is_index_fresh(
     index_path: &Path,
     db_path: &Path,
     embedder: Option<&dyn Embedder>,
+) -> bool {
+    is_index_fresh_with_memory_config(index_path, db_path, embedder, None)
+}
+
+/// Variant of [`is_index_fresh`] checking discovered live memory & instruction files as well.
+pub fn is_index_fresh_with_memory_config(
+    index_path: &Path,
+    db_path: &Path,
+    embedder: Option<&dyn Embedder>,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
 ) -> bool {
     if !index_path.is_file() {
         return false;
@@ -919,7 +1035,33 @@ pub fn is_index_fresh(
     {
         return false;
     }
-    true
+    let saved_custom: Option<crate::inventory::MemoryScanConfig>;
+    let effective_cfg = if let Some(cfg) = custom_mem_cfg {
+        if meta.get("memory_scan_config_custom").map(String::as_str) != Some("true") {
+            return false;
+        }
+        let Ok(expected_json) = serde_json::to_string(cfg) else {
+            return false;
+        };
+        if meta.get("memory_scan_config").map(String::as_str) != Some(expected_json.as_str()) {
+            return false;
+        }
+        Some(cfg)
+    } else if meta.get("memory_scan_config_custom").map(String::as_str) == Some("true") {
+        let Some(raw) = meta.get("memory_scan_config") else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<crate::inventory::MemoryScanConfig>(raw) else {
+            return false;
+        };
+        saved_custom = Some(parsed);
+        saved_custom.as_ref()
+    } else {
+        None
+    };
+    let current_mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, effective_cfg)
+        .unwrap_or_default();
+    meta.get("memory_fingerprint").map(String::as_str) == Some(current_mem_fp.as_str())
 }
 
 /// Build or incrementally refresh the SQLite FTS5 + embedding search sidecar at `index_path`.
@@ -929,12 +1071,25 @@ pub fn build_or_refresh_search_index(
     embedder: Option<&dyn Embedder>,
     force: bool,
 ) -> anyhow::Result<IndexStats> {
+    build_or_refresh_search_index_with_memory_config(db_path, index_path, embedder, force, None)
+}
+
+/// Variant of [`build_or_refresh_search_index`] accepting an explicit memory/instruction scan config.
+pub fn build_or_refresh_search_index_with_memory_config(
+    db_path: &Path,
+    index_path: &Path,
+    embedder: Option<&dyn Embedder>,
+    force: bool,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
+) -> anyhow::Result<IndexStats> {
     let start = Instant::now();
     if !db_path.is_file() {
         bail!("DuckDB store does not exist at {}", db_path.display());
     }
 
-    if !force && is_index_fresh(index_path, db_path, embedder) {
+    if !force
+        && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
+    {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let con = SqlConnection::open_with_flags(index_path, flags)?;
         let docs: usize = con
@@ -970,6 +1125,13 @@ pub fn build_or_refresh_search_index(
         });
     }
 
+    let saved_custom_cfg = if custom_mem_cfg.is_none() {
+        read_saved_custom_memory_config(index_path)
+    } else {
+        None
+    };
+    let effective_mem_cfg = custom_mem_cfg.or(saved_custom_cfg.as_ref());
+
     let (cached_embs, prior_embed) = load_cached_embeddings(index_path);
     let parent = index_path
         .parent()
@@ -980,8 +1142,14 @@ pub fn build_or_refresh_search_index(
         .with_context(|| format!("creating temp directory in {}", parent.display()))?;
     let staged = tmp_dir.path().join("search_index.tmp.sqlite");
     let mut con = SqlConnection::open(&staged)?;
-    let (docs, sessions, file_links, embedded_docs, model) =
-        populate_index_connection(db_path, &mut con, &cached_embs, prior_embed.as_ref(), embedder)?;
+    let (docs, sessions, file_links, embedded_docs, model) = populate_index_connection(
+        db_path,
+        &mut con,
+        &cached_embs,
+        prior_embed.as_ref(),
+        embedder,
+        effective_mem_cfg,
+    )?;
     drop(con);
 
     if index_path.exists() {
@@ -1019,7 +1187,7 @@ fn open_or_build_search_conn(
     // Read-only parent directory fallback: build ephemeral in-memory index.
     let mut mem = SqlConnection::open_in_memory()?;
     let empty_cache = HashMap::new();
-    populate_index_connection(db_path, &mut mem, &empty_cache, None, embedder)?;
+    populate_index_connection(db_path, &mut mem, &empty_cache, None, embedder, None)?;
     Ok(mem)
 }
 
@@ -1547,6 +1715,7 @@ struct RawDocRow {
     seq: i64,
     role: String,
     kind: String,
+    content_kind: String,
     ts: Option<String>,
     day: Option<String>,
     project: Option<String>,
@@ -1654,6 +1823,27 @@ fn build_filter_clauses(
             ));
         }
     }
+    if let Some(ref c) = query.content {
+        let norm = c.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "all" => {}
+            "transcript" | "transcripts" => {
+                clauses.push(format!("{alias}.content_kind = 'transcript'"));
+            }
+            "memory" | "memories" => {
+                clauses.push(format!("{alias}.content_kind = 'memory'"));
+            }
+            "instruction" | "instructions" => {
+                clauses.push(format!("{alias}.content_kind = 'instruction'"));
+            }
+            "knowledge" | "context" => {
+                clauses.push(format!("{alias}.content_kind IN ('memory', 'instruction')"));
+            }
+            _ => {
+                clauses.push("1 = 0".to_string());
+            }
+        }
+    }
     if clauses.is_empty() {
         "1 = 1".to_string()
     } else {
@@ -1671,18 +1861,19 @@ fn read_raw_doc(r: &rusqlite::Row<'_>, with_bm25: bool) -> rusqlite::Result<RawD
         seq: r.get(5)?,
         role: r.get(6)?,
         kind: r.get(7)?,
-        ts: r.get(8)?,
-        day: r.get(9)?,
-        project: r.get(10)?,
-        source_path: r.get(11)?,
-        source_pruned: r.get::<_, i64>(12)? != 0,
-        text_len: r.get(13)?,
-        text: r.get(14)?,
-        tool_names: r.get(15)?,
-        skill_names: r.get(16)?,
-        arg_previews: r.get(17)?,
-        has_failed_tool: r.get::<_, i64>(18)? != 0,
-        bm25_raw: if with_bm25 { r.get(19)? } else { 0.0 },
+        content_kind: r.get(8)?,
+        ts: r.get(9)?,
+        day: r.get(10)?,
+        project: r.get(11)?,
+        source_path: r.get(12)?,
+        source_pruned: r.get::<_, i64>(13)? != 0,
+        text_len: r.get(14)?,
+        text: r.get(15)?,
+        tool_names: r.get(16)?,
+        skill_names: r.get(17)?,
+        arg_previews: r.get(18)?,
+        has_failed_tool: r.get::<_, i64>(19)? != 0,
+        bm25_raw: if with_bm25 { r.get(20)? } else { 0.0 },
     })
 }
 
@@ -1700,7 +1891,7 @@ fn run_bm25_candidates(
     let lim_idx = params.len();
 
     let sql = format!(
-        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, \
+        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, d.content_kind, \
                 d.ts, d.day, d.project, d.source_path, d.source_pruned, d.text_len, d.text, \
                 d.tool_names, d.skill_names, d.arg_previews, d.has_failed_tool, \
                 -bm25(docs_fts, 1.0, 2.0, 2.0, 0.8) AS score \
@@ -1751,7 +1942,7 @@ fn run_exact_candidates(
     let lim_idx = params.len();
 
     let sql = format!(
-        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, \
+        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, d.content_kind, \
                 d.ts, d.day, d.project, d.source_path, d.source_pruned, d.text_len, d.text, \
                 d.tool_names, d.skill_names, d.arg_previews, d.has_failed_tool \
          FROM docs d \
@@ -1822,7 +2013,7 @@ fn run_semantic_candidates(
     let where_extra = build_filter_clauses(query, "d", &mut params);
 
     let sql = format!(
-        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, \
+        "SELECT d.doc_id, d.step_id, d.session_id, d.agent, d.source_id, d.seq, d.role, d.kind, d.content_kind, \
                 d.ts, d.day, d.project, d.source_path, d.source_pruned, d.text_len, d.text, \
                 d.tool_names, d.skill_names, d.arg_previews, d.has_failed_tool, e.vec \
          FROM doc_embeddings e \
@@ -1835,7 +2026,7 @@ fn run_semantic_candidates(
     let mut scored = Vec::new();
     while let Some(r) = rows.next()? {
         let doc = read_raw_doc(r, false)?;
-        let blob: Vec<u8> = r.get(19)?;
+        let blob: Vec<u8> = r.get(20)?;
         let dvec = decode_f32_le(&blob);
         let sim = dot_similarity(&qnorm, &dvec);
         if sim.is_finite() {
@@ -1898,6 +2089,7 @@ fn build_hit(
         step_id: doc.step_id,
         session_id: doc.session_id,
         agent: doc.agent,
+        content_kind: doc.content_kind,
         source_id: Some(doc.source_id),
         seq: doc.seq,
         role: doc.role,
@@ -2041,6 +2233,15 @@ pub fn search_index(
                 "relevance".to_string()
             }
         });
+    if let Some(ref c) = query.content {
+        let norm = c.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "" | "all" | "transcript" | "transcripts" | "memory" | "memories" | "instruction" | "instructions" | "knowledge" | "context"
+        ) {
+            bail!("unsupported content scope '{}'", c);
+        }
+    }
     if !matches!(rank_by.as_str(), "relevance" | "recency" | "balanced") {
         bail!("unsupported rank_by '{}'", rank_by);
     }

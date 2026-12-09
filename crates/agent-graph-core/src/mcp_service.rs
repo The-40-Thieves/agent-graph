@@ -599,6 +599,8 @@ pub struct SearchRequest {
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
     pub rank_by: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
@@ -2291,6 +2293,7 @@ impl McpService {
                 &SearchQuery {
                     query: req.query.clone(),
                     mode: mode_requested.clone(),
+                    content: req.content.clone(),
                     rank_by: req.rank_by.clone(),
                     project_prefix: None,
                     project_prefixes: Some(root_prefixes.clone()),
@@ -2335,7 +2338,27 @@ impl McpService {
                 break;
             }
             for hit in hits_batch {
-                let sess_ok = if let Some(&cached) = session_cache.get(&hit.session_id) {
+                let sess_ok = if hit.content_kind == "memory" || hit.content_kind == "instruction" {
+                    let path_candidate = hit
+                        .source_path
+                        .as_deref()
+                        .or(hit.project.as_deref());
+                    let root_ok = path_candidate
+                        .and_then(|p| Self::path_matching_root(&roots, p))
+                        .is_some();
+                    if !root_ok {
+                        false
+                    } else if hit.session_id.starts_with("instruction:") || hit.session_id.starts_with("memory:") {
+                        true
+                    } else {
+                        self.ctx
+                            .store
+                            .get_session(&hit.session_id)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|sess| self.session_allowed(&roots, &sess).unwrap_or(false))
+                    }
+                } else if let Some(&cached) = session_cache.get(&hit.session_id) {
                     cached
                 } else {
                     let ok = match self.ctx.store.get_session(&hit.session_id) {
@@ -2458,6 +2481,7 @@ impl McpService {
                     "seq": h.seq,
                     "role": h.role,
                     "kind": h.kind,
+                    "content_kind": h.content_kind,
                     "ts": h.ts,
                     "day": h.day,
                     "project": red_project,
@@ -2593,6 +2617,23 @@ impl McpService {
             scan_offset += batch_len;
         }
 
+        let skill_counts = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .filter(|db| db.is_file())
+            .and_then(|db| {
+                crate::inventory::query_top_skill_counts_filtered(
+                    &db,
+                    Some(&allowed_ids),
+                    req.since.as_deref(),
+                    req.until.as_deref(),
+                    15,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+
         let summary = match self.ctx.store.analytics(&AnalyticsFilter {
             project_prefix: None,
             agent: req.agent.clone(),
@@ -2628,7 +2669,7 @@ impl McpService {
             "by_agent": summary.by_agent,
             "by_source": summary.by_source,
             "top_tools": summary.top_tools,
-            "skill_counts": [],
+            "skill_counts": skill_counts,
         });
         self.finish_ok(
             "get_analytics",

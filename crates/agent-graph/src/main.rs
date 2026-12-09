@@ -6,6 +6,11 @@ use agent_graph_core::host::{
     LocalDuckDbStore, LocalHttpEmbedder, NoopEmbedder, NoopRedactionPolicy, RegisteredRoot,
     SessionFilter, Store,
 };
+use agent_graph_core::inventory::{
+    LessonsMineConfig, build_memory_inventory, build_skills_inventory, build_task_brief,
+    default_memory_scan_config, default_skills_scan_config, mine_lessons,
+    submit_candidates_to_plur, write_plur_candidates,
+};
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
     load_manifest, manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
@@ -96,6 +101,14 @@ enum Commands {
     Related(RelatedArgs),
     /// Run fixed before/after search quality evaluation against legacy 2 KB ILIKE.
     SearchEval(SearchEvalArgs),
+    /// Inventory installed skills (symlinks resolved, plugin attribution, usage counts, model pins).
+    Skills(SkillsArgs),
+    /// Inspect live instruction files and Claude/Codex agent memories with session provenance.
+    Memories(MemoriesArgs),
+    /// Mine durable redacted lessons from sessions, commits, and tickets into plur candidates.
+    Lessons(LessonsArgs),
+    /// Build a read-only pre-task brief (instructions, memories, sessions, and lessons).
+    Brief(BriefArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -406,6 +419,8 @@ struct SearchCliArgs {
     out: Option<PathBuf>,
     #[arg(long, default_value = "hybrid")]
     mode: String,
+    #[arg(long, default_value = "all")]
+    content: String,
     #[arg(long)]
     rank_by: Option<String>,
     #[arg(long)]
@@ -470,6 +485,68 @@ struct SearchEvalArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     live: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillsArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long = "project")]
+    projects: Vec<PathBuf>,
+    #[arg(long)]
+    unused_only: bool,
+    #[arg(long)]
+    missing_only: bool,
+    #[arg(long)]
+    pinned_only: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct MemoriesArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long = "project")]
+    projects: Vec<PathBuf>,
+    #[arg(long, default_value = "all")]
+    kind: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct LessonsArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long = "repo")]
+    repos: Vec<PathBuf>,
+    #[arg(long)]
+    tickets_json: Option<PathBuf>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, default_value = "50")]
+    limit: usize,
+    #[arg(long)]
+    write_candidates: Option<PathBuf>,
+    #[arg(long)]
+    submit_plur: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BriefArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    project: Option<PathBuf>,
+    #[arg(long)]
+    file: Option<PathBuf>,
+    #[arg(long)]
+    task: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -2037,6 +2114,7 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
         &SearchQuery {
             query: args.query,
             mode: args.mode,
+            content: Some(args.content),
             rank_by: args.rank_by,
             project_prefix: args.project_prefix,
             project_prefixes: None,
@@ -2161,6 +2239,217 @@ fn run_cli_search_eval(args: SearchEvalArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let cfg = default_skills_scan_config(&args.projects);
+    let report = build_skills_inventory(db_path.is_file().then_some(db_path.as_path()), &cfg)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "Skills inventory: installed={} (symlinks_collapsed={}), unused={}, missing={}, model_pinned={}",
+        report.summary.total_installed,
+        report.summary.total_symlinks_collapsed,
+        report.summary.total_unused,
+        report.summary.total_missing,
+        report.summary.total_model_pinned
+    );
+    if !args.unused_only && !args.missing_only && !args.pinned_only {
+        println!("By agent: {:?}", report.summary.by_agent);
+        println!("\nTop used skills:");
+        for s in report.installed_skills.iter().filter(|s| s.invocation_count > 0).take(20) {
+            println!(
+                "  {:<28} calls={:<4} sess={:<3} agents={:?} plugin={}",
+                s.name,
+                s.invocation_count,
+                s.session_count,
+                s.shared_agents,
+                s.plugin.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if args.pinned_only || (!args.unused_only && !args.missing_only) {
+        println!("\nModel-pinned skills ({}):", report.model_pinned_skills.len());
+        for p in report.model_pinned_skills.iter().take(25) {
+            println!(
+                "  {:<28} model={:<22} calls={} ({})",
+                p.name, p.pinned_model, p.invocation_count, p.canonical_path
+            );
+        }
+    }
+    if args.missing_only || (!args.unused_only && !args.pinned_only) {
+        println!("\nInvoked but missing from disk ({}):", report.missing_skills.len());
+        for m in report.missing_skills.iter().take(25) {
+            println!(
+                "  {:<28} calls={} sess={} agents={:?}",
+                m.name, m.invocation_count, m.session_count, m.agents_used
+            );
+        }
+    }
+    if args.unused_only || (!args.missing_only && !args.pinned_only) {
+        println!("\nUnused installed skills ({}):", report.unused_skills.len());
+        for u in report.unused_skills.iter().take(30) {
+            println!(
+                "  {:<28} agents={:?} plugin={}",
+                u.name,
+                u.shared_agents,
+                u.plugin.as_deref().unwrap_or("-")
+            );
+        }
+        if report.unused_skills.len() > 30 {
+            println!("  ... and {} more (use --json for full list)", report.unused_skills.len() - 30);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_memories_cmd(args: MemoriesArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let cfg = default_memory_scan_config(db_path.is_file().then_some(db_path.as_path()), &args.projects)?;
+    let report = build_memory_inventory(db_path.is_file().then_some(db_path.as_path()), &cfg)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let k = args.kind.trim().to_ascii_lowercase();
+    println!(
+        "Memory inventory: instructions={}, memories={} (claude={}, codex={}), session_linked={}",
+        report.summary.instruction_files,
+        report.summary.agent_memories,
+        report.summary.claude_memories,
+        report.summary.codex_memories,
+        report.summary.with_session_link
+    );
+    if matches!(k.as_str(), "all" | "instruction" | "instructions") {
+        println!("\nInstruction files:");
+        for e in &report.instruction_files {
+            println!(
+                "  [{}] {} ({}B, last_session={})",
+                e.agent,
+                e.path,
+                e.bytes,
+                e.last_changed_session_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if matches!(k.as_str(), "all" | "memory" | "memories") {
+        println!("\nAgent memories:");
+        for e in report.agent_memories.iter().take(40) {
+            println!(
+                "  [{}] {} ({}B, session={})",
+                e.agent,
+                e.path,
+                e.bytes,
+                e.producing_session_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let cfg = LessonsMineConfig {
+        repos: args.repos,
+        tickets_json: args.tickets_json,
+        limit: args.limit,
+        project_filter: args.project,
+    };
+    let report = mine_lessons(&db_path, &cfg)?;
+    let cand_path = args
+        .write_candidates
+        .unwrap_or_else(|| out_dir.join("plur-candidates.jsonl"));
+    let written = write_plur_candidates(&cand_path, &report.candidates)?;
+    let submit_res = if args.submit_plur {
+        Some(submit_candidates_to_plur(&cand_path, None)?)
+    } else {
+        None
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "report": report,
+                "candidates_path": cand_path.display().to_string(),
+                "written": written,
+                "plur_submission": submit_res,
+            }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "Lessons mined: total={} (sessions={}, commits={}, tickets={}) -> {} ({} candidates written)",
+        report.total_candidates,
+        report.from_sessions,
+        report.from_commits,
+        report.from_tickets,
+        cand_path.display(),
+        written
+    );
+    for c in report.candidates.iter().take(15) {
+        println!("  [{}] {:?}: {}", c.candidate_id, c.source_kind, c.title);
+    }
+    if let Some(sub) = submit_res {
+        println!("plur admission [{}]: {}", sub.method, sub.detail);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let report = build_task_brief(
+        &out_dir,
+        args.project.as_deref(),
+        args.file.as_deref(),
+        args.task.as_deref(),
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "Pre-task brief (instructions={}, memories={}, sessions={}, lessons={}):",
+        report.instruction_files.len(),
+        report.agent_memories.len(),
+        report.recent_sessions.len(),
+        report.relevant_lessons.len()
+    );
+    for m in &report.instruction_files {
+        println!("  [instruction/{}] {}", m.agent, m.path);
+    }
+    for m in report.agent_memories.iter().take(8) {
+        println!(
+            "  [memory/{}] {} (session={})",
+            m.agent,
+            m.path,
+            m.producing_session_id.as_deref().unwrap_or("-")
+        );
+    }
+    for s in &report.recent_sessions {
+        println!(
+            "  [session/{}] {} {}",
+            s.agent,
+            s.session_id,
+            s.title.as_deref().unwrap_or("-")
+        );
+    }
+    for l in &report.relevant_lessons {
+        println!("  [lesson] {}: {}", l.title, agent_graph_core::model::take_chars(&l.lesson, 140));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -2188,6 +2477,10 @@ fn main() -> ExitCode {
         Commands::Search(args) => run_cli_search(args),
         Commands::Related(args) => run_related(args),
         Commands::SearchEval(args) => run_cli_search_eval(args),
+        Commands::Skills(args) => run_skills_cmd(args),
+        Commands::Memories(args) => run_memories_cmd(args),
+        Commands::Lessons(args) => run_lessons_cmd(args),
+        Commands::Brief(args) => run_brief_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };
