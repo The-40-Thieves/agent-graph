@@ -491,6 +491,18 @@ agent-graph commits --repo . --diffs              # inspect commits, files chang
 - **Agent vs human attribution**: compares commit diff additions against agent edit/patch payloads in session history to compute `agent_lines`, `human_lines`, and `attribution_ratio`.
 - **Commit-backed trust tiers**: `file_history`, `list_sessions`, `get_session`, `pack`, and `search` surface linked commit provenance and upgrade trust tiers (`landed` → `trusted`, `reverted` → `failed`).
 
+## Session Operations (`THE-1834`)
+
+```powershell
+agent-graph resume --session-id <ID> [--dry-run]                       # claude --resume, codex resume, grok --resume, agy --conversation
+agent-graph transfer --session-id <ID> --to codex --mode strict --dry-run
+agent-graph export --session-id <ID> --format html [--password <PWD>]  # redacted Markdown or self-contained HTML (+ optional AES-256-GCM)
+agent-graph export --decrypt <FILE> --password <PWD>
+agent-graph bookmark add --session-id <ID> --seq 12 --note "fix root cause" --tag bug
+agent-graph tag --session-id <ID> --add release --project /path/to/repo # stored in annotations.json; survives full DuckDB rebuilds
+agent-graph expand --session-id <ID> --seq 12 --before 5 --after 5
+```
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Core transcript extraction, provenance, and DuckDB store for agent-graph"
 
 [dependencies]
+aes-gcm.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -16,6 +17,7 @@ ed25519-dalek.workspace = true
 fancy-regex.workspace = true
 getrandom.workspace = true
 globset.workspace = true
+pbkdf2.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

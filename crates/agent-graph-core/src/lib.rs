@@ -14,6 +14,7 @@ pub mod paths;
 pub mod provenance;
 pub mod redact;
 pub mod search;
+pub mod session_ops;
 pub mod store;
 pub mod timestamp;
 
