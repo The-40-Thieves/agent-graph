@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod analytics;
+pub mod git_anchor;
 pub mod host;
 pub mod inventory;
 pub mod manifest;

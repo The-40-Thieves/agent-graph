@@ -82,18 +82,17 @@ pub fn parse_timestamp_utc(raw: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Compute advisory trust tier from explicit health, provenance, pruning state, and recency.
-///
-/// This classification is purely advisory and callers MUST NOT sort or filter hits by it unless
-/// explicitly requested by the user.
+/// Advisory trust tier with optional git commit provenance override (`THE-1836`).
 #[must_use]
-pub fn compute_trust_tier(
+pub fn compute_trust_tier_with_commit(
     ts: Option<&str>,
     observed: bool,
     ok: Option<bool>,
     source_pruned: bool,
+    commit_status: Option<&str>,
     now: DateTime<Utc>,
 ) -> TrustTier {
-    if ok == Some(false) {
+    if commit_status == Some("reverted") || ok == Some(false) {
         return TrustTier::Failed;
     }
     if source_pruned {
@@ -101,6 +100,9 @@ pub fn compute_trust_tier(
     }
     if !observed {
         return TrustTier::Unverified;
+    }
+    if commit_status == Some("landed") {
+        return TrustTier::Trusted;
     }
     let Some(parsed) = ts.and_then(parse_timestamp_utc) else {
         return TrustTier::Unverified;
@@ -113,6 +115,21 @@ pub fn compute_trust_tier(
     } else {
         TrustTier::Likely
     }
+}
+
+/// Advisory trust tier based on freshness, observed fidelity, and tool outcome.
+///
+/// This classification is purely advisory and callers MUST NOT sort or filter hits by it unless
+/// explicitly requested by the user.
+#[must_use]
+pub fn compute_trust_tier(
+    ts: Option<&str>,
+    observed: bool,
+    ok: Option<bool>,
+    source_pruned: bool,
+    now: DateTime<Utc>,
+) -> TrustTier {
+    compute_trust_tier_with_commit(ts, observed, ok, source_pruned, None, now)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1198,21 +1215,30 @@ impl McpService {
             scan_offset += batch_len;
         }
 
-        let sessions_out: Vec<Value> = accepted
+        let paged_sessions: Vec<_> = accepted.into_iter().skip(offset).take(limit).collect();
+        let page_sids: Vec<String> = paged_sessions.iter().map(|s| s.session_id.clone()).collect();
+        let commit_badges = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .map(|db| crate::git_anchor::query_session_commit_badges(&db, Some(&page_sids)))
+            .unwrap_or_default();
+
+        let sessions_out: Vec<Value> = paged_sessions
             .into_iter()
-            .skip(offset)
-            .take(limit)
             .map(|s| {
                 let root_id_matched = s
                     .project
                     .as_deref()
                     .and_then(|p| Self::path_matching_root(&roots, p))
                     .map(|r| r.id.clone());
-                let tier = compute_trust_tier(
+                let badge = commit_badges.get(&s.session_id);
+                let tier = compute_trust_tier_with_commit(
                     s.ended_at.as_deref().or(s.started_at.as_deref()),
                     true,
                     None,
                     s.source_pruned,
+                    badge.map(|b| b.status.as_str()),
                     now,
                 );
                 let title = s.title.as_deref().map(|t| self.redact_str(t, &mut redaction_hits));
@@ -1224,7 +1250,7 @@ impl McpService {
                     .workspace_original
                     .as_deref()
                     .map(|w| self.redact_str(w, &mut redaction_hits));
-                json!({
+                let mut obj = json!({
                     "session_id": s.session_id,
                     "thread_id": s.thread_id,
                     "root_id": root_id_matched,
@@ -1243,7 +1269,13 @@ impl McpService {
                     "n_tool_calls": s.n_tool_calls,
                     "source_pruned": s.source_pruned,
                     "trust_tier": tier,
-                })
+                });
+                if let Some(b) = badge
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("commit".to_string(), json!(b));
+                }
+                obj
             })
             .collect();
 
@@ -1495,11 +1527,20 @@ impl McpService {
             .map(|p| self.redact_str(p, &mut redaction_hits));
 
         let now = Utc::now();
-        let sess_tier = compute_trust_tier(
+        let sess_commit_badge = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .map(|db| {
+                crate::git_anchor::query_session_commit_badges(&db, Some(std::slice::from_ref(&req.session_id)))
+            })
+            .and_then(|mut m| m.remove(&req.session_id));
+        let sess_tier = compute_trust_tier_with_commit(
             sess.ended_at.as_deref().or(sess.started_at.as_deref()),
             true,
             None,
             sess.source_pruned,
+            sess_commit_badge.as_ref().map(|b| b.status.as_str()),
             now,
         );
 
@@ -1615,6 +1656,7 @@ impl McpService {
                 "n_tool_calls": sess.n_tool_calls,
                 "source_pruned": sess.source_pruned,
                 "trust_tier": sess_tier,
+                "commit": sess_commit_badge,
             }),
         );
         payload.insert(
@@ -1784,6 +1826,12 @@ impl McpService {
         let red_subject = self.redact_str(&resolved.relative_path, &mut hits);
         let mut session_cache = std::collections::HashMap::<String, bool>::new();
         let mut touches_out = Vec::new();
+        let touch_commit_badges = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .map(|db| crate::git_anchor::query_file_touch_commit_badges(&db))
+            .unwrap_or_default();
         for t in touches {
             if matched_root
                 .is_some_and(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none())
@@ -1826,13 +1874,34 @@ impl McpService {
                 continue;
             }
             let is_observed = t.fidelity == "observed";
-            let tier = compute_trust_tier(t.ts.as_deref(), is_observed, t.ok, false, now);
+            let touch_pk_low = t.path_key.to_ascii_lowercase();
+            let suffix_t = format!("/{touch_pk_low}");
+            let badge = touch_commit_badges
+                .get(&(t.session_id.clone(), touch_pk_low.clone()))
+                .or_else(|| {
+                    touch_commit_badges
+                        .iter()
+                        .find(|((sid, pk), _)| {
+                            *sid == t.session_id
+                                && (pk.ends_with(&suffix_t)
+                                    || touch_pk_low.ends_with(&format!("/{pk}")))
+                        })
+                        .map(|(_, b)| b)
+                });
+            let tier = compute_trust_tier_with_commit(
+                t.ts.as_deref(),
+                is_observed,
+                t.ok,
+                false,
+                badge.map(|b| b.status.as_str()),
+                now,
+            );
             let red_path = self.redact_str(&t.path, &mut hits);
             let red_raw_tool = t
                 .raw_tool
                 .as_deref()
                 .map(|rt| self.redact_str(rt, &mut hits));
-            touches_out.push(json!({
+            let mut touch_json = json!({
                 "call_id": t.call_id,
                 "step_id": t.step_id,
                 "session_id": t.session_id,
@@ -1847,7 +1916,20 @@ impl McpService {
                 "tool_class": t.tool_class,
                 "ok": t.ok,
                 "trust_tier": tier,
-            }));
+            });
+            if let Some(b) = badge
+                && let Some(m) = touch_json.as_object_mut()
+            {
+                m.insert("commit_sha".to_string(), json!(b.commit_sha));
+                m.insert("commit_status".to_string(), json!(b.status));
+                m.insert("commit_subject".to_string(), json!(b.subject));
+                m.insert("agent_lines".to_string(), json!(b.agent_lines));
+                m.insert("human_lines".to_string(), json!(b.human_lines));
+                if let Some(ar) = b.attribution_ratio {
+                    m.insert("attribution_ratio".to_string(), json!(ar));
+                }
+            }
+            touches_out.push(touch_json);
             if touches_out.len() >= limit {
                 break;
             }
@@ -1941,22 +2023,37 @@ impl McpService {
         };
 
         let now = Utc::now();
+        let pack_badges = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .map(|db| crate::git_anchor::query_session_commit_badges(&db, None))
+            .unwrap_or_default();
         let touch_trust_tiers: Vec<Value> = pack
             .touches
             .iter()
             .map(|t| {
-                json!({
+                let badge = pack_badges.get(&t.session_id);
+                let mut entry = json!({
                     "session_id": t.session_id,
                     "call_id": t.call_id,
                     "fidelity": t.fidelity,
-                    "trust_tier": compute_trust_tier(
+                    "trust_tier": compute_trust_tier_with_commit(
                         t.ts.as_deref(),
                         t.fidelity == "observed",
                         t.ok,
                         false,
+                        badge.map(|b| b.status.as_str()),
                         now,
                     ),
-                })
+                });
+                if let Some(b) = badge
+                    && let Some(m) = entry.as_object_mut()
+                {
+                    m.insert("commit_sha".to_string(), json!(b.commit_sha));
+                    m.insert("commit_status".to_string(), json!(b.status));
+                }
+                entry
             })
             .collect();
 
@@ -2436,21 +2533,29 @@ impl McpService {
         let total_matches = acl_hits.len();
         let has_more = raw_has_more || offset.saturating_add(limit) < total_matches;
         let highlight_terms = adv_meta.highlight_terms;
-        let hits_out: Vec<Value> = acl_hits
+        let paged_hits: Vec<_> = acl_hits.into_iter().skip(offset).take(limit).collect();
+        let hit_sids: Vec<String> = paged_hits.iter().map(|h| h.session_id.clone()).collect();
+        let search_badges = self
+            .out_dir
+            .as_deref()
+            .map(|d| d.join("agentgraph.duckdb"))
+            .map(|db| crate::git_anchor::query_session_commit_badges(&db, Some(&hit_sids)))
+            .unwrap_or_default();
+        let hits_out: Vec<Value> = paged_hits
             .into_iter()
-            .skip(offset)
-            .take(limit)
             .map(|h| {
                 let matched_root = h
                     .project
                     .as_deref()
                     .and_then(|p| Self::path_matching_root(&roots, p))
                     .map(|r| r.id.clone());
-                let tier = compute_trust_tier(
+                let badge = search_badges.get(&h.session_id);
+                let tier = compute_trust_tier_with_commit(
                     h.ts.as_deref(),
                     true,
                     if h.has_failed_tool { Some(false) } else { None },
                     h.source_pruned,
+                    badge.map(|b| b.status.as_str()),
                     now,
                 );
                 // Redact COMPLETE raw text BEFORE generating <mark> highlights and snippet windows.
