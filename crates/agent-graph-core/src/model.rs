@@ -148,6 +148,7 @@ pub struct Emit {
     pub tool_calls: Vec<ToolCallRow>,
     pub file_touches: Vec<FileTouchRow>,
     pub redactions: BTreeMap<String, usize>,
+    pub secret_findings: Vec<crate::redact::SecretFinding>,
     pub skipped_lines: usize,
     pub bad_lines: usize,
 }
@@ -160,6 +161,11 @@ impl Emit {
         }
     }
 
+    /// Record secret findings (kind + SHA-256 fingerprint prefix, zero raw bytes).
+    pub fn note_findings(&mut self, findings: Vec<crate::redact::SecretFinding>) {
+        self.secret_findings.extend(findings);
+    }
+
     /// Append all extracted sessions, steps, tool calls, file touches, and counters from `other`.
     pub fn extend(&mut self, other: Emit) {
         self.sessions.extend(other.sessions);
@@ -167,6 +173,7 @@ impl Emit {
         self.tool_calls.extend(other.tool_calls);
         self.file_touches.extend(other.file_touches);
         self.note_redactions(other.redactions);
+        self.note_findings(other.secret_findings);
         self.skipped_lines += other.skipped_lines;
         self.bad_lines += other.bad_lines;
     }

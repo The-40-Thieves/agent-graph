@@ -850,7 +850,8 @@ fn populate_index_connection(
     Ok((n_docs, n_sessions, n_files, n_embedded, embed_model))
 }
 
-fn is_index_fresh(
+/// Check whether the SQLite FTS5 search index at `index_path` matches `db_path` and `embedder`.
+pub fn is_index_fresh(
     index_path: &Path,
     db_path: &Path,
     embedder: Option<&dyn Embedder>,

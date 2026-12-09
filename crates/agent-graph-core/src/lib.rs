@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod mcp_service;
 pub mod mirror;
 pub mod model;
+pub mod ops;
 pub mod paths;
 pub mod provenance;
 pub mod redact;

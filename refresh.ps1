@@ -1,21 +1,18 @@
 <#
 .SYNOPSIS
-    Run an incremental agent-graph refresh, or register it as a scheduled task.
+    Run a low-priority incremental agent-graph refresh, or register scheduled tasks.
 
 .DESCRIPTION
-    With no switches, runs one incremental extraction and appends a line to
-    ~/.agent-graph/refresh.log. That is the body of the scheduled task, and it
-    is also the thing to run by hand when you want the graph current now.
-
-    A watcher would be the wrong shape here: agents append to transcripts in
-    bursts at the end of a turn, not continuously, and nothing downstream needs
-    sub-minute freshness. A short interval and a sub-second no-op pass gets the
-    same result with no daemon to keep alive.
+    With no switches, runs one low-priority incremental extraction + FTS5 search index refresh
+    (`agent-graph refresh`) and appends a concise line to ~/.agent-graph/refresh.log.
+    Use -NightlyVerify (or -RegisterNightlyVerify) for full mirror chunk verification and
+    read-only `agent-graph doctor --json` checks.
 
 .EXAMPLE
     .\refresh.ps1
-    .\refresh.ps1 -Register                  # every 15 minutes while logged in
+    .\refresh.ps1 -Register                  # every 15 minutes at low priority while logged in
     .\refresh.ps1 -Register -IntervalMinutes 5
+    .\refresh.ps1 -RegisterNightlyVerify     # daily 03:30 AM mirror verify + doctor check
     .\refresh.ps1 -Status
     .\refresh.ps1 -Unregister
 #>
@@ -23,15 +20,22 @@
 param(
     [Parameter(ParameterSetName = 'Register')][switch]$Register,
     [Parameter(ParameterSetName = 'Register')][ValidateRange(1, 1440)][int]$IntervalMinutes = 15,
+    [Parameter(ParameterSetName = 'RegisterNightly')][switch]$RegisterNightlyVerify,
     [Parameter(ParameterSetName = 'Unregister')][switch]$Unregister,
     [Parameter(ParameterSetName = 'Status')][switch]$Status,
+    [Parameter(ParameterSetName = 'Run')][switch]$NightlyVerify,
     [Parameter(ParameterSetName = 'Run')][string]$Out
 )
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'agent-graph refresh'
+$NightlyTaskName = 'agent-graph nightly verify'
 $RepoDir = $PSScriptRoot
 $LogPath = Join-Path $HOME '.agent-graph\refresh.log'
+
+try {
+    [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+} catch {}
 
 function Get-Runner {
     $candidates = @(
@@ -40,48 +44,53 @@ function Get-Runner {
     )
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) {
-            return @{ Exe = $candidate; Args = @('extract') }
+            return $candidate
         }
     }
     $bin = Get-Command agent-graph -ErrorAction SilentlyContinue
     if ($bin) {
-        return @{ Exe = $bin.Source; Args = @('extract') }
+        return $bin.Source
     }
     throw 'agent-graph.exe not found. Build with: cargo build --release --workspace'
 }
 
 function Invoke-Refresh {
-    $runner = Get-Runner
-    $extractArgs = $runner.Args + @('--incremental', '--quiet')
-    if ($Out) { $extractArgs += @('--out', $Out) }
+    $exe = Get-Runner
+    $refreshArgs = @('refresh', '--quiet')
+    if ($Out) { $refreshArgs += @('--out', $Out) }
 
     New-Item -ItemType Directory -Force -Path (Split-Path $LogPath) | Out-Null
     Push-Location $RepoDir
     $prior = $ErrorActionPreference
     try {
-        # Windows PowerShell promotes any native stderr write to a terminating
-        # error while ErrorActionPreference is Stop, and the extractor reports
-        # its progress on stderr. pwsh 7 does not, so this failed only under
-        # the scheduler, which runs powershell.exe. $LASTEXITCODE is still the
-        # real exit code, so nothing else needs to change.
         $ErrorActionPreference = 'Continue'
-        $output = & $runner.Exe @extractArgs 2>&1
+        $output = & $exe @refreshArgs 2>&1
         $code = $LASTEXITCODE
+        if ($code -eq 0 -and $NightlyVerify) {
+            $verifyArgs = @('mirror', 'verify')
+            $doctorArgs = @('doctor', '--json')
+            if ($Out) {
+                $verifyArgs += @('--out', $Out)
+                $doctorArgs += @('--out', $Out)
+            }
+            $verifyOut = & $exe @verifyArgs 2>&1
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+            $doctorOut = & $exe @doctorArgs 2>&1
+            $output = @($output) + @($verifyOut) + @($doctorOut)
+        }
     }
     finally {
         $ErrorActionPreference = $prior
         Pop-Location
     }
 
-    # One line per run: the plan summary is the only part worth keeping, and the
-    # whole point of a 15-minute cadence is that most runs have nothing to say.
     $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    $summary = ($output | Select-String -Pattern 'incremental:|full rebuild|Nothing changed|rows:' |
-        Select-Object -First 2 | ForEach-Object { $_.Line.Trim() }) -join ' | '
+    $summary = ($output | Select-String -Pattern 'incremental:|full rebuild|Nothing changed|rows:|search_index|verified' |
+        Select-Object -First 3 | ForEach-Object { $_.Line.Trim() }) -join ' | '
     if (-not $summary) { $summary = ($output | Select-Object -Last 1) }
-    Add-Content -Path $LogPath -Value "$stamp [exit $code] $summary"
+    $modeTag = if ($NightlyVerify) { 'nightly ' } else { '' }
+    Add-Content -Path $LogPath -Value "$stamp [${modeTag}exit $code] $summary"
 
-    # Keep the log bounded. Nothing reads beyond the recent past.
     $lines = @(Get-Content $LogPath -ErrorAction SilentlyContinue)
     if ($lines.Count -gt 2000) {
         Set-Content -Path $LogPath -Value ($lines | Select-Object -Last 1000)
@@ -92,9 +101,6 @@ function Invoke-Refresh {
 }
 
 function Register-Refresh {
-    # powershell.exe is a console app, so under an Interactive principal Windows
-    # creates its window before -WindowStyle Hidden can take effect, and it
-    # flashes on every run. conhost --headless never creates the window at all.
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
         -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`"" `
         -WorkingDirectory $RepoDir
@@ -105,36 +111,56 @@ function Register-Refresh {
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew `
+        -Priority 7 `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 
-    # Interactive logon type needs no stored password, at the cost of only
-    # running while the user is signed in. For a personal history graph that is
-    # the right trade: nothing is missed, the next run catches up.
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
         -LogonType Interactive -RunLevel Limited
 
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
         -Settings $settings -Principal $principal -Force `
-        -Description 'Incremental agent-graph extraction of Claude Code, Codex and Antigravity transcripts.' | Out-Null
+        -Description 'Low-priority incremental agent-graph extraction and FTS5 index refresh.' | Out-Null
 
-    Write-Host "Registered '$TaskName', every $IntervalMinutes minutes while signed in."
+    Write-Host "Registered '$TaskName', every $IntervalMinutes minutes at low CPU priority while signed in."
     Write-Host "  log:    $LogPath"
     Write-Host "  status: .\refresh.ps1 -Status"
 }
 
+function Register-Nightly {
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
+        -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" -NightlyVerify" `
+        -WorkingDirectory $RepoDir
+
+    $trigger = New-ScheduledTaskTrigger -Daily -At 3:30AM
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew `
+        -Priority 7 `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 60)
+
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
+        -LogonType Interactive -RunLevel Limited
+
+    Register-ScheduledTask -TaskName $NightlyTaskName -Action $action -Trigger $trigger `
+        -Settings $settings -Principal $principal -Force `
+        -Description 'Nightly low-priority agent-graph mirror verification and doctor check.' | Out-Null
+
+    Write-Host "Registered '$NightlyTaskName' daily at 03:30 AM at low CPU priority."
+}
+
 function Show-Status {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if (-not $task) {
-        Write-Host "'$TaskName' is not registered. Register it with: .\refresh.ps1 -Register"
-        return
+    foreach ($name in @($TaskName, $NightlyTaskName)) {
+        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if (-not $task) {
+            Write-Host "'$name' is not registered."
+            continue
+        }
+        $info = Get-ScheduledTaskInfo -TaskName $name
+        Write-Host "$name"
+        Write-Host "  state:     $($task.State)"
+        Write-Host "  last run:  $($info.LastRunTime)  (result $($info.LastTaskResult))"
+        Write-Host "  next run:  $($info.NextRunTime)"
     }
-    $info = Get-ScheduledTaskInfo -TaskName $TaskName
-    $every = $task.Triggers[0].Repetition.Interval
-    Write-Host "$TaskName"
-    Write-Host "  state:     $($task.State)"
-    Write-Host "  every:     $every"
-    Write-Host "  last run:  $($info.LastRunTime)  (result $($info.LastTaskResult))"
-    Write-Host "  next run:  $($info.NextRunTime)"
     if (Test-Path $LogPath) {
         Write-Host "  recent:"
         Get-Content $LogPath -Tail 5 | ForEach-Object { Write-Host "    $_" }
@@ -143,9 +169,11 @@ function Show-Status {
 
 switch ($PSCmdlet.ParameterSetName) {
     'Register' { Register-Refresh }
+    'RegisterNightly' { Register-Nightly }
     'Unregister' {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "Removed '$TaskName'. The database and manifest are untouched."
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $NightlyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "Removed scheduled tasks. The database and manifest are untouched."
     }
     'Status' { Show-Status }
     default { Invoke-Refresh }

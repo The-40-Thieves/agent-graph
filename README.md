@@ -424,6 +424,34 @@ agent-graph search-eval --live                                    # before/after
 | Legacy baseline (`ILIKE` over 2 KB preview) | 0.0% | 0.0% | 0.000 | 100.0% | 3.49 ms |
 | New engine (`exact` + `bm25` + `hybrid RRF`) | 100.0% | 100.0% | 1.000 | 0.0% | 31.19 ms |
 
+## Freshness, Operations & Privacy (`THE-1837`)
+
+### Freshness automation & low-priority scheduling
+- **`agent-graph refresh`**: Runs incremental extraction + raw mirror capture + SQLite FTS5 search index refresh in one pass.
+- **`SessionEnd` hooks** ([`hooks/session-end.ps1`](hooks/session-end.ps1) and [`hooks/session-end.sh`](hooks/session-end.sh)): Trigger detached, below-normal-priority background refreshes guarded by `~/.agent-graph/refresh.lock` (`60s` cooldown) and fail open (`exit 0`) so Claude Code exit never blocks.
+- **Scheduled low-priority indexing & nightly verify**:
+  - Windows (`refresh.ps1`): runs at `BelowNormal` CPU priority (`Priority = 7` on scheduled tasks) and refreshes the FTS5 index; `.\refresh.ps1 -RegisterNightlyVerify` registers a daily `03:30 AM` mirror-verify + read-only `doctor --json` check.
+  - Linux (`hooks/windmill-refresh.sh`): runs under `nice -n 15 ionice -c 3` (`--nightly-verify` for scheduled verification).
+- **Stale-on-read catch-up (opt-in)**: `agent-graph search --stale-refresh` (or MCP `AGENT_GRAPH_STALE_REFRESH_SECS=900`) spawns a detached background `agent-graph refresh` guarded by `refresh.lock` while returning current search hits immediately.
+
+### Operations, health, read-only doctor & noisy agent exclusion
+```powershell
+agent-graph health                       # or `status --json`: freshness, counts, redaction_mode, gaps, next cmd
+agent-graph doctor                       # read-only checks; zero disk mutation
+agent-graph doctor --write-plan          # saves deterministic dry-run RepairPlan JSON + SHA-256 fingerprint
+agent-graph doctor --apply-plan <PATH> --fingerprint <SHA256>
+agent-graph selftest                     # self-contained temp-dir smoke test across full pipeline
+agent-graph config exclude-agent <AGENT> [--purge-archived]
+agent-graph config include-agent <AGENT>
+```
+
+Excluding a noisy agent persists into `~/.agent-graph/ops.json`, skips future scans of that agent without deleting any files on disk, and preserves already-archived DuckDB rows unless `--purge-archived` is explicitly passed.
+
+### Index-time & export-time privacy policy
+- **Explicit storage mode**: `agent-graph extract --redaction full|off` (recorded in both `manifest.json` and DuckDB `agent_graph_meta`), redacting `sessions.title`, `steps.text`, and `tool_calls.arg_preview` when `full` (default).
+- **Zero-secret rotation report**: Extractions with secret hits (or `--rotation-report <PATH>`) write `~/.agent-graph/secret-rotation-report.json` with `(kind, 8-char SHA-256 fingerprint_prefix, occurrences, agents, sessions, source_paths)` — zero raw secret material stored.
+- **Independent export redaction**: `agent-graph session-slice --redaction full|off` (and `McpService` `get_session` / `pack` via `RedactionPolicy`) apply output redaction independently of how DuckDB was indexed.
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under
