@@ -5,6 +5,10 @@ use agent_graph_core::analytics::{
     AnalyticsQuery, PRICING_DISCLAIMER, backfill_step_costs, query_full_analytics,
     refresh_pricing_catalog, render_weekly_digest_markdown,
 };
+use agent_graph_core::git_anchor::{
+    AnchorConfig, CommitsViewQuery, anchor_repo_commits, discover_repos_from_db,
+    query_commits_view,
+};
 use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext,
     LocalDuckDbStore, LocalHttpEmbedder, NoopEmbedder, NoopRedactionPolicy, RegisteredRoot,
@@ -119,6 +123,10 @@ enum Commands {
     Digest(DigestCliArgs),
     /// Manage layered list-price catalog cache & backfill historical step costs.
     Pricing(PricingCliArgs),
+    /// Link sessions to git commits, compute agent-vs-human line attribution, and optionally write git notes.
+    Anchor(AnchorCliArgs),
+    /// Inspect linked commits, per-file diffs, revert status, and agent/human attribution.
+    Commits(CommitsCliArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
@@ -617,6 +625,38 @@ struct PricingCliArgs {
     force: bool,
     #[arg(long)]
     backfill: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AnchorCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long = "repo")]
+    repos: Vec<PathBuf>,
+    #[arg(long, default_value = "200")]
+    limit: usize,
+    #[arg(long)]
+    write_notes: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CommitsCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    diffs: bool,
+    #[arg(long, default_value = "30")]
+    limit: usize,
     #[arg(long)]
     json: bool,
 }
@@ -2690,6 +2730,105 @@ fn run_pricing_cmd(args: PricingCliArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_anchor_cmd(args: AnchorCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let repos = if args.repos.is_empty() {
+        discover_repos_from_db(&db_path)
+    } else {
+        args.repos
+    };
+    let report = anchor_repo_commits(
+        &db_path,
+        &AnchorConfig {
+            repos,
+            limit_commits: args.limit,
+            write_notes: args.write_notes,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "Git anchoring: repos={}, commits={}, links={}, file_links={}, reverted={}, notes_written={}",
+        report.repos_scanned,
+        report.commits_inspected,
+        report.links_created,
+        report.file_links_created,
+        report.reverted_commits,
+        report.notes_written
+    );
+    for l in report.links.iter().take(20) {
+        let ratio = l
+            .attribution_ratio
+            .map_or_else(|| "n/a".to_string(), |r| format!("{:.1}%", r * 100.0));
+        println!(
+            "  {} [{}] {} sess={} conf={:.2} lines=+{}(agent:{}/human:{}, ratio={}) {}",
+            &l.commit_sha[..l.commit_sha.len().min(8)],
+            l.status,
+            l.agent,
+            l.session_id,
+            l.confidence,
+            l.total_added_lines,
+            l.agent_lines,
+            l.human_lines,
+            ratio,
+            l.subject
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_commits_cmd(args: CommitsCliArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let groups = query_commits_view(
+        &db_path,
+        &CommitsViewQuery {
+            session_id: args.session_id,
+            repo: args.repo,
+            file: args.file,
+            include_diffs: args.diffs,
+            limit: args.limit,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&groups)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Anchored commits ({}):", groups.len());
+    for g in &groups {
+        let l = &g.link;
+        let ratio = l
+            .attribution_ratio
+            .map_or_else(|| "n/a".to_string(), |r| format!("{:.1}%", r * 100.0));
+        println!(
+            "  {} [{}] sess={} ({}) agent={} human={} ratio={} — {}",
+            &l.commit_sha[..l.commit_sha.len().min(8)],
+            l.status,
+            l.session_id,
+            l.agent,
+            l.agent_lines,
+            l.human_lines,
+            ratio,
+            l.subject
+        );
+        for f in &g.files {
+            println!(
+                "    {} (+{}, -{}, agent:{}, human:{})",
+                f.path, f.added_lines, f.deleted_lines, f.agent_lines, f.human_lines
+            );
+            if args.diffs
+                && let Some(ref d) = f.diff_preview
+            {
+                println!("{d}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -2724,6 +2863,8 @@ fn main() -> ExitCode {
         Commands::Analytics(args) => run_analytics_cmd(args),
         Commands::Digest(args) => run_digest_cmd(args),
         Commands::Pricing(args) => run_pricing_cmd(args),
+        Commands::Anchor(args) => run_anchor_cmd(args),
+        Commands::Commits(args) => run_commits_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),
     };

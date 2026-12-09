@@ -480,6 +480,17 @@ agent-graph digest --days 7 --out-file digest.md  # generate vault-ready Markdow
 - **Token capture**: Claude Code `usage`, Codex `token_count` attached to the preceding assistant turn (without double counting), Grok `updates.jsonl`, and Hermes `state.db`.
 - **Windmill digest job**: see `hooks/windmill-weekly-digest.sh`.
 
+## Git Anchoring & Line Attribution (`THE-1836`)
+
+```powershell
+agent-graph anchor --repo . --write-notes         # link sessions <-> commits, compute agent/human line attribution, union-merge git notes
+agent-graph commits --repo . --diffs              # inspect commits, files changed, attribution & redacted diff previews
+```
+
+- **Session ↔ commit links**: matches commits within the session window that modified overlapping files into DuckDB `commit_links` & `commit_file_links`, optionally storing union-merged JSON links under `refs/notes/agent-graph` (zero extra branch commits).
+- **Agent vs human attribution**: compares commit diff additions against agent edit/patch payloads in session history to compute `agent_lines`, `human_lines`, and `attribution_ratio`.
+- **Commit-backed trust tiers**: `file_history`, `list_sessions`, `get_session`, `pack`, and `search` surface linked commit provenance and upgrade trust tiers (`landed` → `trusted`, `reverted` → `failed`).
+
 ## Remaining roadmap notes
 
 - **The cave corpus**: another 2,954 sessions and 3.5 GB under
