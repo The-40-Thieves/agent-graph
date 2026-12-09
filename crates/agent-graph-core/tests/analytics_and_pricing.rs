@@ -8,9 +8,10 @@ use agent_graph_core::host::{ConfigRootRegistry, HostContext, LocalDuckDbStore, 
 use agent_graph_core::mcp_service::{AnalyticsRequest, BudgetOptions, McpService};
 use agent_graph_core::model::{CostSource, Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow};
 use agent_graph_core::paths::path_key;
-use agent_graph_core::store::load_full;
+use agent_graph_core::store::{IncrementalStreamLoader, load_full};
 use chrono::{NaiveDate, Utc};
 use duckdb::{AccessMode, Config, Connection};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -586,4 +587,280 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
     let resp_str = serde_json::to_string(&data).unwrap();
     assert!(!resp_str.contains("denied_tool"));
     assert!(!resp_str.contains("9000"));
+}
+
+#[test]
+fn codex_tool_only_turn_retains_tokens_without_double_counting_duplicates() {
+    let tmp = tempdir().unwrap();
+    let jsonl = tmp.path().join("rollout-tool-only.jsonl");
+    let lines = [
+        r#"{"timestamp":"2026-12-08T10:00:00Z","type":"session_meta","payload":{"id":"cx-tool-1","cwd":"E:/Projects/demo","model":"gpt-5.1-codex-mini"}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run tests"}]}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sure, running."}]}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"output_tokens":40,"cached_input_tokens":600},"total_token_usage":{"input_tokens":1000,"output_tokens":40,"cached_input_tokens":600}}}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"shell","input":"cargo test"}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1500,"output_tokens":60,"cached_input_tokens":1200},"total_token_usage":{"input_tokens":2500,"output_tokens":100,"cached_input_tokens":1800}}}}"#,
+        r#"{"timestamp":"2026-12-08T10:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1500,"output_tokens":60,"cached_input_tokens":1200},"total_token_usage":{"input_tokens":2500,"output_tokens":100,"cached_input_tokens":1800}}}}"#,
+    ];
+    std::fs::write(&jsonl, lines.join("\n")).unwrap();
+
+    let emit = parse_agent_file(AGENT_CODEX, &jsonl, TextMode::TieredRedacted).unwrap();
+    let total_in: i64 = emit
+        .steps
+        .iter()
+        .filter_map(|s| s.usage.as_ref().and_then(|u| u.input_tokens))
+        .sum();
+    let total_out: i64 = emit
+        .steps
+        .iter()
+        .filter_map(|s| s.usage.as_ref().and_then(|u| u.output_tokens))
+        .sum();
+    assert_eq!(total_in, 2500);
+    assert_eq!(total_out, 100);
+}
+
+#[test]
+fn codex_mini_fallback_rate_precedes_gpt5_and_normalized_cache_avoids_double_count() {
+    let tmp = tempdir().unwrap();
+    let cat = PricingCatalog::load_for_out_dir(Some(tmp.path()));
+
+    // gpt-5.1-codex-mini must resolve to codex-mini pricing ($1.50/M in, $0.375/M cached, $6/M out),
+    // not gpt-5 pricing ($1.25/M in, $10/M out).
+    let res = cat.resolve_cost(
+        Some("gpt-5.1-codex-mini"),
+        AGENT_CODEX,
+        &TokenUsage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(1_000_000),
+            cache_write_tokens: None,
+            cache_read_tokens: Some(0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(res.cost_source, Some(CostSource::FamilyFallback));
+    assert!((res.cost_usd.unwrap() - 7.50).abs() < 1e-6);
+
+    // Mixed dataset: Codex (inclusive input=1000, cached_read=800, out=100 => norm total=1100, denom=1000)
+    // + Claude (non-inclusive input=200, cw=100, cr=700, out=50 => norm total=1050, denom=1000).
+    let ts_day = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let db_path = tmp.path().join("norm.duckdb");
+    let emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "cx-norm".to_string(),
+                thread_id: None,
+                agent: AGENT_CODEX.to_string(),
+                source_path: "/tmp/cx.jsonl".to_string(),
+                title: None,
+                started_at: Some(ts_day),
+                ended_at: Some(ts_day),
+                project: Some("/tmp/demo".to_string()),
+                project_key: Some(path_key("/tmp/demo")),
+                git_branch: None,
+                model: Some("gpt-5.1-codex-mini".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+            SessionRow {
+                session_id: "cl-norm".to_string(),
+                thread_id: None,
+                agent: AGENT_CLAUDE.to_string(),
+                source_path: "/tmp/cl.jsonl".to_string(),
+                title: None,
+                started_at: Some(ts_day),
+                ended_at: Some(ts_day),
+                project: Some("/tmp/demo".to_string()),
+                project_key: Some(path_key("/tmp/demo")),
+                git_branch: None,
+                model: Some("claude-sonnet-4-5".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            },
+        ],
+        steps: vec![
+            StepRow {
+                step_id: "cx-s1".to_string(),
+                session_id: "cx-norm".to_string(),
+                agent: AGENT_CODEX.to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(ts_day),
+                text_len: 4,
+                text: Some("done".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(1000),
+                    output_tokens: Some(100),
+                    cache_write_tokens: None,
+                    cache_read_tokens: Some(800),
+                    ..Default::default()
+                }),
+            },
+            StepRow {
+                step_id: "cl-s1".to_string(),
+                session_id: "cl-norm".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(ts_day),
+                text_len: 4,
+                text: Some("okay".to_string()),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(200),
+                    output_tokens: Some(50),
+                    cache_write_tokens: Some(100),
+                    cache_read_tokens: Some(700),
+                    ..Default::default()
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let report = query_full_analytics(&db_path, &AnalyticsQuery::default()).unwrap();
+    let cx = report.scorecard.iter().find(|r| r.agent == AGENT_CODEX).unwrap();
+    // Codex total_tokens = 1000 (inp.max(800)) + 100 (out) = 1100, NOT 1900.
+    assert_eq!(cx.total_tokens.as_value(), Some(&1100));
+    assert!((*cx.cache_hit_ratio.as_value().unwrap() - 0.80).abs() < 1e-6);
+
+    // Mixed overall cache ratio = (800 + 700) / (1000 + 1000) = 0.75 (NOT 1500/2800!).
+    assert!((*report.cache_hit.overall.as_value().unwrap() - 0.75).abs() < 1e-6);
+}
+
+#[test]
+fn incremental_replace_clears_stale_session_model_when_replaced_without_model() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("inc_model.duckdb");
+    let ts_day = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+
+    let first = Emit {
+        sessions: vec![SessionRow {
+            session_id: "s-mod".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/mod.jsonl".to_string(),
+            title: None,
+            started_at: Some(ts_day),
+            ended_at: Some(ts_day),
+            project: None,
+            project_key: None,
+            git_branch: None,
+            model: Some("claude-sonnet-4-5".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "s-mod:0".to_string(),
+            session_id: "s-mod".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 0,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_day),
+            text_len: 2,
+            text: Some("hi".to_string()),
+            usage: Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                ..Default::default()
+            }),
+        }],
+        ..Default::default()
+    };
+    load_full(&db_path, &[first], false).unwrap();
+
+    let second = Emit {
+        sessions: vec![SessionRow {
+            session_id: "s-mod".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/mod.jsonl".to_string(),
+            title: None,
+            started_at: Some(ts_day),
+            ended_at: Some(ts_day),
+            project: None,
+            project_key: None,
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![StepRow {
+            step_id: "s-mod:0".to_string(),
+            session_id: "s-mod".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 0,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts_day),
+            text_len: 2,
+            text: Some("hi".to_string()),
+            usage: Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                ..Default::default()
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let mut stale = BTreeSet::new();
+    stale.insert("s-mod".to_string());
+    let mut loader = IncrementalStreamLoader::new(&db_path, false).unwrap();
+    loader.replace_batch(&[second], &stale).unwrap();
+    loader.finish(&[], &[]).unwrap();
+
+    let ro = Connection::open_with_flags(&db_path, Config::default().access_mode(AccessMode::ReadOnly).unwrap()).unwrap();
+    let src: Option<String> = ro
+        .query_row("SELECT cost_source FROM steps WHERE step_id = 's-mod:0'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src.as_deref(), Some("unpriced"));
 }

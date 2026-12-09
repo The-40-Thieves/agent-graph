@@ -738,6 +738,8 @@ impl FullStreamLoader {
                     && !m.trim().is_empty()
                 {
                     self.extra_models.insert(s.session_id.clone(), m.clone());
+                } else {
+                    self.extra_models.remove(&s.session_id);
                 }
             }
         }
@@ -846,12 +848,17 @@ impl IncrementalStreamLoader {
         if emits.is_empty() && stale_sessions.is_empty() {
             return Ok(());
         }
+        for sid in stale_sessions {
+            self.extra_models.remove(sid);
+        }
         for emit in emits {
             for s in &emit.sessions {
                 if let Some(ref m) = s.model
                     && !m.trim().is_empty()
                 {
                     self.extra_models.insert(s.session_id.clone(), m.clone());
+                } else {
+                    self.extra_models.remove(&s.session_id);
                 }
             }
         }

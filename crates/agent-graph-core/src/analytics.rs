@@ -337,11 +337,11 @@ fn lookup_family_fallback(raw_model: &str) -> Option<ModelPrice> {
     if m.starts_with("gpt-5-mini") {
         return Some(ModelPrice::from_per_1m(0.25, 2.0, None, Some(0.025)));
     }
+    if m.starts_with("codex-mini") || m.contains("codex-mini") {
+        return Some(ModelPrice::from_per_1m(1.50, 6.0, None, Some(0.375)));
+    }
     if m.starts_with("gpt-5") || m.starts_with("gpt-5.") || m.contains("codex-max") || m == "gpt-5-codex" {
         return Some(ModelPrice::from_per_1m(1.25, 10.0, None, Some(0.125)));
-    }
-    if m.starts_with("codex-mini") || m.starts_with("gpt-5.1-codex-mini") {
-        return Some(ModelPrice::from_per_1m(1.50, 6.0, None, Some(0.375)));
     }
     if m.starts_with("gpt-4.1-mini") {
         return Some(ModelPrice::from_per_1m(0.40, 1.60, None, Some(0.10)));
@@ -1095,6 +1095,49 @@ fn classify_incident_category(raw_tool: &str, tool_class: &str) -> &'static str 
     "other_tool_failure"
 }
 
+fn normalized_prompt_tokens(
+    agent: &str,
+    model: Option<&str>,
+    input_tok: i64,
+    cache_write_tok: i64,
+    cache_read_tok: i64,
+) -> i64 {
+    if is_openai_cached_inclusive(model, agent) {
+        input_tok.max(cache_read_tok) + cache_write_tok
+    } else {
+        input_tok + cache_write_tok + cache_read_tok
+    }
+}
+
+fn normalized_total_tokens(
+    agent: &str,
+    model: Option<&str>,
+    input_tok: i64,
+    output_tok: i64,
+    cache_write_tok: i64,
+    cache_read_tok: i64,
+) -> i64 {
+    normalized_prompt_tokens(agent, model, input_tok, cache_write_tok, cache_read_tok) + output_tok
+}
+
+fn cache_ratio_from_totals(
+    has_cache_signal: bool,
+    prompt_denom: i64,
+    cache_read_tok: i64,
+) -> MetricValue<f64> {
+    if !has_cache_signal {
+        if prompt_denom == 0 {
+            return MetricValue::na("no prompt token counts captured");
+        }
+        return MetricValue::na("agent did not report prompt-cache token counts");
+    }
+    if prompt_denom <= 0 {
+        MetricValue::na("no prompt token counts captured")
+    } else {
+        MetricValue::val((cache_read_tok as f64 / prompt_denom as f64).clamp(0.0, 1.0))
+    }
+}
+
 fn compute_cache_ratio(
     agent: &str,
     model: Option<&str>,
@@ -1102,23 +1145,8 @@ fn compute_cache_ratio(
     cache_write_tok: i64,
     cache_read_tok: i64,
 ) -> MetricValue<f64> {
-    if cache_read_tok == 0 && cache_write_tok == 0 {
-        if input_tok == 0 {
-            return MetricValue::na("no prompt token counts captured");
-        }
-        return MetricValue::na("agent did not report prompt-cache token counts");
-    }
-    let denom = if is_openai_cached_inclusive(model, agent) {
-        input_tok.max(cache_read_tok) + cache_write_tok
-    } else {
-        input_tok + cache_read_tok + cache_write_tok
-    };
-    if denom <= 0 {
-        MetricValue::na("no prompt token counts captured")
-    } else {
-        let ratio = (cache_read_tok as f64 / denom as f64).clamp(0.0, 1.0);
-        MetricValue::val(ratio)
-    }
+    let denom = normalized_prompt_tokens(agent, model, input_tok, cache_write_tok, cache_read_tok);
+    cache_ratio_from_totals(cache_read_tok > 0 || cache_write_tok > 0, denom, cache_read_tok)
 }
 
 /// Run comprehensive `THE-1833` analytics over DuckDB, bounded & cleanly handling missing metrics with `n/a`.
@@ -1215,6 +1243,9 @@ pub fn query_full_analytics(
         assistant_turns: i64,
         steps_with_text: i64,
         token_steps: i64,
+        normalized_total_tokens: i64,
+        prompt_denom: i64,
+        has_cache_signal: bool,
         input_tokens: i64,
         output_tokens: i64,
         cache_write_tokens: i64,
@@ -1337,6 +1368,10 @@ pub fn query_full_analytics(
     let mut day_map: BTreeMap<(String, String, String), DayAccum> = BTreeMap::new();
     let mut heat_map: BTreeMap<(i64, i64, String, String), HeatAccum> = BTreeMap::new();
 
+    let mut overall_prompt_denom = 0_i64;
+    let mut overall_cache_read = 0_i64;
+    let mut overall_has_cache_signal = false;
+
     {
         let mut stmt = con.prepare(&step_sql)?;
         let mut rows = stmt.query(params_from_iter(base_params.clone()))?;
@@ -1366,7 +1401,18 @@ pub fn query_full_analytics(
             totals.cache_write_tokens += cw;
             totals.cache_read_tokens += cr;
 
-            let step_tok_sum = inp + outp + cw + cr;
+            let step_model = session_models.get(&sid).and_then(|o| o.as_deref());
+            let step_tok_sum =
+                normalized_total_tokens(&agent, step_model, inp, outp, cw, cr);
+            let step_prompt_denom =
+                normalized_prompt_tokens(&agent, step_model, inp, cw, cr);
+
+            overall_prompt_denom += step_prompt_denom;
+            overall_cache_read += cr;
+            if cr > 0 || cw > 0 {
+                overall_has_cache_signal = true;
+            }
+
             let acc = agent_map.entry(agent.clone()).or_default();
             if role == "assistant" {
                 acc.assistant_turns += 1;
@@ -1379,6 +1425,11 @@ pub fn query_full_analytics(
             }
             if step_tok_sum > 0 {
                 acc.token_steps += 1;
+                acc.normalized_total_tokens += step_tok_sum;
+                acc.prompt_denom += step_prompt_denom;
+                if cr > 0 || cw > 0 {
+                    acc.has_cache_signal = true;
+                }
                 acc.input_tokens += inp;
                 acc.output_tokens += outp;
                 acc.cache_write_tokens += cw;
@@ -1550,21 +1601,13 @@ pub fn query_full_analytics(
     for (agent, acc) in &agent_map {
         cache_by_agent.insert(
             agent.clone(),
-            compute_cache_ratio(
-                agent,
-                None,
-                acc.input_tokens,
-                acc.cache_write_tokens,
-                acc.cache_read_tokens,
-            ),
+            cache_ratio_from_totals(acc.has_cache_signal, acc.prompt_denom, acc.cache_read_tokens),
         );
     }
-    let overall_cache = compute_cache_ratio(
-        "mixed",
-        None,
-        totals.input_tokens,
-        totals.cache_write_tokens,
-        totals.cache_read_tokens,
+    let overall_cache = cache_ratio_from_totals(
+        overall_has_cache_signal,
+        overall_prompt_denom,
+        overall_cache_read,
     );
     let mut top_sessions: Vec<SessionCacheRow> = sess_cache_map
         .into_iter()
@@ -1600,8 +1643,7 @@ pub fn query_full_analytics(
     // 6. Per-agent efficiency scorecard (honest `n/a (reason)` when unsupported, never 0)
     let mut scorecard = Vec::new();
     for (agent, acc) in agent_map {
-        let tot_tok =
-            acc.input_tokens + acc.output_tokens + acc.cache_write_tokens + acc.cache_read_tokens;
+        let tot_tok = acc.normalized_total_tokens;
         let total_tokens = if acc.token_steps > 0 {
             MetricValue::val(tot_tok)
         } else {
@@ -1621,13 +1663,8 @@ pub fn query_full_analytics(
         } else {
             MetricValue::val(tot_tok as f64 / acc.assistant_turns as f64)
         };
-        let cache_hit_ratio = compute_cache_ratio(
-            &agent,
-            None,
-            acc.input_tokens,
-            acc.cache_write_tokens,
-            acc.cache_read_tokens,
-        );
+        let cache_hit_ratio =
+            cache_ratio_from_totals(acc.has_cache_signal, acc.prompt_denom, acc.cache_read_tokens);
         let tool_error_rate = if acc.tool_calls == 0 {
             MetricValue::na("no tool calls captured for agent")
         } else {
