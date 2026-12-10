@@ -5,6 +5,6 @@ every repository in [The-40-Thieves](https://github.com/The-40-Thieves). The tex
 
 **https://github.com/The-40-Thieves/.github/blob/main/CLA.md**
 
-The `cla` check on your first pull request links to it and gives the exact sentence to post to sign.
+CLA Assistant comments on your first pull request with a link to sign it with your GitHub account.
 If you contribute as part of your job, your employer also signs the
 [Corporate CLA](./CLA-CORPORATE.md).
