@@ -530,12 +530,12 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     let mut tags = BTreeSet::new();
     for bm in &ann.bookmarks {
         for t in &bm.tags {
-            tags.insert(t.clone());
+            tags.insert(st.redact(t));
         }
     }
     for sa in ann.sessions.values() {
         for t in &sa.tags {
-            tags.insert(t.clone());
+            tags.insert(st.redact(t));
         }
     }
 
@@ -695,12 +695,12 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
         let mut combined_tags = BTreeSet::new();
         if let Some(a) = s_ann {
             for t in &a.tags {
-                combined_tags.insert(t.clone());
+                combined_tags.insert(st.redact(t));
             }
         }
         if let Some(b_tags) = bookmark_tags_by_sid.get(&sid) {
             for t in b_tags {
-                combined_tags.insert(t.clone());
+                combined_tags.insert(st.redact(t));
             }
         }
         let tags: Vec<String> = combined_tags.into_iter().collect();
@@ -1029,13 +1029,16 @@ pub fn query_session_detail(
     let eff_proj = s_ann
         .and_then(|a| a.manual_project.clone())
         .or(project);
-    let tags = s_ann.map(|a| a.tags.clone()).unwrap_or_default();
+    let tags: Vec<String> = s_ann
+        .map(|a| a.tags.iter().map(|t| st.redact(t)).collect())
+        .unwrap_or_default();
     let bookmarks: Vec<BookmarkEntry> = ann
         .bookmarks
         .into_iter()
         .filter(|b| b.session_id == sid)
         .map(|mut b| {
             b.note = st.redact(&b.note);
+            b.tags = b.tags.into_iter().map(|t| st.redact(&t)).collect();
             b
         })
         .collect();
@@ -1433,7 +1436,6 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
     let mut stmt = con.prepare(&sql)?;
     let mut rows = stmt.query(params![&needle, &needle, &needle, limit])?;
     let mut touches = Vec::new();
-    let suffix_n = format!("/{needle}");
 
     while let Some(r) = rows.next()? {
         let sid: String = r.get(0)?;
@@ -1447,17 +1449,7 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
         let ts: Option<String> = r.get(8)?;
         let raw_tool: Option<String> = r.get(9)?;
 
-        let c_match = commit_map.get(&(sid.clone(), pk.clone())).or_else(|| {
-            commit_map
-                .iter()
-                .find(|((csid, cpk), _)| {
-                    *csid == sid
-                        && (cpk.ends_with(&suffix_n)
-                            || cpk.ends_with(&format!("/{pk}"))
-                            || pk.ends_with(&format!("/{cpk}")))
-                })
-                .map(|(_, m)| m)
-        });
+        let c_match = commit_map.get(&(sid.clone(), pk.clone()));
 
         touches.push(FileGraphTouch {
             session_id: sid,
