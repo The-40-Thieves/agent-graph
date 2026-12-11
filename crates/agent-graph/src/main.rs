@@ -17,8 +17,9 @@ use agent_graph_core::host::{
 use agent_graph_core::inventory::{
     LessonLifecycleState, LessonsMineConfig, PlurCandidate, TaskBriefOptions,
     apply_lesson_lifecycle, build_budgeted_task_brief, build_memory_inventory,
-    build_skills_inventory, default_memory_scan_config, default_skills_scan_config, mine_lessons,
-    set_lesson_state, submit_candidates_to_plur, write_plur_candidates,
+    build_skills_inventory, default_memory_scan_config, default_skills_scan_config,
+    load_lesson_states, mine_lessons, set_lesson_state, submit_candidates_to_plur,
+    write_plur_candidates,
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
@@ -2707,9 +2708,7 @@ fn find_candidate_snapshot(
             }
         }
     }
-    if db_path.is_file()
-        && let Ok(rep) = mine_lessons(db_path, cfg)
-    {
+    if let Ok(rep) = mine_lessons(db_path, cfg) {
         return rep
             .candidates
             .into_iter()
@@ -2745,10 +2744,18 @@ fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
         anyhow::bail!("pass at most one of --verify, --deprecate, or --reset-state per command");
     }
     if let Some((target_id, new_state)) = transitions.first().copied() {
-        let snap = find_candidate_snapshot(&cand_path, &db_path, &cfg, target_id.trim());
+        let trimmed_id = target_id.trim();
+        let snap = find_candidate_snapshot(&cand_path, &db_path, &cfg, trimmed_id);
+        let existing_store = load_lesson_states(&out_dir)?;
+        if snap.is_none() && !existing_store.states.contains_key(trimmed_id) {
+            anyhow::bail!(
+                "lesson '{trimmed_id}' not found in {}, lessons-state.json, or active mining sources; pass --repo <DIR> or run `agent-graph lessons` first",
+                cand_path.display()
+            );
+        }
         let rec = set_lesson_state(
             &out_dir,
-            target_id,
+            trimmed_id,
             new_state,
             args.note.as_deref(),
             None,

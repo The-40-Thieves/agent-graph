@@ -31,10 +31,11 @@ if [ -z "$BIN" ]; then
   exit 0
 fi
 
-"$BIN" refresh --quiet >/dev/null 2>&1 || true
+OUT_DIR="${AGENT_GRAPH_OUT:-${HOME}/.agent-graph}"
+"$BIN" refresh --out "$OUT_DIR" --quiet >/dev/null 2>&1 || true
 TARGET_REPO="${CWD_VAL:-$PWD}"
 if [ -n "$TARGET_REPO" ] && [ -d "$TARGET_REPO" ]; then
-  "$BIN" lessons --repo "$TARGET_REPO" --limit 25 >/dev/null 2>&1 || true
+  "$BIN" lessons --out "$OUT_DIR" --repo "$TARGET_REPO" --limit 25 >/dev/null 2>&1 || true
 fi
 
 exit 0

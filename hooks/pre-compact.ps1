@@ -26,10 +26,11 @@ try {
         exit 0
     }
 
-    & $bin refresh --quiet *> $null
+    $outDir = if ($env:AGENT_GRAPH_OUT) { $env:AGENT_GRAPH_OUT } else { Join-Path $env:USERPROFILE ".agent-graph" }
+    & $bin refresh --out $outDir --quiet *> $null
     $targetRepo = if (-not [string]::IsNullOrWhiteSpace($cwdVal)) { $cwdVal } else { (Get-Location).Path }
     if (-not [string]::IsNullOrWhiteSpace($targetRepo) -and (Test-Path $targetRepo)) {
-        & $bin lessons --repo $targetRepo --limit 25 *> $null
+        & $bin lessons --out $outDir --repo $targetRepo --limit 25 *> $null
     }
 } catch {
     # Never block compaction.

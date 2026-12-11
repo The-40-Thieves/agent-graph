@@ -42,10 +42,12 @@ if [ -z "$BIN" ]; then
   exit 0
 fi
 
+OUT_DIR="${AGENT_GRAPH_OUT:-${HOME}/.agent-graph}"
+
 if [ "$SOURCE" = "compact" ] && [ -n "$SESSION_ID" ]; then
   echo "=== agent-graph post-compaction recovery ==="
   echo "Compacted session: ${SESSION_ID}"
-  if SLICE="$("$BIN" session-slice --session-id "$SESSION_ID" --tail 12 --max-tokens 1500 2>/dev/null)"; then
+  if SLICE="$("$BIN" session-slice --out "$OUT_DIR" --session-id "$SESSION_ID" --tail 12 --max-tokens 1500 2>/dev/null)"; then
     [ -n "$SLICE" ] && printf '\n%s\n' "$SLICE"
   fi
   exit 0
@@ -53,7 +55,7 @@ fi
 
 TARGET_REPO="${CWD_VAL:-$PWD}"
 if [ -n "$TARGET_REPO" ] && [ -d "$TARGET_REPO" ]; then
-  BRIEF="$("$BIN" brief --repo "$TARGET_REPO" --budget 1000 --format prompt 2>/dev/null || true)"
+  BRIEF="$("$BIN" brief --out "$OUT_DIR" --repo "$TARGET_REPO" --budget 1000 --format prompt 2>/dev/null || true)"
   [ -n "$BRIEF" ] && printf '%s\n' "$BRIEF"
 fi
 
