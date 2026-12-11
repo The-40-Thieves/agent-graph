@@ -5,6 +5,7 @@ use agent_graph_core::analytics::{
     AnalyticsQuery, PRICING_DISCLAIMER, backfill_step_costs, query_full_analytics,
     refresh_pricing_catalog, render_weekly_digest_markdown,
 };
+use agent_graph_core::discovery::{HostEnv, discover_all_vendors};
 use agent_graph_core::git_anchor::{
     AnchorConfig, CommitsViewQuery, anchor_repo_commits, discover_repos_from_db,
     query_commits_view,
@@ -158,12 +159,28 @@ enum Commands {
     Tag(TagArgs),
     /// Expand redacted context steps, tool calls, and bookmarks around a step.
     Expand(ExpandArgs),
+    /// Auto-detect vendor session roots and transcript files across Linux, Windows, and macOS.
+    Discover(DiscoverArgs),
     /// Start the local read-only web UI (127.0.0.1 / tailnet only).
     Ui(UiCliArgs),
     #[command(hide = true)]
     FileHistoryJson(FileHistoryJsonArgs),
     #[command(hide = true)]
     SessionsJson(SessionsJsonArgs),
+}
+
+#[derive(Debug, Args)]
+struct DiscoverArgs {
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    agents: Option<Vec<String>>,
+    #[arg(long = "root")]
+    roots: Vec<String>,
+    /// Show all queried vendors and missing candidate paths, not just detected ones.
+    #[arg(long)]
+    all: bool,
+    /// Emit structured JSON discovery report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -3853,6 +3870,58 @@ fn run_verify_pr_cmd(args: VerifyPrCliArgs) -> anyhow::Result<ExitCode> {
     }
 }
 
+fn run_discover_cmd(args: DiscoverArgs) -> anyhow::Result<ExitCode> {
+    let agents: Vec<String> = match args.agents {
+        Some(list) => {
+            for a in &list {
+                if !ALL_AGENTS.contains(&a.as_str()) {
+                    bail!("unknown agent '{a}' (expected one of {ALL_AGENTS:?})");
+                }
+            }
+            list
+        }
+        None => ALL_AGENTS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let roots = parse_roots(&args.roots)?;
+    let env = HostEnv::from_system();
+    let report = discover_all_vendors(&agents, &roots, &env);
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "Platform: {} | Home: {}\nDetected: {}/{} vendors ({} session files)",
+        report.platform.as_str(),
+        report.home_dir.display(),
+        report.detected_vendors,
+        report.total_vendors,
+        report.total_files
+    );
+    for v in &report.vendors {
+        if !args.all && !v.detected {
+            continue;
+        }
+        println!("\n  {} ({} files):", v.agent, v.total_files);
+        for p in &v.probed {
+            if !args.all && !p.exists && p.file_count == 0 {
+                continue;
+            }
+            let status = if p.exists { "found" } else { "absent" };
+            println!(
+                "    [{:<8}] {} ({}) — {} ({} files)",
+                p.source.as_str(),
+                p.path.display(),
+                p.detail,
+                status,
+                p.file_count
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_ui_cmd(args: UiCliArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let db_path = args.db.unwrap_or_else(|| out_dir.join("agentgraph.duckdb"));
@@ -3919,6 +3988,7 @@ fn main() -> ExitCode {
         Commands::Bookmark(args) => run_bookmark_cmd(args),
         Commands::Tag(args) => run_tag_cmd(args),
         Commands::Expand(args) => run_expand_cmd(args),
+        Commands::Discover(args) => run_discover_cmd(args),
         Commands::Ui(args) => run_ui_cmd(args),
         Commands::FileHistoryJson(args) => run_file_history_json(args),
         Commands::SessionsJson(args) => run_sessions_json(args),

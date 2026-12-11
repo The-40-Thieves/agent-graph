@@ -332,3 +332,40 @@ fn verify_pr_writes_report_file_when_out_given() {
     assert_eq!(written["passed"], serde_json::json!(true));
     assert_eq!(written["total_commits"], serde_json::json!(1));
 }
+
+#[test]
+fn discover_cli_reports_override_and_json_shape() {
+    let tmp = tempdir().unwrap();
+    let claude_dir = tmp.path().join("claude_store");
+    let proj_dir = claude_dir.join("projects").join("demo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("sess-1.jsonl"), "{}\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let root_arg = format!("claude_code={}", claude_dir.display());
+    let out = Command::new(bin)
+        .args([
+            "discover",
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "discover failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["detected_vendors"], serde_json::json!(1));
+    assert_eq!(rep["total_vendors"], serde_json::json!(1));
+    assert_eq!(rep["total_files"], serde_json::json!(1));
+    assert_eq!(rep["vendors"][0]["agent"], serde_json::json!("claude_code"));
+    assert_eq!(
+        rep["vendors"][0]["probed"][0]["source"],
+        serde_json::json!("explicit_override")
+    );
+}

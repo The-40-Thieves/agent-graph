@@ -1,6 +1,7 @@
 //! Incremental manifest tracking, schema fingerprinting, and history-loss guard.
 
-use crate::adapters::{ALL_AGENTS, default_root, iter_agent_files};
+use crate::adapters::{ALL_AGENTS, iter_agent_files};
+use crate::discovery::iter_agent_files_auto;
 use crate::model::py_json_dumps;
 use crate::store::history_at_risk_sources;
 use serde::{Deserialize, Serialize};
@@ -236,6 +237,21 @@ pub fn stat_entry_for_agent(agent: &str, path: &Path) -> Option<(u64, i128)> {
     stat_entry_with_deps(path, &deps)
 }
 
+fn list_files_for_agent(
+    agent: &str,
+    roots: &BTreeMap<String, PathBuf>,
+    limit: Option<usize>,
+) -> Vec<PathBuf> {
+    let mut files = match roots.get(agent) {
+        Some(root) => iter_agent_files(agent, root),
+        None => iter_agent_files_auto(agent),
+    };
+    if let Some(lim) = limit {
+        files.truncate(lim);
+    }
+    files
+}
+
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_plan(
@@ -251,15 +267,7 @@ pub fn build_plan(
 ) -> Plan {
     let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for agent in agents {
-        let root = roots
-            .get(agent)
-            .cloned()
-            .unwrap_or_else(|| default_root(agent));
-        let mut files = iter_agent_files(agent, &root);
-        if let Some(lim) = limit {
-            files.truncate(lim);
-        }
-        listed.insert(agent.clone(), files);
+        listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
     }
 
     let reason = if !incremental {
@@ -382,15 +390,7 @@ pub fn build_plan_with_provenance(
     if prior_fp != provenance_fingerprint {
         let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for agent in agents {
-            let root = roots
-                .get(agent)
-                .cloned()
-                .unwrap_or_else(|| default_root(agent));
-            let mut files = iter_agent_files(agent, &root);
-            if let Some(lim) = limit {
-                files.truncate(lim);
-            }
-            listed.insert(agent.clone(), files);
+            listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
         }
         plan = Plan {
             agent_files: listed,
@@ -445,15 +445,7 @@ pub fn build_plan_with_options(
     {
         let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for agent in &active_agents {
-            let root = roots
-                .get(agent)
-                .cloned()
-                .unwrap_or_else(|| default_root(agent));
-            let mut files = iter_agent_files(agent, &root);
-            if let Some(lim) = limit {
-                files.truncate(lim);
-            }
-            listed.insert(agent.clone(), files);
+            listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
         }
         plan = Plan {
             agent_files: listed,

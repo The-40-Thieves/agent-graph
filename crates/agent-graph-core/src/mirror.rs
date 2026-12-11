@@ -2,6 +2,7 @@
 //! quarantine, audited prune plans (`forget` / `mirror prune`), and storage footprint.
 
 use crate::adapters::{default_root, dependency_paths, is_sqlite_path, materialize_sqlite_backup};
+use crate::discovery::{HostEnv, has_any_existing_root};
 use crate::manifest::{
     Manifest, load_manifest, manifest_key, stat_entry_for_agent, write_manifest,
 };
@@ -567,15 +568,19 @@ pub fn compute_gaps(
         );
     }
 
+    let host_env = HostEnv::from_system();
     for (source_key, item) in tracked {
-        let root = roots
-            .get(&item.agent)
-            .cloned()
-            .unwrap_or_else(|| default_root(&item.agent));
-        let (state, reason) = if !root.exists() {
+        let (root_exists, root_display) = match roots.get(&item.agent) {
+            Some(r) => (r.exists(), r.clone()),
+            None => (
+                has_any_existing_root(&item.agent, &host_env),
+                default_root(&item.agent),
+            ),
+        };
+        let (state, reason) = if !root_exists {
             (
                 GapState::SourceUnavailable,
-                format!("agent root absent: {}", root.display()),
+                format!("agent root absent: {}", root_display.display()),
             )
         } else if !item.source_path.exists() {
             (

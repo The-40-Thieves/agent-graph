@@ -897,6 +897,23 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
 // Generic JSONL / Text connectors: Cursor, Qwen Code, Junie
 // ---------------------------------------------------------------------------
 
+const CURSOR_NOISY_DIRS: &[&str] = &[
+    "node_modules",
+    "Cache",
+    "CachedData",
+    "Code Cache",
+    "GPUCache",
+    "DawnCache",
+    "Crashpad",
+    "Service Worker",
+    "IndexedDB",
+    "Local Storage",
+    "Session Storage",
+    "blob_storage",
+    "logs",
+    "extensions",
+];
+
 #[must_use]
 pub fn iter_cursor(root: &Path) -> Vec<PathBuf> {
     let base = if root.join("projects").is_dir() {
@@ -909,8 +926,14 @@ pub fn iter_cursor(root: &Path) -> Vec<PathBuf> {
     }
     let mut found = Vec::new();
     for entry in WalkDir::new(&base)
+        .max_depth(8)
         .into_iter()
-        .filter_entry(|e| e.file_name() != "node_modules")
+        .filter_entry(|e| {
+            !e.file_type().is_dir()
+                || e.file_name()
+                    .to_str()
+                    .is_none_or(|n| !CURSOR_NOISY_DIRS.contains(&n))
+        })
         .flatten()
     {
         let p = entry.path();

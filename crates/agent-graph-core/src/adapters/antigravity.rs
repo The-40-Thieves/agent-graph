@@ -64,30 +64,40 @@ fn ag_headers(content: &str) -> HashMap<String, String> {
     headers
 }
 
-/// Yield `transcript.jsonl` per brain session across all `antigravity*` directories.
+/// Yield `transcript.jsonl` per brain session across `<root>/brain` or `<root>/antigravity*/brain`.
 #[must_use]
 pub fn iter_antigravity(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else {
+    if !root.is_dir() {
         return Vec::new();
-    };
-    let mut variants: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("antigravity"))
-        })
-        .collect();
-    sort_paths(&mut variants);
-
-    let mut out = Vec::new();
-    for variant in variants {
-        let brain = variant.join("brain");
-        if !brain.is_dir() {
-            continue;
+    }
+    let mut brain_dirs = Vec::new();
+    let direct_brain = root.join("brain");
+    if direct_brain.is_dir() {
+        brain_dirs.push(direct_brain);
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut variants: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("antigravity"))
+            })
+            .collect();
+        sort_paths(&mut variants);
+        for variant in variants {
+            let brain = variant.join("brain");
+            if brain.is_dir() && !brain_dirs.contains(&brain) {
+                brain_dirs.push(brain);
+            }
         }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for brain in brain_dirs {
         let mut found = Vec::new();
         if let Ok(sessions) = std::fs::read_dir(&brain) {
             for s in sessions.flatten() {
@@ -96,7 +106,7 @@ pub fn iter_antigravity(root: &Path) -> Vec<PathBuf> {
                     .join(".system_generated")
                     .join("logs")
                     .join("transcript.jsonl");
-                if candidate.is_file() {
+                if candidate.is_file() && seen.insert(candidate.clone()) {
                     found.push(candidate);
                 }
             }
