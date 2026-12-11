@@ -1288,23 +1288,29 @@ pub fn blame_file(
                             s_meta.and_then(|s| s.prompt_preview.clone()),
                         )
                     } else if let Some(s) = p.sessions.first() {
-                        let kind = if s.agent_lines > 0 && s.human_lines == 0 {
+                        let total_al: i64 = p.sessions.iter().map(|entry| entry.agent_lines.max(0)).sum();
+                        let total_hl: i64 = p.sessions.iter().map(|entry| entry.human_lines.max(0)).sum();
+                        let kind = if total_al > 0 && total_hl == 0 {
                             "agent"
-                        } else if s.agent_lines == 0 && s.human_lines > 0 {
+                        } else if total_al == 0 {
                             "human"
-                        } else if s.agent_lines > 0 {
-                            "agent"
                         } else {
-                            "human"
+                            "unknown"
                         };
-                        (
-                            st,
-                            kind.to_string(),
-                            Some(s.agent.clone()),
-                            s.model.clone(),
-                            Some(s.session_id.clone()),
-                            s.prompt_preview.clone(),
-                        )
+                        if kind == "human" {
+                            (st, "human".to_string(), None, None, None, None)
+                        } else if p.sessions.len() == 1 {
+                            (
+                                st,
+                                kind.to_string(),
+                                Some(s.agent.clone()),
+                                s.model.clone(),
+                                Some(s.session_id.clone()),
+                                s.prompt_preview.clone(),
+                            )
+                        } else {
+                            (st, kind.to_string(), None, None, None, None)
+                        }
                     } else {
                         (st, "human".to_string(), None, None, None, None)
                     }

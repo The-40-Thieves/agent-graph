@@ -968,3 +968,102 @@ fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
     );
     let _ = base_sha;
 }
+
+#[test]
+fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_note() {
+    use agent_graph_core::git_anchor::GitNoteSessionEntry;
+
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "dev@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Dev"]);
+
+    let target = repo_dir.join("src/legacy.rs");
+    std::fs::write(&target, "pub fn mixed_agent() -> i32 { 1 }\npub fn mixed_human() -> i32 { 2 }\n").unwrap();
+    git(&repo_dir, &["add", "src/legacy.rs"]);
+    let mixed_sha = commit_with_message(&repo_dir, "feat: mixed legacy commit");
+
+    // Legacy v1 note without line_ranges covering both agent (1) and human (1) lines
+    let mixed_note = GitNotePayload {
+        schema: "agent-graph.commit-link.v1".to_string(),
+        commit_sha: mixed_sha.clone(),
+        sessions: vec![GitNoteSessionEntry {
+            session_id: "sess-mixed-legacy".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            confidence: 0.85,
+            agent_lines: 1,
+            human_lines: 1,
+            status: "landed".to_string(),
+            model: None,
+            prompt_preview: None,
+        }],
+        line_ranges: Vec::new(),
+        rewrite_from: Vec::new(),
+        attestation: None,
+    };
+    let mixed_path = tmp.path().join("mixed_note.json");
+    std::fs::write(&mixed_path, serde_json::to_string_pretty(&mixed_note).unwrap()).unwrap();
+    git(
+        &repo_dir,
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-F",
+            &mixed_path.display().to_string(),
+            &mixed_sha,
+        ],
+    );
+
+    let pure_file = repo_dir.join("src/pure_legacy.rs");
+    std::fs::write(&pure_file, "pub fn pure_agent() -> i32 { 3 }\n").unwrap();
+    git(&repo_dir, &["add", "src/pure_legacy.rs"]);
+    let pure_sha = commit_with_message(&repo_dir, "feat: pure legacy commit");
+    let pure_note = GitNotePayload {
+        schema: "agent-graph.commit-link.v1".to_string(),
+        commit_sha: pure_sha.clone(),
+        sessions: vec![GitNoteSessionEntry {
+            session_id: "sess-pure-legacy".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            confidence: 0.85,
+            agent_lines: 1,
+            human_lines: 0,
+            status: "landed".to_string(),
+            model: None,
+            prompt_preview: None,
+        }],
+        line_ranges: Vec::new(),
+        rewrite_from: Vec::new(),
+        attestation: None,
+    };
+    let pure_path = tmp.path().join("pure_note.json");
+    std::fs::write(&pure_path, serde_json::to_string_pretty(&pure_note).unwrap()).unwrap();
+    git(
+        &repo_dir,
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-F",
+            &pure_path.display().to_string(),
+            &pure_sha,
+        ],
+    );
+
+    let mixed_blame = blame_file(&repo_dir, "src/legacy.rs", None, None, None, &[]).unwrap();
+    assert_eq!(mixed_blame.unknown_lines, 2);
+    assert_eq!(mixed_blame.agent_lines, 0);
+    assert!(mixed_blame.lines.iter().all(|l| l.author_kind == "unknown"));
+
+    let pure_blame = blame_file(&repo_dir, "src/pure_legacy.rs", None, None, None, &[]).unwrap();
+    assert_eq!(pure_blame.agent_lines, 1);
+    assert_eq!(pure_blame.lines[0].author_kind, "agent");
+    assert_eq!(pure_blame.lines[0].session_id.as_deref(), Some("sess-pure-legacy"));
+}
