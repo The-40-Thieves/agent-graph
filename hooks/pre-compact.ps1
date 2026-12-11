@@ -5,6 +5,7 @@
 $ErrorActionPreference = "SilentlyContinue"
 
 try {
+    [Console]::InputEncoding = [System.Text.Encoding]::UTF8
     $raw = [Console]::In.ReadToEnd()
     $cwdVal = ""
     if (-not [string]::IsNullOrWhiteSpace($raw)) {
@@ -20,7 +21,7 @@ try {
     }
     if (-not $bin) {
         $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin\agent-graph.exe"
-        if (Test-Path $cargoBin) { $bin = $cargoBin }
+        if (Test-Path -LiteralPath $cargoBin) { $bin = $cargoBin }
     }
     if (-not $bin) {
         exit 0
@@ -29,7 +30,7 @@ try {
     $outDir = if ($env:AGENT_GRAPH_OUT) { $env:AGENT_GRAPH_OUT } else { Join-Path $env:USERPROFILE ".agent-graph" }
     & $bin refresh --out $outDir --quiet *> $null
     $targetRepo = if (-not [string]::IsNullOrWhiteSpace($cwdVal)) { $cwdVal } else { (Get-Location).Path }
-    if (-not [string]::IsNullOrWhiteSpace($targetRepo) -and (Test-Path $targetRepo)) {
+    if (-not [string]::IsNullOrWhiteSpace($targetRepo) -and (Test-Path -LiteralPath $targetRepo)) {
         & $bin lessons --out $outDir --repo $targetRepo --limit 25 *> $null
     }
 } catch {

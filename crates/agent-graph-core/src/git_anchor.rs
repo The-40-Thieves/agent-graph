@@ -24,7 +24,7 @@ const MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIFF_PREVIEW_CHARS: usize = 4_096;
 const COMMIT_BEFORE_SECS: i64 = 60;
 const COMMIT_AFTER_SECS: i64 = 3_600;
-const GIT_NOTES_REF: &str = "refs/notes/agent-graph";
+pub const GIT_NOTES_REF: &str = "refs/notes/agent-graph";
 
 static REVERT_TRAILER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)this reverts commit\s+([0-9a-f]{7,40})").expect("valid revert trailer regex")
@@ -146,7 +146,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     })
 }
 
-fn run_git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
+pub(crate) fn run_git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo)
@@ -205,7 +205,7 @@ fn strip_win_verbatim(raw: &str) -> String {
     }
 }
 
-fn canon_norm(path: &Path) -> (String, String) {
+pub(crate) fn canon_norm(path: &Path) -> (String, String) {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cleaned = strip_win_verbatim(&resolved.to_string_lossy());
     let norm = normalize_path(Some(&cleaned)).unwrap_or_else(|| cleaned.replace('\\', "/"));
@@ -439,7 +439,7 @@ struct CandidateSession {
     modified_keys: HashSet<String>,
 }
 
-fn parse_naive_ts_str(s: &str) -> Option<NaiveDateTime> {
+pub(crate) fn parse_naive_ts_str(s: &str) -> Option<NaiveDateTime> {
     let t = s.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Some(dt.naive_utc());
@@ -515,28 +515,17 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
 fn push_lines_from_text(text: &str, out: &mut HashMap<String, usize>) {
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Strip leading `+` when extracting from unified diffs / apply_patch blocks
-        let normalized = if let Some(rest) = line.strip_prefix('+')
-            && !line.starts_with("+++")
-        {
-            rest.trim()
-        } else {
-            line
-        };
-        if !normalized.is_empty() {
-            *out.entry(normalized.to_string()).or_insert(0) += 1;
+        if !line.is_empty() {
+            *out.entry(line.to_string()).or_insert(0) += 1;
         }
     }
 }
 
 #[derive(Debug, Default)]
-struct SessionLineEvidence {
-    by_file: HashMap<String, HashMap<String, usize>>,
-    truncated_files: HashSet<String>,
-    any_truncated_unscoped: bool,
+pub(crate) struct SessionLineEvidence {
+    pub(crate) by_file: HashMap<String, HashMap<String, usize>>,
+    pub(crate) truncated_files: HashSet<String>,
+    pub(crate) any_truncated_unscoped: bool,
 }
 
 fn norm_file_hint(raw: &str) -> String {
@@ -551,22 +540,32 @@ fn parse_patch_lines_by_file(
 ) {
     let mut active_file = default_file.map(norm_file_hint).filter(|s| !s.is_empty());
     let mut saw_header = false;
+    let mut in_hunk = false;
     for raw_line in patch.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.starts_with("diff --git ") || (!in_hunk && trimmed.starts_with("--- ")) {
+            in_hunk = false;
+            continue;
+        }
         if let Some(rest) = trimmed
             .strip_prefix("*** Update File:")
             .or_else(|| trimmed.strip_prefix("*** Add File:"))
-            .or_else(|| trimmed.strip_prefix("+++ "))
+            .or_else(|| if !in_hunk { trimmed.strip_prefix("+++ ") } else { None })
         {
             let hint = norm_file_hint(rest);
             if !hint.is_empty() && hint != "/dev/null" {
                 active_file = Some(hint);
                 saw_header = true;
             }
+            in_hunk = false;
+            continue;
+        }
+        if trimmed.starts_with("@@ ") || trimmed == "@@" {
+            in_hunk = true;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('+')
-            && !trimmed.starts_with("+++")
+            && (in_hunk || !trimmed.starts_with("+++ "))
         {
             let norm = rest.trim();
             if !norm.is_empty()
@@ -696,7 +695,7 @@ fn scan_json_string_fields(raw: &str) -> Vec<(String, String, bool)> {
     out
 }
 
-fn collect_file_pool(
+pub(crate) fn collect_file_pool(
     by_file: &HashMap<String, HashMap<String, usize>>,
     repo_key: &str,
     fk: &str,
@@ -718,7 +717,7 @@ fn collect_file_pool(
     merged
 }
 
-fn file_evidence_truncated(
+pub(crate) fn file_evidence_truncated(
     evidence: &SessionLineEvidence,
     fk: &str,
     rel_low: &str,
@@ -733,7 +732,7 @@ fn file_evidence_truncated(
         .any(|k| k == fk || k == rel_low || k.ends_with(&suffix))
 }
 
-fn extract_agent_lines_for_session(con: &Connection, session_id: &str) -> SessionLineEvidence {
+pub(crate) fn extract_agent_lines_for_session(con: &Connection, session_id: &str) -> SessionLineEvidence {
     let mut ev = SessionLineEvidence::default();
 
     let mut call_files: HashMap<String, Vec<String>> = HashMap::new();
@@ -921,32 +920,74 @@ fn inspect_file_diff_and_attribution(
     (agent_matched, human_added, preview)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct GitNotePayload {
-    schema: String,
-    commit_sha: String,
-    sessions: Vec<GitNoteSessionEntry>,
+/// Line-level attribution span inside a commit (`refs/notes/agent-graph`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributedLineRange {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// `"agent"` | `"human"` | `"unknown"`
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct GitNoteSessionEntry {
-    session_id: String,
-    agent: String,
-    confidence: f64,
-    agent_lines: i64,
-    human_lines: i64,
-    status: String,
+pub struct GitNotePayload {
+    pub schema: String,
+    pub commit_sha: String,
+    #[serde(default)]
+    pub sessions: Vec<GitNoteSessionEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_ranges: Vec<AttributedLineRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<crate::host::SignatureEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitNoteSessionEntry {
+    pub session_id: String,
+    pub agent: String,
+    pub confidence: f64,
+    pub agent_lines: i64,
+    pub human_lines: i64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
 }
 
 fn write_union_git_note(repo: &Path, link: &CommitLinkRow) -> anyhow::Result<bool> {
     let mut entries: BTreeMap<String, GitNoteSessionEntry> = BTreeMap::new();
-    if let Some(existing_raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha])?
-        && let Ok(parsed) = serde_json::from_str::<GitNotePayload>(&existing_raw)
-    {
+    let mut existing_ranges: Vec<AttributedLineRange> = Vec::new();
+    let mut existing_rewrites: Vec<String> = Vec::new();
+    let mut existing_schema = "agent-graph.commit-link.v1".to_string();
+    if let Some(existing_raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha])? {
+        let Ok(parsed) = serde_json::from_str::<GitNotePayload>(&existing_raw) else {
+            // Preserve unparseable/newer note formats rather than overwriting them.
+            return Ok(false);
+        };
+        if parsed.attestation.is_some() {
+            // Preserve signed provenance notes untouched rather than stripping their Ed25519 signature.
+            return Ok(false);
+        }
+        if !parsed.schema.is_empty() {
+            existing_schema = parsed.schema;
+        }
         for e in parsed.sessions {
             entries.insert(e.session_id.clone(), e);
         }
+        existing_ranges = parsed.line_ranges;
+        existing_rewrites = parsed.rewrite_from;
     }
+    let prev = entries.get(&link.session_id).cloned();
     entries.insert(
         link.session_id.clone(),
         GitNoteSessionEntry {
@@ -956,13 +997,18 @@ fn write_union_git_note(repo: &Path, link: &CommitLinkRow) -> anyhow::Result<boo
             agent_lines: link.agent_lines,
             human_lines: link.human_lines,
             status: link.status.clone(),
+            model: prev.as_ref().and_then(|p| p.model.clone()),
+            prompt_preview: prev.and_then(|p| p.prompt_preview),
         },
     );
 
     let payload = GitNotePayload {
-        schema: "agent-graph.commit-link.v1".to_string(),
+        schema: existing_schema,
         commit_sha: link.commit_sha.clone(),
         sessions: entries.into_values().collect(),
+        line_ranges: existing_ranges,
+        rewrite_from: existing_rewrites,
+        attestation: None,
     };
     let tmp = tempfile::NamedTempFile::new()?;
     std::fs::write(tmp.path(), serde_json::to_string_pretty(&payload)?)?;

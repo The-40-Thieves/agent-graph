@@ -7,6 +7,7 @@
 $ErrorActionPreference = "SilentlyContinue"
 
 try {
+    [Console]::InputEncoding = [System.Text.Encoding]::UTF8
     $raw = [Console]::In.ReadToEnd()
     $source = ""
     $sessionId = ""
@@ -27,7 +28,7 @@ try {
     }
     if (-not $bin) {
         $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin\agent-graph.exe"
-        if (Test-Path $cargoBin) { $bin = $cargoBin }
+        if (Test-Path -LiteralPath $cargoBin) { $bin = $cargoBin }
     }
     if (-not $bin) {
         exit 0
@@ -36,10 +37,10 @@ try {
     $outDir = if ($env:AGENT_GRAPH_OUT) { $env:AGENT_GRAPH_OUT } else { Join-Path $env:USERPROFILE ".agent-graph" }
 
     if ($source -eq "compact" -and -not [string]::IsNullOrWhiteSpace($sessionId)) {
-        Write-Output "=== agent-graph post-compaction recovery ==="
-        Write-Output "Compacted session: $sessionId"
         $slice = & $bin session-slice --out $outDir --session-id $sessionId --tail 12 --max-tokens 1500 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($slice | Out-String))) {
+            Write-Output "=== agent-graph post-compaction recovery ==="
+            Write-Output "Compacted session: $sessionId"
             Write-Output ""
             Write-Output $slice
         }
@@ -47,7 +48,7 @@ try {
     }
 
     $targetRepo = if (-not [string]::IsNullOrWhiteSpace($cwdVal)) { $cwdVal } else { (Get-Location).Path }
-    if (-not [string]::IsNullOrWhiteSpace($targetRepo) -and (Test-Path $targetRepo)) {
+    if (-not [string]::IsNullOrWhiteSpace($targetRepo) -and (Test-Path -LiteralPath $targetRepo)) {
         $brief = & $bin brief --out $outDir --repo $targetRepo --budget 1000 --format prompt 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($brief | Out-String))) {
             Write-Output $brief

@@ -171,13 +171,16 @@ fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "lib.rs"]).status().unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(&repo_dir)
-        .args(["commit", "-m", "revert: avoid unbounded retry backoff"])
-        .status()
-        .unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "lib.rs"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "revert: avoid unbounded retry backoff"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let bin = env!("CARGO_BIN_EXE_agent-graph");
     let mined = Command::new(bin)
@@ -277,4 +280,55 @@ fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
         .output()
         .unwrap();
     assert!(!unknown_verify.status.success());
+}
+
+#[test]
+fn verify_pr_writes_report_file_when_out_given() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let report_path = tmp.path().join("reports").join("verify.json");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "dev@example.com"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        assert!(st.success());
+    }
+    std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "base"]).status().unwrap().success());
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git").arg("-C").arg(&repo_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+
+    std::fs::write(repo_dir.join("a.txt"), "base\nnext\n").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "next"]).status().unwrap().success());
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = Command::new(bin)
+        .args([
+            "verify-pr",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--base",
+            &base_sha,
+            "--head",
+            "HEAD",
+            "--out",
+            &report_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "verify-pr failed: {}", String::from_utf8_lossy(&out.stderr));
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(written["passed"], serde_json::json!(true));
+    assert_eq!(written["total_commits"], serde_json::json!(1));
 }

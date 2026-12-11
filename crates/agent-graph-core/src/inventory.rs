@@ -1621,6 +1621,51 @@ pub fn load_lesson_states(out_dir: &Path) -> anyhow::Result<LessonLifecycleStore
         .with_context(|| format!("parsing corrupt lesson lifecycle state {}", p.display()))
 }
 
+struct LessonStateLockGuard(PathBuf);
+
+impl LessonStateLockGuard {
+    fn acquire(out_dir: &Path) -> anyhow::Result<Self> {
+        let lock_path = out_dir.join("lessons-state.json.lock");
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = std::io::Write::write_all(
+                        &mut f,
+                        format!("pid={}\n", std::process::id()).as_bytes(),
+                    );
+                    return Ok(Self(lock_path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if start.elapsed() >= timeout {
+                        anyhow::bail!(
+                            "timed out waiting for lesson state lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("acquiring lesson state lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LessonStateLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Promote, deprecate, or reset a lesson (`candidate` / `verified` / `deprecated`) atomically in
 /// `<out_dir>/lessons-state.json`, preserving & redacting any lesson snapshot metadata.
 pub fn set_lesson_state(
@@ -1634,17 +1679,24 @@ pub fn set_lesson_state(
     let cid = candidate_id.trim();
     anyhow::ensure!(!cid.is_empty(), "candidate_id must not be empty");
     std::fs::create_dir_all(out_dir)?;
+    let _lock = LessonStateLockGuard::acquire(out_dir)?;
     let mut store = load_lesson_states(out_dir)?;
     let prev = store.states.get(cid).cloned();
 
-    let clean_note = note
-        .map(|n| redact(n.trim()).0)
-        .filter(|s| !s.is_empty())
-        .or_else(|| prev.as_ref().and_then(|p| p.note.clone()));
-    let clean_actor = actor
-        .map(|a| redact(a.trim()).0)
-        .filter(|s| !s.is_empty())
-        .or_else(|| prev.as_ref().and_then(|p| p.actor.clone()));
+    let clean_note = match note {
+        None => prev.as_ref().and_then(|p| p.note.clone()),
+        Some(n) => {
+            let trimmed = redact(n.trim()).0;
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    };
+    let clean_actor = match actor {
+        None => prev.as_ref().and_then(|p| p.actor.clone()),
+        Some(a) => {
+            let trimmed = redact(a.trim()).0;
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    };
 
     let title = snapshot
         .map(|s| redact(&s.title).0)
@@ -1703,7 +1755,7 @@ fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool 
         return true;
     };
     let Some(rp) = rec_proj.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
+        return false;
     };
     let fk = flt.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
     let rk = rp.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
@@ -2537,7 +2589,13 @@ fn push_budget_line(buf: &mut String, line: &str, max_tokens: usize, truncated: 
     if !candidate.is_empty() && !candidate.ends_with('\n') {
         candidate.push('\n');
     }
-    candidate.push_str(line);
+    if line.is_empty() {
+        if !candidate.is_empty() {
+            candidate.push('\n');
+        }
+    } else {
+        candidate.push_str(line);
+    }
     if estimate_brief_tokens(&candidate) <= max_tokens {
         *buf = candidate;
         true

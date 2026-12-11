@@ -13,17 +13,20 @@ SESSION_ID=""
 CWD_VAL=""
 
 if [ -n "$RAW" ]; then
+  PARSED=""
   if command -v python3 >/dev/null 2>&1; then
     PARSED="$(printf '%s' "$RAW" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
 except Exception:
-    sys.exit(0)
+    sys.exit(1)
 print(d.get("source") or "")
 print(d.get("session_id") or "")
 print(d.get("cwd") or "")
 ' 2>/dev/null || true)"
+  fi
+  if [ -n "$PARSED" ]; then
     SOURCE="$(printf '%s\n' "$PARSED" | sed -n '1p')"
     SESSION_ID="$(printf '%s\n' "$PARSED" | sed -n '2p')"
     CWD_VAL="$(printf '%s\n' "$PARSED" | sed -n '3p')"
@@ -42,20 +45,29 @@ if [ -z "$BIN" ]; then
   exit 0
 fi
 
+run_bounded() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10s "$@" 2>/dev/null || true
+  else
+    "$@" 2>/dev/null || true
+  fi
+}
+
 OUT_DIR="${AGENT_GRAPH_OUT:-${HOME}/.agent-graph}"
 
 if [ "$SOURCE" = "compact" ] && [ -n "$SESSION_ID" ]; then
-  echo "=== agent-graph post-compaction recovery ==="
-  echo "Compacted session: ${SESSION_ID}"
-  if SLICE="$("$BIN" session-slice --out "$OUT_DIR" --session-id "$SESSION_ID" --tail 12 --max-tokens 1500 2>/dev/null)"; then
-    [ -n "$SLICE" ] && printf '\n%s\n' "$SLICE"
+  SLICE="$(run_bounded "$BIN" session-slice --out "$OUT_DIR" --session-id "$SESSION_ID" --tail 12 --max-tokens 1500)"
+  if [ -n "$SLICE" ]; then
+    echo "=== agent-graph post-compaction recovery ==="
+    echo "Compacted session: ${SESSION_ID}"
+    printf '\n%s\n' "$SLICE"
   fi
   exit 0
 fi
 
 TARGET_REPO="${CWD_VAL:-$PWD}"
 if [ -n "$TARGET_REPO" ] && [ -d "$TARGET_REPO" ]; then
-  BRIEF="$("$BIN" brief --out "$OUT_DIR" --repo "$TARGET_REPO" --budget 1000 --format prompt 2>/dev/null || true)"
+  BRIEF="$(run_bounded "$BIN" brief --out "$OUT_DIR" --repo "$TARGET_REPO" --budget 1000 --format prompt)"
   [ -n "$BRIEF" ] && printf '%s\n' "$BRIEF"
 fi
 

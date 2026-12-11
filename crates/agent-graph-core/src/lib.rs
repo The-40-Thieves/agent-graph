@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod analytics;
 pub mod git_anchor;
+pub mod git_hooks;
 pub mod host;
 pub mod inventory;
 pub mod manifest;

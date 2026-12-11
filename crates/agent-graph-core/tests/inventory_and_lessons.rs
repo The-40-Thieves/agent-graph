@@ -745,12 +745,20 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
         "fix: strip long secret safely\n\n{pem_begin}\n{pem_marker}\n{long_pad}\n{pem_end}\n"
     );
     std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
-    let _ = Command::new("git")
-        .args(["-C", &repo_dir.display().to_string(), "add", "lib.rs"])
-        .status();
-    let _ = Command::new("git")
-        .args(["-C", &repo_dir.display().to_string(), "commit", "-m", &pem_msg])
-        .status();
+    assert!(
+        Command::new("git")
+            .args(["-C", &repo_dir.display().to_string(), "add", "lib.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &repo_dir.display().to_string(), "commit", "-m", &pem_msg])
+            .status()
+            .unwrap()
+            .success()
+    );
     let pem_report = mine_lessons(&db_path, &cfg).unwrap();
     let pem_json = serde_json::to_string(&pem_report).unwrap();
     assert!(!pem_json.contains(pem_marker));
@@ -775,12 +783,12 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.rs"]).status().unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: alpha timeout pool fix"]).status().unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.rs"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: alpha timeout pool fix"]).status().unwrap().success());
 
     std::fs::write(repo_dir.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "b.rs"]).status().unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: beta noisy retry loop"]).status().unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "b.rs"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: beta noisy retry loop"]).status().unwrap().success());
 
     let db_path = out_dir.join("agentgraph.duckdb");
     let cfg = LessonsMineConfig {
@@ -859,6 +867,36 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
     assert_eq!(all_with_dep[0].lifecycle_state, LessonLifecycleState::Verified);
     assert_eq!(all_with_dep[1].lifecycle_state, LessonLifecycleState::Deprecated);
 
+    // Projectless verified lesson does NOT leak into a repo-scoped filter, only unfiltered views,
+    // and passing Some("") explicitly clears prior note/actor.
+    set_lesson_state(
+        &out_dir,
+        "global-no-proj",
+        LessonLifecycleState::Verified,
+        Some("initial note"),
+        Some("alice"),
+        None,
+    )
+    .unwrap();
+    let cleared = set_lesson_state(
+        &out_dir,
+        "global-no-proj",
+        LessonLifecycleState::Verified,
+        Some("  "),
+        Some(""),
+        None,
+    )
+    .unwrap();
+    assert!(cleared.note.is_none());
+    assert!(cleared.actor.is_none());
+    let repo_filtered = apply_lesson_lifecycle(&out_dir, Vec::new(), Some("/tmp/unrelated-repo"), false).unwrap();
+    assert!(
+        !repo_filtered.iter().any(|c| c.candidate_id == "global-no-proj"),
+        "projectless verified lesson leaked into repo-filtered view: {repo_filtered:?}"
+    );
+    let unfiltered = apply_lesson_lifecycle(&out_dir, Vec::new(), None, false).unwrap();
+    assert!(unfiltered.iter().any(|c| c.candidate_id == "global-no-proj"));
+
     // Corrupt lessons-state.json errors cleanly instead of silently clobbering
     let state_file = lesson_state_path(&out_dir);
     std::fs::write(&state_file, "{not-valid-json").unwrap();
@@ -884,8 +922,8 @@ fn budgeted_task_brief_respects_token_limits_priority_and_live_git_context() {
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("main.rs"), "pub fn main() {}\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "main.rs"]).status().unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: fix billing connection pool"]).status().unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "main.rs"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: fix billing connection pool"]).status().unwrap().success());
 
     // Dirty modified file in working tree + secret in task string
     std::fs::write(repo_dir.join("main.rs"), "pub fn main() { println!(\"hi\"); }\n").unwrap();
@@ -930,6 +968,7 @@ fn budgeted_task_brief_respects_token_limits_priority_and_live_git_context() {
     assert!(!medium.recent_commits.is_empty());
     assert!(medium.hot_files.iter().any(|f| f == "main.rs"));
     assert!(medium.prompt_markdown.contains("[verified]"));
+    assert!(medium.prompt_markdown.contains("\n\nVerified lessons:\n"));
     assert!(!medium.prompt_markdown.contains(&secret));
 
     // Tight budget forces truncation while staying strictly <= budget_tokens
