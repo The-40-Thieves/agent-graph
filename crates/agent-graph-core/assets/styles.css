@@ -180,6 +180,21 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .step-card.role-user { border-left: 4px solid var(--accent); }
 .step-card.role-assistant { border-left: 4px solid var(--ok); }
 .step-card.has-hit { box-shadow: 0 0 0 2px var(--warn); }
+.step-card.is-focused {
+  box-shadow: 0 0 0 2px var(--accent);
+  background: light-dark(oklch(0.965 0.025 245), oklch(0.24 0.03 245));
+}
+.status-pill.is-live {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.live-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 
 pre {
   white-space: pre-wrap;

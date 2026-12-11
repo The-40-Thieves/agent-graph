@@ -652,3 +652,270 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn web_ui_deeplink_around_seq_and_live_sse() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let sess_ts = DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+        .unwrap()
+        .naive_utc();
+    let secret = dyn_bearer("live");
+
+    let mut steps = Vec::new();
+    for seq in 1..=12_i64 {
+        let text_str = if seq == 8 {
+            format!("apply deep-link patch with secret {secret}")
+        } else {
+            format!("step body #{seq}")
+        };
+        let text_len = text_str.len() as i64;
+        steps.push(StepRow {
+            step_id: format!("st-dl-{seq}"),
+            session_id: "ui-dl-sess".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq,
+            prev_step_id: (seq > 1).then(|| format!("st-dl-{}", seq - 1)),
+            native_id: None,
+            replay: false,
+            role: if seq % 2 == 1 { "user" } else { "assistant" }.to_string(),
+            kind: "message".to_string(),
+            ts: Some(sess_ts + chrono::Duration::seconds(seq)),
+            text_len,
+            text: Some(text_str),
+            usage: Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(25),
+                cache_write_tokens: None,
+                cache_read_tokens: None,
+                cost_usd: None,
+                cost_source: None,
+            }),
+        });
+    }
+
+    let dl_path = normalize_path(Some("/workspace/demo/src/deeplink.rs")).unwrap();
+    let repo_norm = normalize_path(Some("/workspace/demo")).unwrap();
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "ui-dl-sess".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/deeplink.jsonl".to_string(),
+            title: Some(format!("Deep-link session {secret}")),
+            started_at: Some(sess_ts),
+            ended_at: Some(sess_ts + chrono::Duration::seconds(12)),
+            project: Some(repo_norm.clone()),
+            project_key: Some(path_key(&repo_norm)),
+            git_branch: Some("main".to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 12,
+            n_tool_calls: 1,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps,
+        tool_calls: vec![ToolCallRow {
+            call_id: "tc-dl-8".to_string(),
+            native_call_id: None,
+            session_id: "ui-dl-sess".to_string(),
+            step_id: "st-dl-8".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            raw_tool: "Edit".to_string(),
+            tool_class: "write".to_string(),
+            ts: Some(sess_ts + chrono::Duration::seconds(8)),
+            ok: Some(true),
+            nested: false,
+            arg_digest: None,
+            arg_preview: Some(r#"{"patch":"@@ -1 +1 @@\n-old\n+new"}"#.to_string()),
+        }],
+        file_touches: vec![FileTouchRow {
+            session_id: "ui-dl-sess".to_string(),
+            step_id: Some("st-dl-8".to_string()),
+            call_id: Some("tc-dl-8".to_string()),
+            agent: AGENT_CLAUDE.to_string(),
+            path: dl_path.clone(),
+            path_key: path_key(&dl_path),
+            op: "write".to_string(),
+            collection_method: "tool_arg".to_string(),
+            fidelity: "exact".to_string(),
+            ts: Some(sess_ts + chrono::Duration::seconds(8)),
+        }],
+        ..Default::default()
+    };
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let (addr, listener, app) = prepare_web_ui(WebUiConfig {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        redaction: RedactionMode::Full,
+        auth_token: Some("tok-live-42".to_string()),
+    })
+    .await
+    .unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Static HTML/JS advertise Live Tail & around_seq deep-link support
+    let (st_html, _, body_html) = http_get(addr, "/").await;
+    assert!(st_html.contains("200 OK"), "{st_html}");
+    assert!(body_html.contains("Live Tail") && body_html.contains("view-live"));
+    let (st_js, _, body_js) = http_get(addr, "/app.js").await;
+    assert!(st_js.contains("200 OK"), "{st_js}");
+    assert!(body_js.contains("around_seq") && body_js.contains("/api/live"));
+
+    // 2. Auth enforcement applies to /api/live & /api/file-history
+    let (st_unauth, _, _) = http_get(addr, "/api/live?once=true").await;
+    assert!(st_unauth.contains("401 Unauthorized"), "{st_unauth}");
+    let auth_hdr = [("X-Agent-Graph-Token", "tok-live-42")];
+
+    // 3. Unauthenticated loopback mode still rejects cross-site Origin on /api/live with 403
+    let (u_addr, u_listener, u_app) = prepare_web_ui(WebUiConfig {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        redaction: RedactionMode::Full,
+        auth_token: None,
+    })
+    .await
+    .unwrap();
+    let u_handle = tokio::spawn(async move {
+        let _ = axum::serve(u_listener, u_app).await;
+    });
+    let (st_csrf, _, _) =
+        http_get_headers(u_addr, "/api/live?once=true", &[("Origin", "https://evil.example")]).await;
+    assert!(st_csrf.contains("403 Forbidden"), "{st_csrf}");
+    u_handle.abort();
+
+    // 4. File-History includes step_id and step_seq for deep-linking
+    let (st_fg, _, body_fg) =
+        http_get_headers(addr, "/api/file-history?path=deeplink.rs", &auth_hdr).await;
+    assert!(st_fg.contains("200 OK"), "{st_fg}");
+    let fg: serde_json::Value = serde_json::from_str(&body_fg).unwrap();
+    let touch = &fg["touches"][0];
+    assert_eq!(touch["step_id"].as_str(), Some("st-dl-8"));
+    assert_eq!(touch["step_seq"].as_i64(), Some(8));
+
+    // 5. Session Detail with around_seq=8&limit=4 centers window around seq 8
+    let (st_dl, _, body_dl) = http_get_headers(
+        addr,
+        "/api/sessions/ui-dl-sess?around_seq=8&limit=4",
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_dl.contains("200 OK"), "{st_dl}");
+    let dl: serde_json::Value = serde_json::from_str(&body_dl).unwrap();
+    assert_eq!(dl["offset"].as_i64(), Some(5));
+    assert_eq!(dl["total_steps"].as_i64(), Some(12));
+    assert_eq!(dl["has_more"].as_bool(), Some(true));
+    let seqs: Vec<i64> = dl["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![6, 7, 8, 9]);
+    assert!(
+        !body_dl.contains(&secret),
+        "raw secret leaked in deep-linked session: {body_dl}"
+    );
+    assert!(body_dl.contains("[REDACTED:bearer]"));
+
+    // 6. Live SSE stream emits redacted snapshot JSON and closes cleanly with once=true
+    let (st_live, head_live, body_live) = http_get_headers(
+        addr,
+        "/api/live?once=true&session_id=ui-dl-sess&limit=5",
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_live.contains("200 OK"), "{st_live}");
+    assert!(
+        head_live.to_ascii_lowercase().contains("text/event-stream"),
+        "expected SSE content-type, got: {head_live}"
+    );
+    assert!(body_live.contains("event: snapshot"), "{body_live}");
+    assert!(!body_live.contains(&secret), "secret leaked in SSE: {body_live}");
+    let data_line = body_live
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .expect("SSE data line present");
+    let snap: serde_json::Value = serde_json::from_str(data_line).unwrap();
+    let latest_rowid = snap["latest_rowid"].as_i64().unwrap();
+    assert!(latest_rowid > 0);
+    assert_eq!(snap["reset"].as_bool(), Some(false));
+    let items = snap["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items.last().unwrap()["seq"].as_i64(), Some(12));
+    assert!(
+        items.iter().any(|i| i["seq"].as_i64() == Some(8)
+            && i["preview"]
+                .as_str()
+                .is_some_and(|p| p.contains("[REDACTED:bearer]"))),
+        "expected redacted step 8 preview in SSE snapshot: {items:?}"
+    );
+
+    // 7. Incremental cursor at latest_rowid yields no new items and reset=false
+    let (st_cur, _, body_cur) = http_get_headers(
+        addr,
+        &format!("/api/live?once=true&session_id=ui-dl-sess&since_rowid={latest_rowid}"),
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_cur.contains("200 OK"), "{st_cur}");
+    let cur_line = body_cur
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .unwrap();
+    let cur_snap: serde_json::Value = serde_json::from_str(cur_line).unwrap();
+    assert_eq!(cur_snap["reset"].as_bool(), Some(false));
+    assert!(cur_snap["items"].as_array().unwrap().is_empty());
+
+    // 8. Cursor at -1 returns from 0-indexed rowid=0 (step seq 1 included)
+    let (st_zero, _, body_zero) = http_get_headers(
+        addr,
+        "/api/live?once=true&session_id=ui-dl-sess&since_rowid=-1&limit=20",
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_zero.contains("200 OK"), "{st_zero}");
+    let zero_line = body_zero
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .unwrap();
+    let zero_snap: serde_json::Value = serde_json::from_str(zero_line).unwrap();
+    let zero_items = zero_snap["items"].as_array().unwrap();
+    assert_eq!(zero_items.len(), 12);
+    assert_eq!(zero_items[0]["rowid"].as_i64(), Some(0));
+    assert_eq!(zero_items[0]["seq"].as_i64(), Some(1));
+
+    // 9. Stale cursor above max_rowid triggers reset=true and fresh snapshot
+    let (st_rst, _, body_rst) = http_get_headers(
+        addr,
+        "/api/live?once=true&session_id=ui-dl-sess&since_rowid=99999&limit=5",
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_rst.contains("200 OK"), "{st_rst}");
+    let rst_line = body_rst
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .unwrap();
+    let rst_snap: serde_json::Value = serde_json::from_str(rst_line).unwrap();
+    assert_eq!(rst_snap["reset"].as_bool(), Some(true));
+    assert_eq!(rst_snap["items"].as_array().unwrap().len(), 5);
+
+    handle.abort();
+}

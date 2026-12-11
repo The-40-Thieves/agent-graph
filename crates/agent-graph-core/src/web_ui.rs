@@ -13,18 +13,24 @@ use anyhow::{Context, bail};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use duckdb::types::Value as DuckVal;
 use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -350,6 +356,7 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .route("/api/analytics", get(handle_analytics))
         .route("/api/files", get(handle_files))
         .route("/api/file-history", get(handle_file_history))
+        .route("/api/live", get(handle_live_sse))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_mw))
         .layer(middleware::from_fn(security_headers_mw))
         .with_state(state)
@@ -822,6 +829,7 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
 pub struct SessionDetailParams {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub around_seq: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1082,7 +1090,20 @@ pub fn query_session_detail(
     }
 
     let limit = q.limit.unwrap_or(400).clamp(1, MAX_STEP_LIMIT) as i64;
-    let offset = q.offset.unwrap_or(0) as i64;
+    let offset = if let Some(explicit_offset) = q.offset {
+        explicit_offset as i64
+    } else if let Some(around_seq) = q.around_seq {
+        let before_count: i64 = con
+            .query_row(
+                "SELECT COUNT(*)::BIGINT FROM steps WHERE session_id = ? AND seq < ?",
+                params![&sid, around_seq],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        before_count.saturating_sub(limit / 2)
+    } else {
+        0
+    };
     let total_steps: i64 = con
         .query_row(
             "SELECT COUNT(*)::BIGINT FROM steps WHERE session_id = ?",
@@ -1335,6 +1356,8 @@ pub struct FileGraphTouch {
     pub fidelity: String,
     pub ts: Option<String>,
     pub raw_tool: Option<String>,
+    pub step_id: Option<String>,
+    pub step_seq: Option<i64>,
     pub commit_sha: Option<String>,
     pub commit_status: Option<String>,
     pub commit_subject: Option<String>,
@@ -1423,10 +1446,12 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
     let src_col = if !v1 && has_prov { "coalesce(s.source_id, 'local')" } else { "'local'" };
     let sql = format!(
         "SELECT ft.session_id, s.title, ft.agent, {src_col}, ft.path, lower(ft.path_key), \
-                coalesce(ft.op, ''), {fid_col}, ft.ts::VARCHAR, tc.raw_tool \
+                coalesce(ft.op, ''), {fid_col}, ft.ts::VARCHAR, tc.raw_tool, \
+                ft.step_id, stp.seq::BIGINT \
          FROM file_touches ft \
          JOIN sessions s ON s.session_id = ft.session_id \
          LEFT JOIN tool_calls tc ON tc.call_id = ft.call_id \
+         LEFT JOIN steps stp ON stp.step_id = ft.step_id \
          WHERE lower(ft.path_key) = ? \
             OR ends_with(lower(ft.path_key), '/' || ?) \
             OR lower(ft.path) LIKE '%' || ? || '%' \
@@ -1448,6 +1473,8 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
         let fidelity: String = r.get(7)?;
         let ts: Option<String> = r.get(8)?;
         let raw_tool: Option<String> = r.get(9)?;
+        let step_id: Option<String> = r.get(10)?;
+        let step_seq: Option<i64> = r.get(11)?;
 
         let c_match = commit_map.get(&(sid.clone(), pk.clone()));
 
@@ -1461,6 +1488,8 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
             fidelity,
             ts,
             raw_tool: st.redact_opt(raw_tool),
+            step_id,
+            step_seq,
             commit_sha: c_match.map(|m| m.commit_sha.clone()),
             commit_status: c_match.map(|m| m.commit_status.clone()),
             commit_subject: c_match.map(|m| st.redact(&m.commit_subject)),
@@ -1474,4 +1503,279 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
         query: st.redact(&q.path),
         touches,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Handler: Read-Only Live Session Tail (SSE)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LiveStreamParams {
+    pub agent: Option<String>,
+    pub session_id: Option<String>,
+    pub limit: Option<usize>,
+    pub poll_ms: Option<u64>,
+    pub since_rowid: Option<i64>,
+    pub once: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveStepItem {
+    pub rowid: i64,
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub agent: String,
+    pub step_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub kind: String,
+    pub ts: Option<String>,
+    pub preview: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveSnapshotPayload {
+    pub latest_rowid: i64,
+    pub reset: bool,
+    pub items: Vec<LiveStepItem>,
+}
+
+fn truncate_live_preview(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+pub fn query_live_steps(
+    st: &UiState,
+    q: &LiveStreamParams,
+    since_rowid: Option<i64>,
+) -> anyhow::Result<LiveSnapshotPayload> {
+    let con = open_ro(&st.db_path)?;
+    let v1 = is_schema_v1(&st.db_path)?;
+    let has_cost = !v1 && has_step_cost(&con);
+    let max_rowid: i64 = con
+        .query_row(
+            "SELECT COALESCE(MAX(rowid), -1)::BIGINT FROM steps",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(-1);
+
+    // If DuckDB was rebuilt with fewer rows, fall back to a fresh snapshot cursor.
+    let effective_since = since_rowid.filter(|&rid| rid <= max_rowid);
+    let reset = since_rowid.is_some() && effective_since.is_none();
+
+    let mut wheres = Vec::new();
+    let mut bind_vals: Vec<DuckVal> = Vec::new();
+    if let Some(agent) = q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        wheres.push("s.agent = ?".to_string());
+        bind_vals.push(DuckVal::Text(agent.to_string()));
+    }
+    if let Some(sid) = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        wheres.push("stp.session_id = ?".to_string());
+        bind_vals.push(DuckVal::Text(sid.to_string()));
+    }
+    if let Some(rid) = effective_since {
+        wheres.push("stp.rowid > ?".to_string());
+        bind_vals.push(DuckVal::BigInt(rid));
+    }
+
+    let where_sql = if wheres.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", wheres.join(" AND "))
+    };
+    let tok_sql = if v1 {
+        "NULL::BIGINT, NULL::BIGINT"
+    } else {
+        "stp.input_tokens, stp.output_tokens"
+    };
+    let cost_sql = if has_cost {
+        "stp.cost_usd"
+    } else {
+        "NULL::DOUBLE"
+    };
+    let limit = q
+        .limit
+        .unwrap_or(if effective_since.is_some() { 50 } else { 40 })
+        .clamp(1, 200) as i64;
+    let order_sql = if effective_since.is_some() {
+        "ORDER BY stp.rowid ASC"
+    } else {
+        "ORDER BY coalesce(stp.ts, s.started_at) DESC NULLS LAST, stp.rowid DESC"
+    };
+    let sql = format!(
+        "SELECT stp.rowid::BIGINT, stp.session_id, s.title, s.agent, stp.step_id, \
+                stp.seq::BIGINT, coalesce(stp.role, ''), coalesce(stp.kind, ''), \
+                stp.ts::VARCHAR, coalesce(stp.text, ''), {tok_sql}, {cost_sql} \
+         FROM steps stp \
+         JOIN sessions s ON s.session_id = stp.session_id \
+         {where_sql} \
+         {order_sql} \
+         LIMIT ?"
+    );
+    bind_vals.push(DuckVal::BigInt(limit));
+
+    let mut stmt = con.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_vals.iter()))?;
+    let mut items = Vec::new();
+    let mut latest_rowid = effective_since.unwrap_or(max_rowid);
+
+    while let Some(r) = rows.next()? {
+        let rowid: i64 = r.get(0)?;
+        if rowid > latest_rowid {
+            latest_rowid = rowid;
+        }
+        let raw_text: String = r.get(9)?;
+        let redacted = st.redact(raw_text.trim());
+        let preview = truncate_live_preview(&redacted, 240);
+        items.push(LiveStepItem {
+            rowid,
+            session_id: r.get(1)?,
+            session_title: st.redact_opt(r.get(2)?),
+            agent: r.get(3)?,
+            step_id: r.get(4)?,
+            seq: r.get(5)?,
+            role: r.get(6)?,
+            kind: r.get(7)?,
+            ts: r.get(8)?,
+            preview,
+            input_tokens: r.get(10)?,
+            output_tokens: r.get(11)?,
+            cost_usd: r.get(12)?,
+        });
+    }
+
+    if effective_since.is_none() {
+        items.reverse();
+    }
+
+    Ok(LiveSnapshotPayload {
+        latest_rowid,
+        reset,
+        items,
+    })
+}
+
+struct ReceiverStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for ReceiverStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+async fn handle_live_sse(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<LiveStreamParams>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let poll_ms = q.poll_ms.unwrap_or(1500).clamp(250, 15_000);
+    let once = q.once.unwrap_or(false);
+    let initial_since = q.since_rowid;
+
+    tokio::spawn(async move {
+        let st_init = Arc::clone(&st);
+        let q_init = q.clone();
+        let initial =
+            tokio::task::spawn_blocking(move || query_live_steps(&st_init, &q_init, initial_since))
+                .await;
+
+        let mut cursor: Option<i64> = match initial {
+            Ok(Ok(snap)) => {
+                let next_cursor = snap.latest_rowid;
+                let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+                if tx
+                    .send(Ok(Event::default().event("snapshot").data(data)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                Some(next_cursor)
+            }
+            Ok(Err(err)) => {
+                let data = json!({ "error": format!("{err:#}") }).to_string();
+                let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
+                if once {
+                    return;
+                }
+                initial_since
+            }
+            Err(join_err) => {
+                let data = json!({ "error": format!("{join_err}") }).to_string();
+                let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
+                return;
+            }
+        };
+
+        if once {
+            return;
+        }
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            if tx.is_closed() {
+                break;
+            }
+            let st_poll = Arc::clone(&st);
+            let q_poll = q.clone();
+            let poll_cursor = cursor;
+            let poll_res = tokio::task::spawn_blocking(move || {
+                query_live_steps(&st_poll, &q_poll, poll_cursor)
+            })
+            .await;
+
+            match poll_res {
+                Ok(Ok(delta)) => {
+                    let is_snapshot = cursor.is_none() || delta.reset;
+                    if is_snapshot || Some(delta.latest_rowid) != cursor || !delta.items.is_empty() {
+                        cursor = Some(delta.latest_rowid);
+                        let event_name = if is_snapshot { "snapshot" } else { "steps" };
+                        let data =
+                            serde_json::to_string(&delta).unwrap_or_else(|_| "{}".to_string());
+                        if tx
+                            .send(Ok(Event::default().event(event_name).data(data)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    let data = json!({ "error": format!("{err:#}") }).to_string();
+                    if tx
+                        .send(Ok(Event::default().event("error").data(data)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(join_err) => {
+                    let data = json!({ "error": format!("{join_err}") }).to_string();
+                    let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream { rx }).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }

@@ -69,6 +69,7 @@ dependencies = [
  "duckdb",
  "ed25519-dalek",
  "fancy-regex",
+ "futures-core",
  "getrandom 0.4.4",
  "globset",
  "pbkdf2",
