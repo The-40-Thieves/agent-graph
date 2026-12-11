@@ -153,3 +153,54 @@ fn redaction_mode_rebuild_preserves_excluded_agent_archived_rows_without_history
         .unwrap();
     assert_eq!(cx_sessions.len(), 1);
 }
+
+#[test]
+fn verify_pr_writes_report_file_when_out_given() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let report_path = tmp.path().join("reports").join("verify.json");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "dev@example.com"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        assert!(st.success());
+    }
+    std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap();
+    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "base"]).status().unwrap();
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git").arg("-C").arg(&repo_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+
+    std::fs::write(repo_dir.join("a.txt"), "base\nnext\n").unwrap();
+    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap();
+    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "next"]).status().unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = Command::new(bin)
+        .args([
+            "verify-pr",
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--base",
+            &base_sha,
+            "--head",
+            "HEAD",
+            "--out",
+            &report_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "verify-pr failed: {}", String::from_utf8_lossy(&out.stderr));
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(written["passed"], serde_json::json!(true));
+    assert_eq!(written["total_commits"], serde_json::json!(1));
+}
