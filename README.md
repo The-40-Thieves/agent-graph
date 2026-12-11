@@ -485,10 +485,16 @@ agent-graph digest --days 7 --out-file digest.md  # generate vault-ready Markdow
 ```powershell
 agent-graph anchor --repo . --write-notes         # link sessions <-> commits, compute agent/human line attribution, union-merge git notes
 agent-graph commits --repo . --diffs              # inspect commits, files changed, attribution & redacted diff previews
+agent-graph git-hooks install --repo . --sign     # install fail-open post-commit + post-rewrite hooks and Ed25519 key
+agent-graph git-hooks pubkey                      # print local Ed25519 public key for CI / branch protection
+agent-graph git-hooks uninstall --repo .          # remove only agent-graph sentinel hook blocks
+agent-graph blame src/main.rs --lines 1:80        # AI + human line-level blame with model, session_id & signature status
+agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/billing/**" --strict
 ```
 
 - **Session ↔ commit links**: matches commits within the session window that modified overlapping files into DuckDB `commit_links` & `commit_file_links`, optionally storing union-merged JSON links under `refs/notes/agent-graph` (zero extra branch commits).
-- **Agent vs human attribution**: compares commit diff additions against agent edit/patch payloads in session history to compute `agent_lines`, `human_lines`, and `attribution_ratio`.
+- **Live hooks & rewrite carryover**: `git-hooks install [--sign]` wires fail-open `post-commit` and `post-rewrite` hooks that attribute line spans as code lands and carry/remap attribution + Ed25519 provenance signatures across `git commit --amend`, `git rebase`, and squashes.
+- **Agent vs human attribution & CI gates**: compares commit diff additions against agent edit/patch payloads to compute `agent_lines`, `human_lines`, `attribution_ratio`, per-line `blame`, and `verify-pr` policy checks (exit code `2` on invalid/replayed/unsigned protected paths).
 - **Commit-backed trust tiers**: `file_history`, `list_sessions`, `get_session`, `pack`, and `search` surface linked commit provenance and upgrade trust tiers (`landed` → `trusted`, `reverted` → `failed`).
 
 ## Session Operations (`THE-1834`)
