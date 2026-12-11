@@ -314,6 +314,33 @@ fn make_hook_executable(path: &Path) {
     }
 }
 
+fn absolutize_hook_path_str(cwd: &Path, path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut comps: Vec<std::path::Component<'_>> = Vec::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(comps.last(), Some(std::path::Component::Normal(_))) {
+                    comps.pop();
+                } else {
+                    comps.push(c);
+                }
+            }
+            _ => comps.push(c),
+        }
+    }
+    let clean: PathBuf = comps.iter().collect();
+    let s = clean.display().to_string();
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .replace('\\', "/")
+}
+
 /// Install fail-open `post-commit` and `post-rewrite` hook blocks into `repo`.
 pub fn install_git_hooks(
     repo: &Path,
@@ -323,17 +350,24 @@ pub fn install_git_hooks(
 ) -> anyhow::Result<GitHookInstallReport> {
     let (top, hooks_dir) = resolve_repo_and_hooks_dir(repo)?;
     fs::create_dir_all(&hooks_dir)?;
+    let cwd = std::env::current_dir().context("resolving current working directory")?;
     let resolved_bin = match bin_path {
-        Some(p) => p.to_path_buf(),
+        Some(p) => PathBuf::from(absolutize_hook_path_str(&cwd, p)),
         None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-graph")),
     };
-    let bin_str = resolved_bin.display().to_string().replace('\\', "/");
-    let out_flag = out_dir
+    let bin_str = resolved_bin.display().to_string();
+    let bin_str = bin_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&bin_str)
+        .replace('\\', "/");
+    let resolved_out_dir = out_dir.map(|d| PathBuf::from(absolutize_hook_path_str(&cwd, d)));
+    let out_flag = resolved_out_dir
+        .as_ref()
         .map(|d| format!(" --out {}", shell_quote_single(&d.display().to_string().replace('\\', "/"))))
         .unwrap_or_default();
     let sign_flag = if sign { " --sign" } else { "" };
 
-    if sign && let Some(dir) = out_dir {
+    if sign && let Some(ref dir) = resolved_out_dir {
         let _ = load_or_create_signing_key(dir)?;
     }
 
@@ -422,6 +456,74 @@ struct AddedDiffLine {
     content: String,
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let s = raw.trim();
+    if !(s.len() >= 2 && s.starts_with('"') && s.ends_with('"')) {
+        return s.to_string();
+    }
+    let bytes = &s.as_bytes()[1..s.len() - 1];
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'\\' | b'"' => {
+                    out.push(next);
+                    i += 2;
+                }
+                b'0'..=b'3'
+                    if i + 3 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 2])
+                        && (b'0'..=b'7').contains(&bytes[i + 3]) =>
+                {
+                    let val = ((next - b'0') << 6)
+                        | ((bytes[i + 2] - b'0') << 3)
+                        | (bytes[i + 3] - b'0');
+                    out.push(val);
+                    i += 4;
+                }
+                _ => {
+                    out.push(next);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_unified_zero_diff(raw: &str) -> BTreeMap<String, Vec<AddedDiffLine>> {
     let mut by_file: BTreeMap<String, Vec<AddedDiffLine>> = BTreeMap::new();
     let mut cur_file: Option<String> = None;
@@ -439,11 +541,12 @@ fn parse_unified_zero_diff(raw: &str) -> BTreeMap<String, Vec<AddedDiffLine>> {
             continue;
         }
         if !in_hunk && let Some(rest) = raw_line.strip_prefix("+++ ") {
-            let trimmed = rest.trim();
+            let trimmed = unquote_git_path(rest);
             if trimmed == "/dev/null" {
                 cur_file = None;
             } else {
-                let rel = trimmed.strip_prefix("b/").unwrap_or(trimmed).replace('\\', "/");
+                let norm = trimmed.replace('\\', "/");
+                let rel = norm.strip_prefix("b/").unwrap_or(&norm).to_string();
                 cur_file = Some(rel);
             }
             next_new_line = 0;
@@ -660,7 +763,15 @@ pub fn handle_post_commit(
 
     let diff_raw = run_git(
         &top,
-        &["show", "--unified=0", "--no-color", "--format=", &commit_sha],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--unified=0",
+            "--no-color",
+            "--format=",
+            &commit_sha,
+        ],
     )?
     .unwrap_or_default();
     let added_by_file = parse_unified_zero_diff(&diff_raw);
@@ -928,7 +1039,15 @@ pub fn handle_post_rewrite(
         // Remap carried ranges against new_sha's unified diff lines where available (especially squash/rebase).
         let new_diff_raw = run_git(
             &top,
-            &["show", "--unified=0", "--no-color", "--format=", new_sha],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "show",
+                "--unified=0",
+                "--no-color",
+                "--format=",
+                new_sha,
+            ],
         )?
         .unwrap_or_default();
         let new_added = parse_unified_zero_diff(&new_diff_raw);
@@ -1015,7 +1134,15 @@ fn collect_content_attribution(
     for (old_sha, old_ranges) in old_commit_ranges {
         let Some(diff) = run_git(
             repo,
-            &["show", "--unified=0", "--no-color", "--format=", old_sha],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "show",
+                "--unified=0",
+                "--no-color",
+                "--format=",
+                old_sha,
+            ],
         )?
         else {
             continue;
@@ -1095,7 +1222,12 @@ pub fn blame_file(
         .context("directory is not inside a git repository")?;
     let rel_norm = file.trim().replace('\\', "/");
 
-    let mut args = vec!["blame".to_string(), "--line-porcelain".to_string()];
+    let mut args = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "blame".to_string(),
+        "--line-porcelain".to_string(),
+    ];
     if let (Some(s), Some(e)) = (start_line, end_line) {
         args.push("-L".to_string());
         args.push(format!("{s},{e}"));
@@ -1233,7 +1365,7 @@ pub fn blame_file(
         if let Some(rest) = line.strip_prefix("author ") {
             cur_author = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("filename ") {
-            cur_orig_file = rest.trim().replace('\\', "/");
+            cur_orig_file = unquote_git_path(rest).replace('\\', "/");
         } else if line.len() >= 40 && line.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit()) {
             let mut parts = line.split_whitespace();
             if let Some(sha) = parts.next() {
@@ -1370,13 +1502,17 @@ pub fn verify_pr_range(
     let mut violations = Vec::new();
 
     for line in log_raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let rec = line.trim_end_matches('\r');
+        if rec.trim().is_empty() {
             continue;
         }
-        let Some((sha, subj)) = trimmed.split_once('\t') else {
-            continue;
+        let (sha, subj) = match rec.split_once('\t') {
+            Some((s, subj)) => (s.trim(), subj.trim()),
+            None => (rec.trim(), ""),
         };
+        if sha.is_empty() {
+            continue;
+        }
         let files = commit_changed_files_nul(&top, sha)?;
 
         let protected_hit: Vec<String> = match &protected_set {
@@ -1494,4 +1630,27 @@ pub fn verify_pr_range(
         policy_violations: violations,
         commits,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unified_zero_diff;
+
+    #[test]
+    fn parse_unified_zero_diff_decodes_c_quoted_utf8_headers() {
+        let diff = concat!(
+            "diff --git \"a/src/billing/caf\\303\\251.rs\" \"b/src/billing/caf\\303\\251.rs\"\n",
+            "--- \"a/src/billing/caf\\303\\251.rs\"\n",
+            "+++ \"b/src/billing/caf\\303\\251.rs\"\n",
+            "@@ -1,0 +2,1 @@\n",
+            "+pub fn espresso() -> i32 { 42 }\n",
+        );
+        let parsed = parse_unified_zero_diff(diff);
+        let lines = parsed
+            .get("src/billing/café.rs")
+            .expect("decoded UTF-8 key present");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].new_line, 2);
+        assert_eq!(lines[0].content, "pub fn espresso() -> i32 { 42 }");
+    }
 }

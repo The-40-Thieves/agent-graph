@@ -853,3 +853,118 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
                 && c.protected_files_hit.iter().any(|p| p == "src/billing/root_only.rs"))
     );
 }
+
+#[test]
+fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(repo_dir.join("src/billing")).unwrap();
+
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "dev@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Dev"]);
+
+    // Baseline commit
+    std::fs::write(repo_dir.join("src/billing/café.rs"), "// init\n").unwrap();
+    git(&repo_dir, &["add", "src/billing/café.rs"]);
+    let base_sha = commit_with_message(&repo_dir, "chore: init");
+
+    // 1. Relative out_dir passed to install_git_hooks is absolutized inside the hook script
+    install_git_hooks(&repo_dir, Some(Path::new("rel-store")), None, false).unwrap();
+    let hooks_dir_raw = Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
+    let hooks_abs = if hooks_dir_raw.is_absolute() {
+        hooks_dir_raw
+    } else {
+        repo_dir.join(hooks_dir_raw)
+    };
+    let post_commit_script = std::fs::read_to_string(hooks_abs.join("post-commit")).unwrap();
+    assert!(
+        !post_commit_script.contains("--out 'rel-store'"),
+        "relative --out leaked into hook script: {post_commit_script}"
+    );
+    assert!(
+        post_commit_script.contains("/rel-store'"),
+        "expected resolved absolute out_dir ending in /rel-store: {post_commit_script}"
+    );
+
+    // 2. Agent session edits UTF-8 path (src/billing/café.rs) with default quotePath=true on git!
+    let utf8_agent_line = "pub fn latte() -> i32 { 77 }";
+    std::fs::write(
+        repo_dir.join("src/billing/café.rs"),
+        format!("// init\n{utf8_agent_line}\n"),
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/café.rs"]);
+    let utf8_sha = commit_with_message(&repo_dir, "feat: add latte");
+    let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
+    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let dt_utf8 = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &utf8_sha]))
+        .unwrap()
+        .naive_utc();
+    let db_path = out_dir.join("agentgraph.duckdb");
+    seed_session_for_edit(
+        &db_path,
+        &repo_str,
+        "sess-utf8",
+        "src/billing/café.rs",
+        "Add latte function",
+        utf8_agent_line,
+        dt_utf8,
+    );
+    let post_rep = handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&utf8_sha), true).unwrap();
+    assert_eq!(post_rep.agent_lines, 1);
+
+    let signer = load_or_create_signing_key(&out_dir).unwrap();
+    let blame_utf8 = blame_file(
+        &repo_dir,
+        "src/billing/café.rs",
+        None,
+        None,
+        None,
+        std::slice::from_ref(&signer.public_key_b64()),
+    )
+    .unwrap();
+    assert_eq!(blame_utf8.lines[1].author_kind, "agent");
+    assert_eq!(blame_utf8.lines[1].signature_status, NoteSignatureStatus::Verified);
+
+    // 3. Unsigned commit with an EMPTY commit message cannot bypass verify_pr_range
+    std::fs::write(
+        repo_dir.join("src/billing/empty_msg.rs"),
+        "pub fn bypass() -> i32 { 0 }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/empty_msg.rs"]);
+    let empty_msg_status = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["commit", "--allow-empty-message", "-m", ""])
+        .status()
+        .unwrap();
+    assert!(empty_msg_status.success());
+    let empty_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let verify_empty = verify_pr_range(
+        &repo_dir,
+        &utf8_sha,
+        &empty_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: vec![signer.public_key_b64()],
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: true,
+        },
+    )
+    .unwrap();
+    assert!(!verify_empty.passed);
+    assert_eq!(verify_empty.total_commits, 1);
+    assert_eq!(verify_empty.unsigned_commits, 1);
+    assert_eq!(verify_empty.commits[0].commit_sha, empty_sha);
+    assert!(
+        verify_empty.commits[0]
+            .protected_files_hit
+            .iter()
+            .any(|p| p == "src/billing/empty_msg.rs")
+    );
+    let _ = base_sha;
+}
