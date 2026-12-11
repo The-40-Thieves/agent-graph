@@ -501,6 +501,7 @@ agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/
 
 ```powershell
 agent-graph resume --session-id <ID> [--dry-run]                       # claude --resume, codex resume, grok --resume, agy --conversation
+agent-graph transfer --session-id <ID> --to codex --mode packet --dry-run  # structured handoff v2 Markdown + .packet.json
 agent-graph transfer --session-id <ID> --to codex --mode strict --dry-run
 agent-graph export --session-id <ID> --format html [--password <PWD>]  # redacted Markdown or self-contained HTML (+ optional AES-256-GCM)
 agent-graph export --decrypt <FILE> --password <PWD>
@@ -508,6 +509,9 @@ agent-graph bookmark add --session-id <ID> --seq 12 --note "fix root cause" --ta
 agent-graph tag --session-id <ID> --add release --project /path/to/repo # stored in annotations.json; survives full DuckDB rebuilds
 agent-graph expand --session-id <ID> --seq 12 --before 5 --after 5
 ```
+
+- **Structured Handoff Packets v2 (`transfer --mode packet`)**: emits an `agent-graph.handoff-packet.v2` Markdown + `.packet.json` summary containing redacted `objective`, `current_state`, deduplicated `files_touched`, `failed_tools_and_open_issues`, bookmarks, verified project lessons, and trailing turns.
+- **Contention-Free Windows DuckDB Swaps & Embedder Batching**: incremental/full DB refreshes fall back cleanly to copy-on-write shadow staging when concurrent readers hold file locks while readers retry transiently; `LocalHttpEmbedder` supports batched chunking, transient `429/5xx` retries, out-of-order OpenAI `index` sorting, and embedder model/dimension telemetry (`embedder_dim`, `embeddings_reused`, `embeddings_computed`, `embedder_model_changed`).
 
 ## Local Read-Only Web UI (`THE-1838`)
 

@@ -10,7 +10,202 @@ use duckdb::types::{TimeUnit, Value as DuckValue};
 use duckdb::{AccessMode, Config, Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DbWriterLockGuard(PathBuf);
+
+impl DbWriterLockGuard {
+    fn acquire(db_path: &Path) -> anyhow::Result<Self> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let fname = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("agentgraph.duckdb");
+        let lock_path = parent.join(format!(".{fname}.writer.lock"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut lf) => {
+                    let _ = writeln!(lf, "pid={}", std::process::id());
+                    return Ok(Self(lock_path));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(120)
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out waiting for exclusive DuckDB writer lock at {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("acquiring DuckDB writer lock {}", lock_path.display())));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DbWriterLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn next_staging_seq() -> u64 {
+    STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn is_transient_db_lock_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("being used by another process")
+        || low.contains("access is denied")
+        || low.contains("os error 32")
+        || low.contains("os error 5")
+        || low.contains("os error 33")
+        || low.contains("could not set lock")
+        || low.contains("cannot open file")
+        || low.contains("database is locked")
+        || low.contains("permissiondenied")
+        || low.contains("sharing violation")
+}
+
+/// Open `db_path` in read-only mode with bounded retry/backoff across concurrent Windows swaps.
+pub fn open_duckdb_readonly_resilient(db_path: &Path) -> anyhow::Result<Connection> {
+    const BACKOFFS_MS: [u64; 8] = [15, 30, 60, 100, 150, 200, 250, 250];
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
+        let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+        match Connection::open_with_flags(db_path, cfg) {
+            Ok(con) => return Ok(con),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let transient = is_transient_db_lock_error(&msg);
+                last_err = Some(anyhow::Error::new(err).context(format!(
+                    "opening {} read-only",
+                    db_path.display()
+                )));
+                if !transient || idx + 1 >= BACKOFFS_MS.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(*delay));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed opening {}", db_path.display())))
+}
+
+fn replace_db_file_resilient(staging_path: &Path, db_path: &Path) -> anyhow::Result<()> {
+    let st_wal = wal_path(staging_path);
+    if st_wal.exists() {
+        let _ = std::fs::remove_file(&st_wal);
+    }
+
+    #[cfg(unix)]
+    {
+        let dst_wal = wal_path(db_path);
+        if dst_wal.exists() {
+            let _ = std::fs::remove_file(&dst_wal);
+        }
+        std::fs::rename(staging_path, db_path).with_context(|| {
+            format!(
+                "atomically replacing {} with {}",
+                db_path.display(),
+                staging_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        const BACKOFFS_MS: [u64; 10] = [20, 40, 60, 100, 140, 180, 220, 250, 250, 250];
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let backup_path = parent.join(format!(
+            ".agentgraph.bak-{}-{}.duckdb",
+            std::process::id(),
+            next_staging_seq()
+        ));
+
+        for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
+            let had_dst = db_path.exists();
+            if had_dst {
+                if backup_path.exists() {
+                    let _ = std::fs::remove_file(&backup_path);
+                }
+                if let Err(err) = std::fs::rename(db_path, &backup_path) {
+                    let msg = err.to_string();
+                    if is_transient_db_lock_error(&msg) && idx + 1 < BACKOFFS_MS.len() {
+                        std::thread::sleep(Duration::from_millis(*delay));
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "moving existing {} to backup before swap",
+                        db_path.display()
+                    )));
+                }
+            }
+
+            let dst_wal = wal_path(db_path);
+            if dst_wal.exists() {
+                let _ = std::fs::remove_file(&dst_wal);
+            }
+
+            match std::fs::rename(staging_path, db_path) {
+                Ok(()) => {
+                    if had_dst && backup_path.exists() {
+                        let _ = std::fs::remove_file(&backup_path);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if had_dst && backup_path.exists() {
+                        let _ = std::fs::rename(&backup_path, db_path);
+                    }
+                    let msg = err.to_string();
+                    if is_transient_db_lock_error(&msg) && idx + 1 < BACKOFFS_MS.len() {
+                        std::thread::sleep(Duration::from_millis(*delay));
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "renaming staging {} to {}",
+                        staging_path.display(),
+                        db_path.display()
+                    )));
+                }
+            }
+        }
+        anyhow::bail!(
+            "exhausted retries swapping staging DB into {}",
+            db_path.display()
+        )
+    }
+}
 
 pub const TABLES: [&str; 4] = ["sessions", "steps", "tool_calls", "file_touches"];
 
@@ -691,17 +886,23 @@ pub struct FullStreamLoader {
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
     finished: bool,
+    _writer_lock: Option<DbWriterLockGuard>,
 }
 
 impl FullStreamLoader {
     /// Open a temporary staging database next to `db_path` and begin a transaction.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
+        let writer_lock = DbWriterLockGuard::acquire(db_path)?;
         let parent = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
-        let staging_path = parent.join(format!(".agentgraph.staging-{}.duckdb", std::process::id()));
+        let staging_path = parent.join(format!(
+            ".agentgraph.staging-{}-{}.duckdb",
+            std::process::id(),
+            next_staging_seq()
+        ));
         if staging_path.exists() {
             let _ = std::fs::remove_file(&staging_path);
         }
@@ -722,6 +923,7 @@ impl FullStreamLoader {
             pricing_catalog,
             extra_models: HashMap::new(),
             finished: false,
+            _writer_lock: Some(writer_lock),
         })
     }
 
@@ -767,18 +969,7 @@ impl FullStreamLoader {
         let counts = query_counts(&con)?;
         drop(con);
 
-        if self.db_path.exists() {
-            std::fs::remove_file(&self.db_path)?;
-        }
-        let dst_wal = wal_path(&self.db_path);
-        if dst_wal.exists() {
-            let _ = std::fs::remove_file(&dst_wal);
-        }
-        let st_wal = wal_path(&self.staging_path);
-        if st_wal.exists() {
-            let _ = std::fs::remove_file(&st_wal);
-        }
-        std::fs::rename(&self.staging_path, &self.db_path)?;
+        replace_db_file_resilient(&self.staging_path, &self.db_path)?;
         self.finished = true;
         Ok(counts)
     }
@@ -794,20 +985,80 @@ impl Drop for FullStreamLoader {
     }
 }
 
-/// Streaming transactional incremental loader operating directly on `db_path`.
+/// Streaming transactional incremental loader with contention-free Windows staging swap fallback.
 pub struct IncrementalStreamLoader {
+    db_path: PathBuf,
+    staging_path: Option<PathBuf>,
     con: Option<Connection>,
     schema_v1: bool,
     has_provenance: bool,
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
     finished: bool,
+    _writer_lock: Option<DbWriterLockGuard>,
 }
 
 impl IncrementalStreamLoader {
-    /// Open `db_path` and begin a single transaction across all incremental batches.
+    /// Open `db_path` (or stage via a shadow copy ONLY when exclusively read-only readers hold
+    /// file locks, never bypassing active RW writers) and begin a single incremental transaction.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
-        let con = Connection::open(db_path)?;
+        let writer_lock = DbWriterLockGuard::acquire(db_path)?;
+        let (con, staging_path) = match Connection::open(db_path) {
+            Ok(c) => (c, None),
+            Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
+                // Verify whether another writer holds db_path RW vs only ReadOnly readers.
+                // DuckDB permits concurrent ReadOnly opens alongside ReadOnly holders, whereas
+                // opening ReadOnly fails if an uncoordinated external RW writer is open.
+                let ro_cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+                match Connection::open_with_flags(db_path, ro_cfg) {
+                    Ok(ro_probe) => {
+                        drop(ro_probe);
+                    }
+                    Err(ro_err) => {
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "refusing incremental shadow staging because {} has an active writer lock ({})",
+                            db_path.display(),
+                            ro_err
+                        )));
+                    }
+                }
+                let parent = db_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let st_path = parent.join(format!(
+                    ".agentgraph.inc-staging-{}-{}.duckdb",
+                    std::process::id(),
+                    next_staging_seq()
+                ));
+                if st_path.exists() {
+                    let _ = std::fs::remove_file(&st_path);
+                }
+                let st_wal = wal_path(&st_path);
+                if st_wal.exists() {
+                    let _ = std::fs::remove_file(&st_wal);
+                }
+                std::fs::copy(db_path, &st_path).with_context(|| {
+                    format!(
+                        "copying read-locked {} to incremental staging {}",
+                        db_path.display(),
+                        st_path.display()
+                    )
+                })?;
+                let src_wal = wal_path(db_path);
+                if src_wal.is_file() {
+                    let _ = std::fs::copy(&src_wal, &st_wal);
+                }
+                let st_con = Connection::open(&st_path).with_context(|| {
+                    format!("opening incremental staging copy {}", st_path.display())
+                })?;
+                (st_con, Some(st_path))
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("opening {} for incremental refresh", db_path.display())));
+            }
+        };
         let has_provenance = if schema_v1 {
             false
         } else {
@@ -828,12 +1079,15 @@ impl IncrementalStreamLoader {
         con.execute_batch("BEGIN TRANSACTION")?;
         let pricing_catalog = PricingCatalog::load_for_out_dir(db_path.parent());
         Ok(Self {
+            db_path: db_path.to_path_buf(),
+            staging_path,
             con: Some(con),
             schema_v1,
             has_provenance,
             pricing_catalog,
             extra_models,
             finished: false,
+            _writer_lock: Some(writer_lock),
         })
     }
 
@@ -877,7 +1131,7 @@ impl IncrementalStreamLoader {
         Ok(())
     }
 
-    /// Apply pruned-session flags, verify unique keys, and commit the transaction.
+    /// Apply pruned-session flags, verify unique keys, commit, and swap staged incremental updates.
     pub fn finish(
         mut self,
         newly_pruned_sessions: &[String],
@@ -893,6 +1147,11 @@ impl IncrementalStreamLoader {
         assert_unique_keys(&con)?;
         con.execute_batch("COMMIT")?;
         let counts = query_counts(&con)?;
+        drop(con);
+
+        if let Some(ref st_path) = self.staging_path {
+            replace_db_file_resilient(st_path, &self.db_path)?;
+        }
         self.finished = true;
         Ok(counts)
     }
@@ -900,10 +1159,15 @@ impl IncrementalStreamLoader {
 
 impl Drop for IncrementalStreamLoader {
     fn drop(&mut self) {
-        if !self.finished
-            && let Some(con) = self.con.take()
-        {
-            let _ = con.execute_batch("ROLLBACK");
+        if !self.finished {
+            if let Some(con) = self.con.take() {
+                let _ = con.execute_batch("ROLLBACK");
+                drop(con);
+            }
+            if let Some(ref st_path) = self.staging_path {
+                let _ = std::fs::remove_file(st_path);
+                let _ = std::fs::remove_file(wal_path(st_path));
+            }
         }
     }
 }

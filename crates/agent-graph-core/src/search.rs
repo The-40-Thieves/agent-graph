@@ -5,11 +5,13 @@
 use crate::host::{Embedder, NoopEmbedder};
 use crate::manifest::stat_entry;
 use crate::paths::{normalize_path, path_key};
-use crate::store::{has_provenance_columns, is_schema_v1, load_full, read_counts};
+use crate::store::{
+    has_provenance_columns, is_schema_v1, load_full, open_duckdb_readonly_resilient, read_counts,
+};
 use crate::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use anyhow::{Context, bail};
 use chrono::{NaiveDate, NaiveDateTime, Utc};
-use duckdb::{AccessMode, Config as DuckConfig, Connection as DuckConnection};
+use duckdb::Connection as DuckConnection;
 use regex::Regex;
 use rusqlite::{Connection as SqlConnection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
@@ -212,6 +214,16 @@ pub struct IndexStats {
     pub embedder_model: String,
     pub rebuilt: bool,
     pub duration_ms: u128,
+    #[serde(default)]
+    pub embedder_dim: usize,
+    #[serde(default)]
+    pub embeddings_reused: usize,
+    #[serde(default)]
+    pub embeddings_computed: usize,
+    #[serde(default)]
+    pub embedder_model_changed: bool,
+    #[serde(default)]
+    pub embed_batches_failed: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -498,11 +510,7 @@ fn counts_signature(db_path: &Path) -> anyhow::Result<String> {
 }
 
 fn open_duckdb_ro(db_path: &Path) -> anyhow::Result<DuckConnection> {
-    let cfg = DuckConfig::default()
-        .access_mode(AccessMode::ReadOnly)
-        .context("configuring read-only DuckDB")?;
-    DuckConnection::open_with_flags(db_path, cfg)
-        .with_context(|| format!("opening DuckDB read-only at {}", db_path.display()))
+    open_duckdb_readonly_resilient(db_path)
 }
 
 type CachedEmbeddings = HashMap<(String, String), (usize, Vec<u8>)>;
@@ -547,6 +555,19 @@ fn load_cached_embeddings(index_path: &Path) -> (CachedEmbeddings, Option<(Strin
     (cached, prior)
 }
 
+struct PopulateCounts {
+    docs: usize,
+    sessions: usize,
+    file_links: usize,
+    embedded_docs: usize,
+    embedder_model: String,
+    embedder_dim: usize,
+    embeddings_reused: usize,
+    embeddings_computed: usize,
+    embedder_model_changed: bool,
+    embed_batches_failed: usize,
+}
+
 fn populate_index_connection(
     db_path: &Path,
     sql_con: &mut SqlConnection,
@@ -554,7 +575,7 @@ fn populate_index_connection(
     prior_embed: Option<&(String, usize)>,
     embedder: Option<&dyn Embedder>,
     custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
-) -> anyhow::Result<(usize, usize, usize, usize, String)> {
+) -> anyhow::Result<PopulateCounts> {
     create_index_schema(sql_con)?;
 
     let (db_size, db_mtime_ns) = stat_entry(db_path).unwrap_or((0, 0));
@@ -634,6 +655,14 @@ fn populate_index_connection(
 
     let tx = sql_con.transaction()?;
     let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) = (0usize, 0usize, 0usize, 0usize);
+    let mut n_reused = 0usize;
+    let mut n_computed = 0usize;
+    let mut final_dim = embed_dim;
+    let embedder_model_changed = matches!(
+        (prior_embed, active_embedder),
+        (Some((prev_m, _)), Some(emb))
+            if !prev_m.is_empty() && prev_m != "none" && prev_m != "noop" && prev_m != emb.model_id()
+    );
 
     // 2. Sessions table
     {
@@ -804,7 +833,13 @@ fn populate_index_connection(
             ])?;
 
             if let Some(emb) = active_embedder {
-                if let Some((cdim, cvec)) = cached_embs.get(&(emb.model_id().to_string(), content_hash.clone())) {
+                if let Some((cdim, cvec)) = cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
+                    && *cdim > 0
+                    && cvec.len() == cdim * 4
+                {
+                    if final_dim == 0 {
+                        final_dim = *cdim;
+                    }
                     ins_emb.execute(params![
                         doc_id,
                         emb.model_id(),
@@ -813,12 +848,18 @@ fn populate_index_connection(
                         cvec
                     ])?;
                     n_embedded += 1;
+                    n_reused += 1;
                 } else if !embed_input.trim().is_empty() {
                     pending_embed.push((doc_id, content_hash, embed_input));
                 }
             } else if let Some(ref pmodel) = preserve_model
                 && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
+                && *cdim > 0
+                && cvec.len() == cdim * 4
             {
+                if final_dim == 0 {
+                    final_dim = *cdim;
+                }
                 ins_emb.execute(params![
                     doc_id,
                     pmodel,
@@ -827,6 +868,7 @@ fn populate_index_connection(
                     cvec
                 ])?;
                 n_embedded += 1;
+                n_reused += 1;
             }
         }
 
@@ -868,7 +910,12 @@ fn populate_index_connection(
             if let Some(emb) = active_embedder {
                 if let Some((cdim, cvec)) =
                     cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
+                    && *cdim > 0
+                    && cvec.len() == cdim * 4
                 {
+                    if final_dim == 0 {
+                        final_dim = *cdim;
+                    }
                     ins_emb.execute(params![
                         doc_id,
                         emb.model_id(),
@@ -877,13 +924,19 @@ fn populate_index_connection(
                         cvec
                     ])?;
                     n_embedded += 1;
+                    n_reused += 1;
                 } else if !embed_input.trim().is_empty() {
                     pending_embed.push((doc_id, content_hash, embed_input));
                 }
             } else if let Some(ref pmodel) = preserve_model
                 && let Some((cdim, cvec)) =
                     cached_embs.get(&(pmodel.clone(), content_hash.clone()))
+                && *cdim > 0
+                && cvec.len() == cdim * 4
             {
+                if final_dim == 0 {
+                    final_dim = *cdim;
+                }
                 ins_emb.execute(params![
                     doc_id,
                     pmodel,
@@ -892,43 +945,57 @@ fn populate_index_connection(
                     cvec
                 ])?;
                 n_embedded += 1;
+                n_reused += 1;
             }
         }
     }
 
-    // 5. Compute any missing embeddings (fail-open if embedder errors mid-batch)
-    let mut final_dim = embed_dim;
+    // 5. Compute any missing embeddings (chunked with bounded consecutive failure tolerance)
+    let mut embed_batches_failed = 0usize;
+    let mut consecutive_failures = 0usize;
     if let Some(emb) = active_embedder
         && !pending_embed.is_empty()
     {
         let mut ins_emb = tx.prepare(
             "INSERT OR REPLACE INTO doc_embeddings (doc_id, model, dim, content_hash, vec) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for chunk in pending_embed.chunks(64) {
+        for chunk in pending_embed.chunks(32) {
             let texts: Vec<&str> = chunk.iter().map(|(_, _, t)| t.as_str()).collect();
             match emb.embed_batch(&texts) {
                 Ok(vecs) if vecs.len() == chunk.len() => {
+                    consecutive_failures = 0;
                     for ((doc_id, chash, _), raw_v) in chunk.iter().zip(vecs) {
+                        if raw_v.is_empty() || raw_v.iter().any(|x| !x.is_finite()) {
+                            continue;
+                        }
                         let norm_v = l2_normalize(&raw_v);
-                        if final_dim == 0 && !norm_v.is_empty() {
+                        if norm_v.is_empty() || norm_v.iter().any(|x| !x.is_finite()) {
+                            continue;
+                        }
+                        if final_dim == 0 {
                             final_dim = norm_v.len();
+                        } else if norm_v.len() != final_dim {
+                            continue;
                         }
-                        if !norm_v.is_empty() {
-                            let blob = encode_f32_le(&norm_v);
-                            ins_emb.execute(params![
-                                doc_id,
-                                emb.model_id(),
-                                i64::try_from(norm_v.len()).unwrap_or(0),
-                                chash,
-                                blob,
-                            ])?;
-                            n_embedded += 1;
-                        }
+                        let blob = encode_f32_le(&norm_v);
+                        ins_emb.execute(params![
+                            doc_id,
+                            emb.model_id(),
+                            i64::try_from(norm_v.len()).unwrap_or(0),
+                            chash,
+                            blob,
+                        ])?;
+                        n_embedded += 1;
+                        n_computed += 1;
                     }
                 }
                 _ => {
-                    // Fail open cleanly: leave remaining docs without vectors; hybrid falls back to BM25.
-                    break;
+                    embed_batches_failed += 1;
+                    consecutive_failures += 1;
+                    if consecutive_failures >= 3 {
+                        // Fail open cleanly: leave remaining docs without vectors; hybrid falls back to BM25.
+                        break;
+                    }
                 }
             }
         }
@@ -970,7 +1037,18 @@ fn populate_index_connection(
     }
 
     tx.commit()?;
-    Ok((n_docs, n_sessions, n_files, n_embedded, embed_model))
+    Ok(PopulateCounts {
+        docs: n_docs,
+        sessions: n_sessions,
+        file_links: n_files,
+        embedded_docs: n_embedded,
+        embedder_model: embed_model,
+        embedder_dim: final_dim,
+        embeddings_reused: n_reused,
+        embeddings_computed: n_computed,
+        embedder_model_changed,
+        embed_batches_failed,
+    })
 }
 
 fn read_saved_custom_memory_config(
@@ -1113,6 +1191,10 @@ pub fn build_or_refresh_search_index_with_memory_config(
             .get("embedder_model")
             .cloned()
             .unwrap_or_else(|| "none".to_string());
+        let embedder_dim = meta
+            .get("embedder_dim")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         return Ok(IndexStats {
             index_path: index_path.to_path_buf(),
             docs,
@@ -1122,6 +1204,11 @@ pub fn build_or_refresh_search_index_with_memory_config(
             embedder_model: model,
             rebuilt: false,
             duration_ms: start.elapsed().as_millis(),
+            embedder_dim,
+            embeddings_reused: embedded_docs,
+            embeddings_computed: 0,
+            embedder_model_changed: false,
+            embed_batches_failed: 0,
         });
     }
 
@@ -1142,7 +1229,7 @@ pub fn build_or_refresh_search_index_with_memory_config(
         .with_context(|| format!("creating temp directory in {}", parent.display()))?;
     let staged = tmp_dir.path().join("search_index.tmp.sqlite");
     let mut con = SqlConnection::open(&staged)?;
-    let (docs, sessions, file_links, embedded_docs, model) = populate_index_connection(
+    let pop = populate_index_connection(
         db_path,
         &mut con,
         &cached_embs,
@@ -1162,13 +1249,18 @@ pub fn build_or_refresh_search_index_with_memory_config(
 
     Ok(IndexStats {
         index_path: index_path.to_path_buf(),
-        docs,
-        sessions,
-        file_links,
-        embedded_docs,
-        embedder_model: model,
+        docs: pop.docs,
+        sessions: pop.sessions,
+        file_links: pop.file_links,
+        embedded_docs: pop.embedded_docs,
+        embedder_model: pop.embedder_model,
         rebuilt: true,
         duration_ms: start.elapsed().as_millis(),
+        embedder_dim: pop.embedder_dim,
+        embeddings_reused: pop.embeddings_reused,
+        embeddings_computed: pop.embeddings_computed,
+        embedder_model_changed: pop.embedder_model_changed,
+        embed_batches_failed: pop.embed_batches_failed,
     })
 }
 

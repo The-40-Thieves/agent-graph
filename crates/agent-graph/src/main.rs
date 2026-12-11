@@ -815,6 +815,7 @@ struct TransferArgs {
     session_id: String,
     #[arg(long = "to")]
     target: String,
+    /// Transfer format: `compact`, `strict`, or `packet` (structured JSON + Markdown handoff v2).
     #[arg(long, default_value = "compact")]
     mode: String,
     #[arg(long)]
@@ -2469,13 +2470,17 @@ fn run_index(args: IndexArgs) -> anyhow::Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&stats)?);
     } else {
         println!(
-            "Search index ({}): docs={}, sessions={}, file_links={}, embedded={}, model={}, ms={}",
+            "Search index ({}): docs={}, sessions={}, file_links={}, embedded={}, model={}, dim={}, reused={}, computed={}, model_changed={}, ms={}",
             if stats.rebuilt { "rebuilt" } else { "up-to-date" },
             stats.docs,
             stats.sessions,
             stats.file_links,
             stats.embedded_docs,
             stats.embedder_model,
+            stats.embedder_dim,
+            stats.embeddings_reused,
+            stats.embeddings_computed,
+            stats.embedder_model_changed,
             stats.duration_ms
         );
         println!("  path: {}", stats.index_path.display());
@@ -3006,6 +3011,9 @@ fn run_transfer_cmd(args: TransferArgs) -> anyhow::Result<ExitCode> {
             res.tool_notes_included,
             res.transcript_path
         );
+        if let Some(ref pkt_path) = res.packet_path {
+            println!("  packet_json: {pkt_path}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
