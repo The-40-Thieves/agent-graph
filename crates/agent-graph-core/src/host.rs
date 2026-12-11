@@ -567,7 +567,7 @@ pub struct AnalyticsSummary {
     pub top_tools: Vec<ToolCountRow>,
 }
 
-/// Narrow storage port (local DuckDB by default, or Cave DuckLake in `THE-1830`).
+/// Narrow storage port (local DuckDB by default, or remote DuckLake in `THE-1830`).
 pub trait Store: Send + Sync {
     fn counts(&self) -> anyhow::Result<TableCounts>;
     fn is_schema_v1(&self) -> anyhow::Result<bool>;

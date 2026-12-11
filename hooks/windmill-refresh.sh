@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scheduled / Windmill low-priority indexer for Linux hosts (e.g. cave).
+# Scheduled / Windmill low-priority indexer for Linux hosts (e.g. remote-linux).
 # Usage:
 #   ./hooks/windmill-refresh.sh                  # incremental extract + search index
 #   ./hooks/windmill-refresh.sh --nightly-verify # incremental refresh + mirror verify + doctor

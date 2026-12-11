@@ -10,7 +10,7 @@
 --    This is the question no single vendor's history can answer.
 SELECT agent, op, fidelity, collection_method, ts, raw_tool, git_branch, session_id
 FROM file_history
-WHERE path_key = lower('E:/Projects/obsidian-tc/packages/server/src/mcp/registry.ts')
+WHERE path_key = lower('C:/work/example-repo/packages/server/src/mcp/registry.ts')
 ORDER BY ts;
 
 
