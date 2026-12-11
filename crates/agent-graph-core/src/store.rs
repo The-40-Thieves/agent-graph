@@ -321,9 +321,7 @@ pub fn default_local_source_id() -> String {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if host.contains("cave") {
-        "cave-oci".to_string()
-    } else if !host.is_empty() {
+    if !host.is_empty() {
         host
     } else {
         "local".to_string()

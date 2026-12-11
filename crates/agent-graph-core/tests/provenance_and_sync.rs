@@ -115,14 +115,14 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     let local_lib_key = path_key(&local_lib_str);
 
     let pc_db = tmp.path().join("pc.duckdb");
-    let cave_db = tmp.path().join("cave.duckdb");
+    let remote_db = tmp.path().join("remote.duckdb");
     let t_pc = Utc::now().naive_utc();
-    let t_cave = ts(2026, 12, 1, 14);
+    let t_remote = ts(2026, 12, 1, 14);
 
     let cfg = ProvenanceConfig {
         local_source_id: Some("pc-desktop".to_string()),
         path_mappings: vec![PathMappingRule {
-            source_id: "cave-oci".to_string(),
+            source_id: "remote-linux".to_string(),
             agent: None,
             from_prefix: "/home/ubuntu/projects".to_string(),
             to_prefix: local_projects_str.clone(),
@@ -247,16 +247,16 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     apply_provenance(&mut pc_emit, &cfg, "pc-desktop", "local");
     load_full(&pc_db, &[pc_emit], false).unwrap();
 
-    let mut cave_emit = Emit {
+    let mut remote_emit = Emit {
         sessions: vec![
             SessionRow {
-                session_id: "cave-sess-1".to_string(),
+                session_id: "remote-sess-1".to_string(),
                 thread_id: None,
                 agent: "codex".to_string(),
                 source_path: "/home/ubuntu/.codex/c1.jsonl".to_string(),
-                title: Some("Cave session".to_string()),
-                started_at: Some(t_cave),
-                ended_at: Some(t_cave),
+                title: Some("Remote session".to_string()),
+                started_at: Some(t_remote),
+                ended_at: Some(t_remote),
                 project: Some("/home/ubuntu/projects/demo".to_string()),
                 project_key: Some("/home/ubuntu/projects/demo".to_string()),
                 git_branch: None,
@@ -272,13 +272,13 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 workspace_original: Some("/home/ubuntu/projects/demo".to_string()),
             },
             SessionRow {
-                session_id: "cave-extra-sess".to_string(),
+                session_id: "remote-extra-sess".to_string(),
                 thread_id: None,
                 agent: "codex".to_string(),
                 source_path: "/home/ubuntu/.codex/c2.jsonl".to_string(),
-                title: Some("Cave deleted later".to_string()),
-                started_at: Some(t_cave),
-                ended_at: Some(t_cave),
+                title: Some("Remote deleted later".to_string()),
+                started_at: Some(t_remote),
+                ended_at: Some(t_remote),
                 project: Some("/home/ubuntu/projects/demo".to_string()),
                 project_key: Some("/home/ubuntu/projects/demo".to_string()),
                 git_branch: None,
@@ -296,8 +296,8 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ],
         steps: vec![
             StepRow {
-                step_id: "cave-st-1".to_string(),
-                session_id: "cave-sess-1".to_string(),
+                step_id: "remote-st-1".to_string(),
+                session_id: "remote-sess-1".to_string(),
                 agent: "codex".to_string(),
                 seq: 0,
                 prev_step_id: None,
@@ -305,9 +305,9 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 replay: false,
                 role: "assistant".to_string(),
                 kind: "message".to_string(),
-                ts: Some(t_cave),
-                text_len: 22,
-                text: Some("Cave edited cross_sym".to_string()),
+                ts: Some(t_remote),
+                text_len: 23,
+                text: Some("Remote edited cross_sym".to_string()),
                 usage: Some(TokenUsage {
                     input_tokens: Some(300),
                     output_tokens: Some(80),
@@ -317,8 +317,8 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 }),
             },
             StepRow {
-                step_id: "cave-st-2".to_string(),
-                session_id: "cave-extra-sess".to_string(),
+                step_id: "remote-st-2".to_string(),
+                session_id: "remote-extra-sess".to_string(),
                 agent: "codex".to_string(),
                 seq: 0,
                 prev_step_id: None,
@@ -326,51 +326,51 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 replay: false,
                 role: "user".to_string(),
                 kind: "message".to_string(),
-                ts: Some(t_cave),
-                text_len: 10,
-                text: Some("extra cave".to_string()),
+                ts: Some(t_remote),
+                text_len: 12,
+                text: Some("extra remote".to_string()),
                 usage: None,
             },
         ],
         tool_calls: vec![ToolCallRow {
-            call_id: "cave-tc-1".to_string(),
+            call_id: "remote-tc-1".to_string(),
             native_call_id: None,
-            step_id: "cave-st-1".to_string(),
-            session_id: "cave-sess-1".to_string(),
+            step_id: "remote-st-1".to_string(),
+            session_id: "remote-sess-1".to_string(),
             agent: "codex".to_string(),
             tool_class: "write".to_string(),
             raw_tool: "apply_patch".to_string(),
-            ts: Some(t_cave),
+            ts: Some(t_remote),
             ok: Some(true),
             nested: false,
             arg_digest: None,
             arg_preview: None,
         }],
         file_touches: vec![FileTouchRow {
-            call_id: Some("cave-tc-1".to_string()),
-            step_id: Some("cave-st-1".to_string()),
-            session_id: "cave-sess-1".to_string(),
+            call_id: Some("remote-tc-1".to_string()),
+            step_id: Some("remote-st-1".to_string()),
+            session_id: "remote-sess-1".to_string(),
             agent: "codex".to_string(),
             path: "/home/ubuntu/projects/demo/src/lib.rs".to_string(),
             path_key: "/home/ubuntu/projects/demo/src/lib.rs".to_string(),
             op: "edit".to_string(),
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
-            ts: Some(t_cave),
+            ts: Some(t_remote),
         }],
         ..Default::default()
     };
-    apply_provenance(&mut cave_emit, &ProvenanceConfig::default(), "cave-oci", "local");
-    load_full(&cave_db, &[cave_emit], false).unwrap();
+    apply_provenance(&mut remote_emit, &ProvenanceConfig::default(), "remote-linux", "local");
+    load_full(&remote_db, &[remote_emit], false).unwrap();
 
-    // First additive pull from cave-oci -> pc-desktop
-    let pull1 = sync_pull_additive(&pc_db, &cave_db, &cfg, "cave-oci", false).unwrap();
+    // First additive pull from remote-linux -> pc-desktop
+    let pull1 = sync_pull_additive(&pc_db, &remote_db, &cfg, "remote-linux", false).unwrap();
     assert_eq!(pull1.sessions_added, 2);
     assert_eq!(pull1.sessions_kept_local_only, 2);
 
-    // Delete cave-extra-sess on remote cave-oci & pull again: deletions MUST NOT propagate!
-    delete_sessions(&cave_db, &["cave-extra-sess".to_string()]).unwrap();
-    let pull2 = sync_pull_additive(&pc_db, &cave_db, &cfg, "cave-oci", false).unwrap();
+    // Delete remote-extra-sess on remote-linux & pull again: deletions MUST NOT propagate!
+    delete_sessions(&remote_db, &["remote-extra-sess".to_string()]).unwrap();
+    let pull2 = sync_pull_additive(&pc_db, &remote_db, &cfg, "remote-linux", false).unwrap();
     assert_eq!(pull2.sessions_added, 0);
     assert_eq!(pull2.sessions_updated, 0);
     assert!(read_counts(&pc_db).unwrap().sessions >= 4);
@@ -388,7 +388,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         }])));
     let svc = McpService::new(ctx, None);
 
-    // Joined file_history across pc-desktop & cave-oci!
+    // Joined file_history across pc-desktop & remote-linux!
     let fh_both = svc.file_history(&FileHistoryRequest {
         root_id: Some("demo".to_string()),
         path: "src/lib.rs".to_string(),
@@ -399,27 +399,27 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     assert_eq!(touches.len(), 2);
     let srcs: Vec<&str> = touches.iter().map(|t| t["source_id"].as_str().unwrap()).collect();
     assert!(srcs.contains(&"pc-desktop"));
-    assert!(srcs.contains(&"cave-oci"));
+    assert!(srcs.contains(&"remote-linux"));
 
     // Filter file_history by source_id
-    let fh_cave = svc.file_history(&FileHistoryRequest {
+    let fh_remote = svc.file_history(&FileHistoryRequest {
         root_id: Some("demo".to_string()),
         path: "src/lib.rs".to_string(),
-        source_id: Some("cave-oci".to_string()),
+        source_id: Some("remote-linux".to_string()),
         ..Default::default()
     });
-    assert!(fh_cave.ok);
-    let cave_touches = fh_cave.data.as_ref().unwrap()["touches"].as_array().unwrap();
-    assert_eq!(cave_touches.len(), 1);
-    assert_eq!(cave_touches[0]["source_id"], "cave-oci");
+    assert!(fh_remote.ok);
+    let remote_touches = fh_remote.data.as_ref().unwrap()["touches"].as_array().unwrap();
+    assert_eq!(remote_touches.len(), 1);
+    assert_eq!(remote_touches[0]["source_id"], "remote-linux");
 
     // Verify list_sessions surfaces source_id & workspace_original + filters cleanly
-    let sess_cave = svc.list_sessions(&ListSessionsRequest {
-        source_id: Some("cave-oci".to_string()),
+    let sess_remote = svc.list_sessions(&ListSessionsRequest {
+        source_id: Some("remote-linux".to_string()),
         ..Default::default()
     });
-    assert!(sess_cave.ok);
-    let sarr = sess_cave.data.as_ref().unwrap()["sessions"].as_array().unwrap();
+    assert!(sess_remote.ok);
+    let sarr = sess_remote.data.as_ref().unwrap()["sessions"].as_array().unwrap();
     assert_eq!(sarr.len(), 2);
     assert_eq!(sarr[0]["workspace_original"], "/home/ubuntu/projects/demo");
 
@@ -650,7 +650,7 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
     let cfg = ProvenanceConfig {
         local_source_id: Some("pc-desktop".to_string()),
         path_mappings: vec![PathMappingRule {
-            source_id: "cave-oci".to_string(),
+            source_id: "remote-linux".to_string(),
             agent: None,
             from_prefix: "/home/ubuntu/projects".to_string(),
             to_prefix: "E:/Projects".to_string(),
@@ -658,8 +658,8 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
         worktree_mappings: Vec::new(),
         remotes: vec![
             RemoteMachineSpec {
-                source_id: "cave-oci".to_string(),
-                ssh_target: "ubuntu@cave".to_string(),
+                source_id: "remote-linux".to_string(),
+                ssh_target: "ubuntu@remote-linux".to_string(),
                 remote_out_dir: "/home/ubuntu/.agent-graph".to_string(),
                 remote_bin: None,
             },
@@ -732,11 +732,11 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
     )
     .unwrap();
 
-    // Verify reverse mapping passed native POSIX path to cave-oci
+    // Verify reverse mapping passed native POSIX path to remote-linux
     let recorded = seen.lock().unwrap();
-    assert_eq!(recorded[0], ("cave-oci".to_string(), "/home/ubuntu/projects/demo/src/lib.rs".to_string()));
+    assert_eq!(recorded[0], ("remote-linux".to_string(), "/home/ubuntu/projects/demo/src/lib.rs".to_string()));
 
-    // Merged partial results from both local + cave-oci, plus warning for offline-box!
+    // Merged partial results from both local + remote-linux, plus warning for offline-box!
     assert_eq!(res.touches.len(), 2);
     assert_eq!(res.warnings.len(), 1);
     assert_eq!(res.warnings[0].source_id, "offline-box");
@@ -987,15 +987,15 @@ fn test_federated_list_sessions_enforces_project_prefix_post_mapping() {
     let cfg = ProvenanceConfig {
         local_source_id: Some("pc-desktop".to_string()),
         path_mappings: vec![PathMappingRule {
-            source_id: "cave-oci".to_string(),
+            source_id: "remote-linux".to_string(),
             agent: None,
             from_prefix: "/home/ubuntu/projects".to_string(),
             to_prefix: "E:/Projects".to_string(),
         }],
         worktree_mappings: Vec::new(),
         remotes: vec![RemoteMachineSpec {
-            source_id: "cave-oci".to_string(),
-            ssh_target: "ubuntu@cave".to_string(),
+            source_id: "remote-linux".to_string(),
+            ssh_target: "ubuntu@remote-linux".to_string(),
             remote_out_dir: "/home/ubuntu/.agent-graph".to_string(),
             remote_bin: None,
         }],

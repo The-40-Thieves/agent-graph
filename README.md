@@ -19,7 +19,7 @@ cargo build --release --workspace
 .\target\release\agent-graph.exe migrate                # backup + in-place v1 -> v2 upgrade
 ```
 
-Builds `~/.agent-graph/agentgraph.duckdb`. Current corpus on `lothlorien` (1,451 sessions, 698,627 steps, 107,844 tool calls, 59,511 file touches, zero parse failures):
+Builds `~/.agent-graph/agentgraph.duckdb`. Reference workstation corpus (1,451 sessions, 698,627 steps, 107,844 tool calls, 59,511 file touches, zero parse failures):
 
 | agent | sessions | steps | tool calls | date range |
 |---|---:|---:|---:|---|
@@ -185,7 +185,7 @@ a prose blob (`'prose'`). This is unavoidable, not laziness:
 Query 10 in `queries.sql` prints the per-agent split on both axes. Filter on
 `fidelity = 'observed'` to work with only the paths an agent actually named.
 
-Measured over the 1,451-session `lothlorien` corpus (59,511 touches via query 10):
+Measured over a 1,451-session reference corpus (59,511 touches via query 10):
 
 | agent | fidelity | collection_method | touches | distinct_files |
 | --- | --- | --- | ---: | ---: |
@@ -417,7 +417,7 @@ agent-graph search-eval --live                                    # before/after
 
 - **Query syntax & ranking**: supports `"quoted phrases"`, uppercase `AND`/`OR`/`NOT`, `-term` exclusions, `prefix*` wildcards, automatic `fts5vocab` Damerau-Levenshtein typo fallback (`fuzzy_fallback`), `<mark>...</mark>` snippets, and `relevance` / `recency` / `balanced` ranking.
 - **Embeddings fail-open**: configurable via `AGENT_GRAPH_EMBED_URL` / `AGENT_GRAPH_EMBED_MODEL` (`embeddinggemma` default, loopback HTTP `/api/embed` or `/v1/embeddings`); fails open to BM25 whenever vectors or local model runtimes are absent.
-- **Live corpus build (`lothlorien`)**: 701,601 steps / 1,452 sessions / 42,170 file links indexed in 20.1s (42ms freshness check).
+- **Reference corpus build**: 701,601 steps / 1,452 sessions / 42,170 file links indexed in 20.1s (42ms freshness check).
 
 | Eval Suite (`THE-1831`, 7 fixed categories) | Hit@1 | Recall@5 | MRR | Zero-Result | Median Latency |
 |---|---|---|---|---|---|
@@ -514,8 +514,7 @@ agent-graph ui --bind 127.0.0.1 --port 8787
 
 ## Remaining roadmap notes
 
-- **The cave corpus**: another 2,954 sessions and 3.5 GB under
-  `/home/ubuntu/.claude/projects`, plus remote DuckLake / Hermes sync (`THE-1941`).
+- **Multi-host sync**: additive remote Linux / workstation corpus sync with remote DuckLake / Hermes sync (`THE-1941`).
 - **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
 - Antigravity has no `thread_id` grouping beyond one transcript per brain
   session, so resumed Antigravity work is not linked the way Codex threads are.

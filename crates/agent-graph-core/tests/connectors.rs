@@ -137,8 +137,8 @@ fn test_codex_zst_archive_and_sqlite_history_recovery() {
     assert_eq!(hist.file_touches[0].path, "/repo/hist/src/main.rs");
     assert_eq!(hist.file_touches[0].collection_method, "tool_arg");
     assert_eq!(
-        agent_graph_core::paths::normalize_path(Some(r"\\?\C:\Users\misla\Documents\Codex\file.rs")).as_deref(),
-        Some("C:/Users/misla/Documents/Codex/file.rs")
+        agent_graph_core::paths::normalize_path(Some(r"\\?\C:\Users\alice\Documents\Codex\file.rs")).as_deref(),
+        Some("C:/Users/alice/Documents/Codex/file.rs")
     );
 }
 
