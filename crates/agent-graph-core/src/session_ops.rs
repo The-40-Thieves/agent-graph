@@ -5,14 +5,14 @@
 
 use crate::paths::normalize_path;
 use crate::redact::{RedactionMode, redact_text_for_mode};
-use crate::store::{con_has_provenance, is_schema_v1};
+use crate::store::{con_has_provenance, is_schema_v1, open_duckdb_readonly_resilient};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::Utc;
-use duckdb::{AccessMode, Config, Connection, params};
+use duckdb::{Connection, params};
 use pbkdf2::pbkdf2_hmac;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -433,8 +433,7 @@ fn open_db_readonly(db_path: &Path) -> anyhow::Result<Connection> {
     if !db_path.is_file() {
         bail!("DuckDB store not found at {}", db_path.display());
     }
-    Connection::open_with_flags(db_path, Config::default().access_mode(AccessMode::ReadOnly)?)
-        .with_context(|| format!("opening {} read-only", db_path.display()))
+    open_duckdb_readonly_resilient(db_path)
 }
 
 fn resolve_session_meta(con: &Connection, db_path: &Path, id_or_prefix: &str) -> anyhow::Result<LoadedSessionMeta> {
@@ -882,6 +881,7 @@ pub enum TransferMode {
     #[default]
     Compact,
     Strict,
+    Packet,
 }
 
 impl TransferMode {
@@ -889,7 +889,10 @@ impl TransferMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "compact" => Ok(Self::Compact),
             "strict" => Ok(Self::Strict),
-            other => Err(format!("unknown transfer mode '{other}' (expected compact or strict)")),
+            "packet" => Ok(Self::Packet),
+            other => Err(format!(
+                "unknown transfer mode '{other}' (expected compact, strict, or packet)"
+            )),
         }
     }
 
@@ -898,8 +901,63 @@ impl TransferMode {
         match self {
             Self::Compact => "compact",
             Self::Strict => "strict",
+            Self::Packet => "packet",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffFileRef {
+    pub path: String,
+    #[serde(default)]
+    pub ops: Vec<String>,
+    pub touches: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffFailureNote {
+    pub seq: i64,
+    pub tool: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTurn {
+    pub seq: i64,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffPacket {
+    pub schema: String,
+    pub generated_at: String,
+    pub source_session_id: String,
+    pub source_agent: String,
+    pub target_agent: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    pub objective: String,
+    pub current_state: String,
+    #[serde(default)]
+    pub files_touched: Vec<HandoffFileRef>,
+    #[serde(default)]
+    pub key_decisions_and_bookmarks: Vec<String>,
+    #[serde(default)]
+    pub failed_tools_and_open_issues: Vec<HandoffFailureNote>,
+    #[serde(default)]
+    pub verified_lessons: Vec<String>,
+    #[serde(default)]
+    pub recent_turns: Vec<HandoffTurn>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -942,6 +1000,10 @@ pub struct TransferResult {
     pub launch_program: Option<String>,
     pub launch_args: Vec<String>,
     pub executed_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_packet: Option<HandoffPacket>,
 }
 
 fn sanitize_filename_component(s: &str) -> String {
@@ -1085,6 +1147,325 @@ fn target_launch_command(target_agent: &str, handoff_path: &Path) -> Option<(Str
     }
 }
 
+fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}...")
+}
+
+fn load_verified_lessons_from_out_dir(
+    out_dir: &Path,
+    project_opt: Option<&str>,
+    red_sec: bool,
+    hide_home: bool,
+) -> Vec<String> {
+    let state_path = out_dir.join("lessons-state.json");
+    if !state_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = read_bounded_utf8(&state_path, MAX_ANNOTATIONS_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(states) = val.get("states").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let proj_key = project_opt.map(|p| {
+        p.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    });
+
+    let mut out = Vec::new();
+    for rec in states.values() {
+        if rec.get("state").and_then(|v| v.as_str()) != Some("verified") {
+            continue;
+        }
+        if let (Some(fk), Some(rp)) = (&proj_key, rec.get("project").and_then(|v| v.as_str()))
+        {
+            let rk = rp
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !rk.is_empty()
+                && !fk.is_empty()
+                && rk != *fk
+                && !rk.starts_with(&format!("{fk}/"))
+                && !fk.starts_with(&format!("{rk}/"))
+            {
+                continue;
+            }
+        }
+        let title = rec
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Verified lesson");
+        let lesson = rec
+            .get("lesson")
+            .and_then(|v| v.as_str())
+            .or_else(|| rec.get("note").and_then(|v| v.as_str()))
+            .unwrap_or(title);
+        let formatted = sanitize_text(
+            &format!("{}: {}", title.trim(), truncate_chars_with_ellipsis(lesson.trim(), 180)),
+            red_sec,
+            hide_home,
+        );
+        if !formatted.trim().is_empty() {
+            out.push(formatted);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_handoff_packet(
+    meta: &LoadedSessionMeta,
+    steps: &[ExportedStep],
+    store: &AnnotationsStore,
+    out_dir: &Path,
+    opts: &TransferOptions,
+) -> (HandoffPacket, String, usize, usize) {
+    let hide_home = opts.redact_home_paths;
+    let red_sec = opts.redact_secrets;
+    let ann = store.sessions.get(&meta.session_id);
+
+    let title = meta
+        .title
+        .as_deref()
+        .map(|t| sanitize_text(t, red_sec, hide_home))
+        .unwrap_or_else(|| meta.session_id.clone());
+    let raw_proj = ann
+        .and_then(|a| a.manual_project.as_deref())
+        .or(meta.project.as_deref());
+    let project = raw_proj.map(|p| sanitize_text(p, red_sec, hide_home));
+    let model = meta
+        .model
+        .as_deref()
+        .map(|m| sanitize_text(m, red_sec, hide_home));
+    let git_branch = meta
+        .git_branch
+        .as_deref()
+        .map(|b| sanitize_text(b, red_sec, hide_home));
+
+    let capped: Vec<&ExportedStep> = steps.iter().take(opts.max_steps).collect();
+    let objective = capped
+        .iter()
+        .find(|st| st.role == "user" && st.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .and_then(|st| st.text.as_deref())
+        .map(|t| truncate_chars_with_ellipsis(&sanitize_text(t.trim(), red_sec, hide_home), 400))
+        .unwrap_or_else(|| title.clone());
+
+    let current_state = capped
+        .iter()
+        .rev()
+        .find(|st| {
+            st.role == "assistant"
+                && !st.kind.contains("reasoning")
+                && st.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        })
+        .and_then(|st| st.text.as_deref())
+        .map(|t| truncate_chars_with_ellipsis(&sanitize_text(t.trim(), red_sec, hide_home), 500))
+        .unwrap_or_else(|| objective.clone());
+
+    let mut files_map: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+    let mut failed_notes: Vec<HandoffFailureNote> = Vec::new();
+    let mut tool_notes = 0usize;
+
+    for st in &capped {
+        for ft in &st.file_touches {
+            let p = sanitize_text(ft.path.trim(), red_sec, hide_home);
+            if !p.is_empty() {
+                let entry = files_map.entry(p).or_insert_with(|| (BTreeSet::new(), 0));
+                if !ft.op.trim().is_empty() {
+                    entry.0.insert(ft.op.trim().to_string());
+                }
+                entry.1 += 1;
+            }
+        }
+        for tc in &st.tool_calls {
+            tool_notes += 1;
+            if tc.ok == Some(false) && failed_notes.len() < 15 {
+                let preview = tc
+                    .arg_preview
+                    .as_deref()
+                    .map(|p| sanitize_text(&p.replace('\n', " "), red_sec, hide_home))
+                    .unwrap_or_default();
+                failed_notes.push(HandoffFailureNote {
+                    seq: st.seq,
+                    tool: sanitize_text(&tc.raw_tool, red_sec, hide_home),
+                    summary: truncate_chars_with_ellipsis(preview.trim(), 220),
+                });
+            }
+        }
+    }
+
+    let files_touched: Vec<HandoffFileRef> = files_map
+        .into_iter()
+        .take(40)
+        .map(|(path, (ops, touches))| HandoffFileRef {
+            path,
+            ops: ops.into_iter().collect(),
+            touches,
+        })
+        .collect();
+
+    let mut decisions: Vec<String> = Vec::new();
+    if let Some(a) = ann
+        && let Some(ref note) = a.note
+        && !note.trim().is_empty()
+    {
+        decisions.push(sanitize_text(note.trim(), red_sec, hide_home));
+    }
+    for b in store
+        .bookmarks
+        .iter()
+        .filter(|b| b.session_id == meta.session_id)
+    {
+        let label = match b.seq {
+            Some(seq) => format!("seq={seq}: {}", b.note.trim()),
+            None => b.note.trim().to_string(),
+        };
+        let sanitized = sanitize_text(&label, red_sec, hide_home);
+        if !sanitized.trim().is_empty() {
+            decisions.push(sanitized);
+        }
+    }
+
+    let verified_lessons =
+        load_verified_lessons_from_out_dir(out_dir, raw_proj, red_sec, hide_home);
+
+    let mut chat_turns: Vec<HandoffTurn> = capped
+        .iter()
+        .filter(|st| {
+            (st.role == "user" || st.role == "assistant")
+                && !st.kind.contains("reasoning")
+                && st.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        })
+        .map(|st| HandoffTurn {
+            seq: st.seq,
+            role: st.role.clone(),
+            ts: st.ts.clone(),
+            text: truncate_chars_with_ellipsis(
+                &sanitize_text(st.text.as_deref().unwrap_or_default().trim(), red_sec, hide_home),
+                800,
+            ),
+        })
+        .collect();
+    if chat_turns.len() > 8 {
+        let keep_from = chat_turns.len() - 8;
+        chat_turns.drain(0..keep_from);
+    }
+    let included = chat_turns.len();
+
+    let tags = ann
+        .map(|a| {
+            a.tags
+                .iter()
+                .map(|t| sanitize_text(t, red_sec, hide_home))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let packet = HandoffPacket {
+        schema: "agent-graph.handoff-packet.v2".to_string(),
+        generated_at: Utc::now().to_rfc3339(),
+        source_session_id: meta.session_id.clone(),
+        source_agent: meta.agent.clone(),
+        target_agent: opts.target_agent.clone(),
+        title,
+        project,
+        model,
+        git_branch,
+        objective,
+        current_state,
+        files_touched,
+        key_decisions_and_bookmarks: decisions,
+        failed_tools_and_open_issues: failed_notes,
+        verified_lessons,
+        recent_turns: chat_turns,
+        tags,
+    };
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# Structured Session Handoff Packet v2 ({} -> {})\n\n",
+        packet.source_agent, packet.target_agent
+    ));
+    md.push_str(&format!("- **Schema**: `{}`\n", packet.schema));
+    md.push_str(&format!("- **Source session**: `{}`\n", packet.source_session_id));
+    md.push_str(&format!("- **Title**: {}\n", packet.title));
+    if let Some(ref p) = packet.project {
+        md.push_str(&format!("- **Project**: `{p}`\n"));
+    }
+    if let Some(ref b) = packet.git_branch {
+        md.push_str(&format!("- **Git branch**: `{b}`\n"));
+    }
+    if let Some(ref m) = packet.model {
+        md.push_str(&format!("- **Original model**: `{m}`\n"));
+    }
+    if !packet.tags.is_empty() {
+        md.push_str(&format!("- **Tags**: {}\n", packet.tags.join(", ")));
+    }
+
+    md.push_str("\n## Objective\n\n");
+    md.push_str(&packet.objective);
+    md.push_str("\n\n## Current State\n\n");
+    md.push_str(&packet.current_state);
+
+    if !packet.files_touched.is_empty() {
+        md.push_str("\n\n## Files Touched\n\n");
+        for f in &packet.files_touched {
+            md.push_str(&format!(
+                "- `{}` (touches={}, ops={})\n",
+                f.path,
+                f.touches,
+                f.ops.join(",")
+            ));
+        }
+    }
+    if !packet.failed_tools_and_open_issues.is_empty() {
+        md.push_str("\n\n## Failed Attempts & Open Issues\n\n");
+        for fail in &packet.failed_tools_and_open_issues {
+            md.push_str(&format!(
+                "- `[seq={} tool={}]` {}\n",
+                fail.seq, fail.tool, fail.summary
+            ));
+        }
+    }
+    if !packet.verified_lessons.is_empty() {
+        md.push_str("\n\n## Verified Lessons\n\n");
+        for l in &packet.verified_lessons {
+            md.push_str(&format!("- {l}\n"));
+        }
+    }
+    if !packet.key_decisions_and_bookmarks.is_empty() {
+        md.push_str("\n\n## Key Decisions & Bookmarks\n\n");
+        for d in &packet.key_decisions_and_bookmarks {
+            md.push_str(&format!("- {d}\n"));
+        }
+    }
+    if !packet.recent_turns.is_empty() {
+        md.push_str("\n\n## Recent Turns\n\n");
+        for t in &packet.recent_turns {
+            md.push_str(&format!(
+                "### [{}] {} ({})\n\n{}\n\n",
+                t.seq,
+                t.role,
+                t.ts.as_deref().unwrap_or("-"),
+                t.text
+            ));
+        }
+    }
+
+    (packet, md, included, tool_notes)
+}
+
 /// Prepare (and optionally launch) an experimental cross-agent handoff transcript.
 pub fn transfer_session(
     db_path: &Path,
@@ -1098,7 +1479,13 @@ pub fn transfer_session(
     let ann = store.sessions.get(&meta.session_id);
     let steps = load_session_steps_and_details(&con, db_path, &meta.session_id, None, None)?;
 
-    let (markdown, included, tool_notes) = render_transfer_markdown(&meta, &steps, ann, opts);
+    let (markdown, included, tool_notes, packet_opt) = if opts.mode == TransferMode::Packet {
+        let (pkt, md, inc, tn) = build_handoff_packet(&meta, &steps, &store, out_dir, opts);
+        (md, inc, tn, Some(pkt))
+    } else {
+        let (md, inc, tn) = render_transfer_markdown(&meta, &steps, ann, opts);
+        (md, inc, tn, None)
+    };
 
     let dest = opts.output_path.clone().unwrap_or_else(|| {
         let safe_sid = sanitize_filename_component(&meta.session_id);
@@ -1112,8 +1499,34 @@ pub fn transfer_session(
     } else {
         std::env::current_dir()?.join(dest)
     };
-    atomic_write_bytes(&dest, markdown.as_bytes())?;
+    if let Some(ref pkt) = packet_opt
+        && dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        atomic_write_bytes(&dest, serde_json::to_string_pretty(pkt)?.as_bytes())?;
+    } else {
+        atomic_write_bytes(&dest, markdown.as_bytes())?;
+    }
     let canonical_dest = std::fs::canonicalize(&dest).unwrap_or(dest);
+
+    let packet_path = if let Some(ref pkt) = packet_opt {
+        if canonical_dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            Some(canonical_dest.display().to_string())
+        } else {
+            let pkt_dest = canonical_dest.with_extension("packet.json");
+            atomic_write_bytes(&pkt_dest, serde_json::to_string_pretty(pkt)?.as_bytes())?;
+            let canon_pkt = std::fs::canonicalize(&pkt_dest).unwrap_or(pkt_dest);
+            Some(canon_pkt.display().to_string())
+        }
+    } else {
+        None
+    };
 
     let target_cwd = ann
         .and_then(|a| a.manual_project.clone())
@@ -1167,6 +1580,8 @@ pub fn transfer_session(
         launch_program,
         launch_args,
         executed_exit_code,
+        packet_path,
+        handoff_packet: packet_opt,
     })
 }
 

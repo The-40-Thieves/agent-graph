@@ -5,19 +5,21 @@ use crate::model::DERIVATION_VERSION;
 use crate::paths::{normalize_path, path_key};
 use crate::redact::redact;
 use crate::store::{
-    TableCounts, current_fingerprint, has_provenance_columns, is_schema_v1, read_counts,
+    TableCounts, current_fingerprint, has_provenance_columns, is_schema_v1,
+    open_duckdb_readonly_resilient, read_counts,
 };
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
-use duckdb::{AccessMode, Config, Connection, params, params_from_iter, types::Value as DuckValue};
+use duckdb::{Connection, params, params_from_iter, types::Value as DuckValue};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // 1. Identity
@@ -646,11 +648,7 @@ impl LocalDuckDbStore {
         if !self.db_path.exists() {
             bail!("database not found: {}", self.db_path.display());
         }
-        Connection::open_with_flags(
-            &self.db_path,
-            Config::default().access_mode(AccessMode::ReadOnly)?,
-        )
-        .with_context(|| format!("opening {}", self.db_path.display()))
+        open_duckdb_readonly_resilient(&self.db_path)
     }
 }
 
@@ -1669,6 +1667,9 @@ pub struct LocalHttpEmbedder {
     pub dim: usize,
     pub timeout: std::time::Duration,
     pub allow_remote: bool,
+    pub max_batch_size: usize,
+    pub max_retries: usize,
+    detected_dim: Arc<AtomicUsize>,
 }
 
 impl LocalHttpEmbedder {
@@ -1686,6 +1687,9 @@ impl LocalHttpEmbedder {
             dim: 0,
             timeout: std::time::Duration::from_secs(5),
             allow_remote: false,
+            max_batch_size: 32,
+            max_retries: 2,
+            detected_dim: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1700,30 +1704,23 @@ impl LocalHttpEmbedder {
         self.timeout = timeout;
         self
     }
-}
 
-impl Embedder for LocalHttpEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model
+    #[must_use]
+    pub fn with_max_batch_size(mut self, size: usize) -> Self {
+        self.max_batch_size = size.max(1);
+        self
     }
 
-    fn dimension(&self) -> usize {
-        self.dim
+    #[must_use]
+    pub fn with_max_retries(mut self, retries: usize) -> Self {
+        self.max_retries = retries;
+        self
     }
 
-    fn is_available(&self) -> bool {
-        !self.endpoint.trim().is_empty()
-            && parse_http_url(&self.endpoint, self.allow_remote).is_ok()
-    }
-
-    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+    fn post_chunk(&self, parsed: &ParsedHttpUrl, texts: &[&str]) -> anyhow::Result<(u16, Vec<Vec<f32>>)> {
         use std::io::{Read as _, Write as _};
         use std::net::{TcpStream, ToSocketAddrs as _};
 
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let parsed = parse_http_url(&self.endpoint, self.allow_remote)?;
         let connect_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
         let addr = (connect_host, parsed.port)
             .to_socket_addrs()?
@@ -1763,7 +1760,7 @@ impl Embedder for LocalHttpEmbedder {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         if !(200..300).contains(&status_code) {
-            bail!("embedder HTTP status {status_code}");
+            return Ok((status_code, Vec::new()));
         }
         let body_bytes = if hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") {
             decode_chunked_http(&raw[hdr_end + 4..])?
@@ -1772,38 +1769,117 @@ impl Embedder for LocalHttpEmbedder {
         };
         let val: serde_json::Value = serde_json::from_slice(&body_bytes)
             .context("parsing JSON response from embedder")?;
+        let parse_vec = |nums: &[serde_json::Value]| -> anyhow::Result<Vec<f32>> {
+            let mut v = Vec::with_capacity(nums.len());
+            for n in nums {
+                let x = n.as_f64().context("embedding element is not numeric")? as f32;
+                anyhow::ensure!(x.is_finite(), "embedding contains non-finite float");
+                v.push(x);
+            }
+            anyhow::ensure!(!v.is_empty(), "empty embedding vector");
+            Ok(v)
+        };
+
         if let Some(arr) = val.get("embeddings").and_then(|v| v.as_array()) {
-            let out: Vec<Vec<f32>> = arr
-                .iter()
-                .map(|row| {
-                    row.as_array()
-                        .map(|nums| {
-                            nums.iter()
-                                .filter_map(|n| n.as_f64().map(|x| x as f32))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect();
-            return Ok(out);
+            let mut out = Vec::with_capacity(arr.len());
+            for row in arr {
+                let nums = row.as_array().context("embedding row is not an array")?;
+                out.push(parse_vec(nums)?);
+            }
+            return Ok((status_code, out));
         }
         if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
-            let out: Vec<Vec<f32>> = data
-                .iter()
-                .map(|item| {
-                    item.get("embedding")
-                        .and_then(|v| v.as_array())
-                        .map(|nums| {
-                            nums.iter()
-                                .filter_map(|n| n.as_f64().map(|x| x as f32))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect();
-            return Ok(out);
+            let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+            for (pos, item) in data.iter().enumerate() {
+                let idx = item
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(pos);
+                let nums = item
+                    .get("embedding")
+                    .and_then(|v| v.as_array())
+                    .context("missing embedding array in response data item")?;
+                indexed.push((idx, parse_vec(nums)?));
+            }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            let out: Vec<Vec<f32>> = indexed.into_iter().map(|(_, v)| v).collect();
+            return Ok((status_code, out));
         }
         bail!("unrecognized embedding JSON response shape")
+    }
+}
+
+impl Embedder for LocalHttpEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn dimension(&self) -> usize {
+        let obs = self.detected_dim.load(Ordering::Relaxed);
+        if obs > 0 { obs } else { self.dim }
+    }
+
+    fn is_available(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+            && parse_http_url(&self.endpoint, self.allow_remote).is_ok()
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed = parse_http_url(&self.endpoint, self.allow_remote)?;
+        let chunk_size = self.max_batch_size.max(1);
+        let mut all_vecs = Vec::with_capacity(texts.len());
+
+        for chunk in texts.chunks(chunk_size) {
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut chunk_res: Option<Vec<Vec<f32>>> = None;
+            let total_attempts = self.max_retries.saturating_add(1);
+            for attempt in 0..total_attempts {
+                match self.post_chunk(&parsed, chunk) {
+                    Ok((status, vecs)) if (200..300).contains(&status) => {
+                        if vecs.len() != chunk.len() {
+                            bail!(
+                                "embedder returned {} vectors for {} inputs",
+                                vecs.len(),
+                                chunk.len()
+                            );
+                        }
+                        if let Some(first) = vecs.first()
+                            && !first.is_empty()
+                        {
+                            self.detected_dim.store(first.len(), Ordering::Relaxed);
+                        }
+                        chunk_res = Some(vecs);
+                        break;
+                    }
+                    Ok((status, _)) => {
+                        let retryable = matches!(status, 429 | 502 | 503 | 504);
+                        last_err = Some(anyhow::anyhow!("embedder HTTP status {status}"));
+                        if !retryable || attempt + 1 >= total_attempts {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt + 1 >= total_attempts {
+                            break;
+                        }
+                    }
+                }
+                let backoff_ms = if attempt == 0 { 100 } else { 250 };
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+            match chunk_res {
+                Some(v) => all_vecs.extend(v),
+                None => {
+                    return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("embed_batch failed")));
+                }
+            }
+        }
+        Ok(all_vecs)
     }
 }
 
