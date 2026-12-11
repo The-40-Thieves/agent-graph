@@ -452,19 +452,21 @@ Excluding a noisy agent persists into `~/.agent-graph/ops.json`, skips future sc
 - **Zero-secret rotation report**: Extractions with secret hits (or `--rotation-report <PATH>`) write `~/.agent-graph/secret-rotation-report.json` with `(kind, 8-char SHA-256 fingerprint_prefix, occurrences, agents, sessions, source_paths)` — zero raw secret material stored.
 - **Independent export redaction**: `agent-graph session-slice --redaction full|off` (and `McpService` `get_session` / `pack` via `RedactionPolicy`) apply output redaction independently of how DuckDB was indexed.
 
-## Memory, Instruction Files, Skills Inventory & Lessons (`THE-1835`)
+## Memory, Instruction Files, Skills Inventory & Active Memory Loop (`THE-1835`)
 
 ```powershell
 agent-graph skills                                # symlink-resolved skills, plugin owners, usage counts, unused/missing & model pins
 agent-graph memories                              # live CLAUDE.md/AGENTS.md/GEMINI.md/Copilot instructions & Claude/Codex memories
 agent-graph search "WAL checkpoint" --content memories     # search indexed agent memories (`all`, `transcripts`, `memories`, `instructions`)
 agent-graph lessons --repo . --submit-plur        # mine redacted lessons from sessions/commits/tickets -> plur-candidates.jsonl
-agent-graph brief --project .                     # read-only pre-task brief (instructions, memories, recent sessions, lessons)
+agent-graph lessons --verify <ID> --note "root cause verified"
+agent-graph lessons --deprecate <ID> --note "superseded by v2"
+agent-graph brief --repo . --budget 1000 --format prompt   # token-budgeted SessionStart/pre-task brief
 ```
 
 - **Skills inventory**: walks `~/.agents/skills`, `~/.claude/{skills,plugins}`, `~/.gemini/config/{skills,plugins}`, and `~/.codex/skills` (resolving symlinks to shared installs), parses YAML frontmatter `model:` pins, and cross-references `tool_calls` + `file_touches` to flag unused installed skills and missing invoked skills.
 - **Memories & instructions in search (`SCHEMA_VERSION = 3`)**: indexes redacted live instruction files and Claude/Codex memories alongside transcripts (`content_kind = 'instruction' | 'memory' | 'transcript'`) with deep links to producing and last-modifying sessions.
-- **Lessons mining**: emits idempotent, redacted `PlurCandidate` JSONL rows (`plane = "experiential"`) for `plur` admission rather than creating a separate memory store.
+- **Lessons lifecycle & active push+pull loop**: tracks durable lesson states (`candidate` → `verified` → `deprecated` in `~/.agent-graph/lessons-state.json`) so verified lessons outrank candidates and deprecated lessons stay suppressed. Pair with `hooks/session-start.{sh,ps1}` (`SessionStart` → budgeted `brief` / compaction `session-slice`) and `hooks/pre-compact.{sh,ps1}` (`PreCompact` → `refresh` + `lessons`) for automatic context injection across agent turns.
 
 ## Token, Cost & Efficiency Analytics (`THE-1833`)
 
