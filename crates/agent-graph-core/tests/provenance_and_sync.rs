@@ -306,7 +306,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 role: "assistant".to_string(),
                 kind: "message".to_string(),
                 ts: Some(t_remote),
-                text_len: 22,
+                text_len: 23,
                 text: Some("Remote edited cross_sym".to_string()),
                 usage: Some(TokenUsage {
                     input_tokens: Some(300),
@@ -327,7 +327,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 role: "user".to_string(),
                 kind: "message".to_string(),
                 ts: Some(t_remote),
-                text_len: 10,
+                text_len: 12,
                 text: Some("extra remote".to_string()),
                 usage: None,
             },
