@@ -32,7 +32,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
 use tokio::net::TcpListener;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
