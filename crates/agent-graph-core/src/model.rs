@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION_CURRENT: u32 = 3;
 pub enum TextMode {
     /// Store no text at all (`NULL`), keeping only `text_len`.
     None,
-    /// Role-tiered redacted retention (THE-1827 Option 1):
+    /// Role-tiered redacted retention:
     /// user/assistant up to 64 KB, failed tool outputs up to 16 KB (head+tail),
     /// successful tool/event outputs up to 2 KB.
     TieredRedacted,

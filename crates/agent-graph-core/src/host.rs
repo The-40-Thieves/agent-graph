@@ -1,5 +1,5 @@
 //! Narrow host interfaces (`Identity`, `RootRegistryAcl`, `Store`, `ProvenanceSigner`,
-//! `RedactionPolicy`) with standalone defaults and signed `EvidencePack` support (`THE-1939`).
+//! `RedactionPolicy`) with standalone defaults and signed `EvidencePack` support.
 
 use crate::model::DERIVATION_VERSION;
 use crate::paths::{normalize_path, path_key};
@@ -569,7 +569,7 @@ pub struct AnalyticsSummary {
     pub top_tools: Vec<ToolCountRow>,
 }
 
-/// Narrow storage port (local DuckDB by default, or remote DuckLake in `THE-1830`).
+/// Narrow storage port (local DuckDB by default, or remote DuckLake).
 pub trait Store: Send + Sync {
     fn counts(&self) -> anyhow::Result<TableCounts>;
     fn is_schema_v1(&self) -> anyhow::Result<bool>;
@@ -604,7 +604,7 @@ pub trait Store: Send + Sync {
         bail!("Store::session_seq_bounds not implemented")
     }
 
-    /// Search stored steps using Core v1 exact/lexical matching (expanded in `THE-1831`).
+    /// Search stored steps using exact/lexical matching.
     fn search_steps(&self, _query: &SearchStepsQuery) -> anyhow::Result<Vec<SearchHitRecord>> {
         bail!("Store::search_steps not implemented")
     }
@@ -1532,7 +1532,7 @@ impl RedactionPolicy for NoopRedactionPolicy {
 // 6. Embedder Port (Noop default + Local Loopback HTTP OpenAI/Ollama client)
 // ---------------------------------------------------------------------------
 
-/// Local or host-provided text embedding provider (`THE-1831`).
+/// Local or host-provided text embedding provider.
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn dimension(&self) -> usize;

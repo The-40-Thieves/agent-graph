@@ -1,4 +1,4 @@
-//! Git anchoring (`THE-1836`): session-to-commit linking, optional union-merged
+//! Git anchoring: session-to-commit linking, optional union-merged
 //! `refs/notes/agent-graph` notes, per-commit & per-session changed files/diffs,
 //! agent-vs-human line attribution (adapted from MIT Entire CLI / Beacon patterns),
 //! and commit-backed trust tier upgrades.

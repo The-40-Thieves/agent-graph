@@ -1,7 +1,7 @@
 //! Token capture analytics, layered list-price estimation (`claudescope` pattern),
 //! per-agent efficiency scorecards with explicit `n/a` reasons, cache-hit ratios,
 //! skill & MCP usage breakdowns, timeline/heatmaps, bounded metadata-only incident mining,
-//! and weekly Markdown digest generation (`THE-1833`).
+//! and weekly Markdown digest generation.
 
 use crate::inventory::query_top_skill_counts_filtered;
 use crate::model::{CostSource, Emit, TokenUsage};
@@ -1149,7 +1149,7 @@ fn compute_cache_ratio(
     cache_ratio_from_totals(cache_read_tok > 0 || cache_write_tok > 0, denom, cache_read_tok)
 }
 
-/// Run comprehensive `THE-1833` analytics over DuckDB, bounded & cleanly handling missing metrics with `n/a`.
+/// Run comprehensive analytics over DuckDB, bounded & cleanly handling missing metrics with `n/a`.
 pub fn query_full_analytics(
     db_path: &Path,
     query: &AnalyticsQuery,

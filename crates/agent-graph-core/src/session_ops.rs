@@ -1,7 +1,7 @@
 //! Session operations: native resume, experimental cross-agent transfer,
 //! redacted & optionally password-encrypted Markdown/HTML export,
 //! rebuild-surviving bookmarks/tags/projects (`annotations.json`),
-//! and step context expansion (`THE-1834`).
+//! and step context expansion.
 
 use crate::paths::normalize_path;
 use crate::redact::{RedactionMode, redact_text_for_mode};

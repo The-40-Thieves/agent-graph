@@ -2660,7 +2660,7 @@ fn run_cli_search_eval(args: SearchEvalArgs) -> anyhow::Result<ExitCode> {
             report.legacy_baseline.median_latency_ms
         );
         println!(
-            "  New Engine (THE-1831): Hit@1={:.1}%, Recall@5={:.1}%, MRR={:.3}, Zero={:.1}%, Median={:.2}ms",
+            "  New Engine (FTS5/Hybrid): Hit@1={:.1}%, Recall@5={:.1}%, MRR={:.3}, Zero={:.1}%, Median={:.2}ms",
             report.new_engine.hit_at_1 * 100.0,
             report.new_engine.recall_at_5 * 100.0,
             report.new_engine.mrr,

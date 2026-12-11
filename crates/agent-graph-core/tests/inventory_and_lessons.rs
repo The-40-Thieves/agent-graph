@@ -608,13 +608,13 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
         &tickets_path,
         serde_json::to_string_pretty(&serde_json::json!([
             {
-                "id": "THE-999",
+                "id": "ISSUE-101",
                 "title": "Fix WAL checkpoint race",
                 "status": "Done",
                 "resolution": "Always vacuum SQLite snapshots atomically to staging temp before read"
             },
             {
-                "id": "THE-998",
+                "id": "ISSUE-102",
                 "title": "Open WIP",
                 "status": "Backlog",
                 "resolution": "should not be mined"

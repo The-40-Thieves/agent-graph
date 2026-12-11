@@ -1,6 +1,6 @@
 //! Ranked search, SQLite FTS5 BM25 + embedding hybrid RRF, exact failed-tool search,
 //! auto-fuzzy query fallback, aggregations, chaining, file-scoped search, related sessions,
-//! and before/after fixed query-set evaluation (`THE-1831`).
+//! and before/after fixed query-set evaluation.
 
 use crate::host::{Embedder, NoopEmbedder};
 use crate::manifest::stat_entry;
@@ -872,7 +872,7 @@ fn populate_index_connection(
             }
         }
 
-        // 4b. Index live instruction files & agent memories alongside transcripts (`THE-1835`)
+        // 4b. Index live instruction files & agent memories alongside transcripts
         let mem_docs = crate::inventory::collect_indexable_memory_docs(db_path, custom_mem_cfg)
             .unwrap_or_default();
         for mdoc in mem_docs {
@@ -2710,7 +2710,7 @@ pub fn find_related_sessions(
 }
 
 // ---------------------------------------------------------------------------
-// Fixed Query-Set Before/After Evaluation (THE-1128 style)
+// Fixed Query-Set Before/After Evaluation
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2865,7 +2865,7 @@ fn legacy_2kb_ilike_rank(
     (rank, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Run fixed before/after retrieval benchmark comparing legacy 2 KB `ILIKE` vs THE-1831 engine.
+/// Run fixed before/after retrieval benchmark comparing legacy 2 KB `ILIKE` vs the FTS5/hybrid search engine.
 pub fn run_search_eval(
     live_db: Option<&Path>,
     live_embedder: Option<&dyn Embedder>,
@@ -3380,7 +3380,7 @@ pub fn run_search_eval(
     };
 
     Ok(EvalReport {
-        suite: "THE-1831 fixed 7-category retrieval evaluation".to_string(),
+        suite: "fixed 7-category retrieval evaluation".to_string(),
         delta_hit_at_1: new_engine.hit_at_1 - legacy_baseline.hit_at_1,
         delta_recall_at_5: new_engine.recall_at_5 - legacy_baseline.recall_at_5,
         delta_mrr: new_engine.mrr - legacy_baseline.mrr,

@@ -1,5 +1,5 @@
 //! Multi-machine provenance, path and worktree mapping, additive sync (without deletes),
-//! federated query fallback with partial warnings, and per-source stats (`THE-1830`).
+//! federated query fallback with partial warnings, and per-source stats.
 
 use crate::host::{FileHistoryQuery, FileTouchRecord, SessionFilter, SessionSummaryRecord, Store};
 use crate::model::{Emit, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow};

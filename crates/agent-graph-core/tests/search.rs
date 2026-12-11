@@ -1,4 +1,4 @@
-//! Integration tests covering THE-1831 real search, SQLite FTS5 BM25, hybrid RRF,
+//! Integration tests covering real search, SQLite FTS5 BM25, hybrid RRF,
 //! lexical fail-open, exact failed-tool search, auto-fuzzy fallback, aggregations, chaining,
 //! file-scoped search, related sessions, and before/after evaluation.
 

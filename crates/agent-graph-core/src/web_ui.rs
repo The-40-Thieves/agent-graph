@@ -1,7 +1,7 @@
-//! Local read-only web UI (`THE-1838`) bound strictly to loopback (`127.0.0.1`, `::1`)
+//! Local read-only web UI bound strictly to loopback (`127.0.0.1`, `::1`)
 //! or Tailscale tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
 //! Serves the project/session browser, threaded session reader with diffs and
-//! find-in-session, `THE-1833` analytics views, and `THE-1836` file-history graph view.
+//! find-in-session, analytics views, and the file-history graph view.
 
 use crate::analytics::{AnalyticsQuery, AnalyticsReport, query_full_analytics};
 use crate::git_anchor::{CommitTouchBadge, query_session_commit_badges};
@@ -1221,7 +1221,7 @@ pub fn query_session_detail(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Handler: Analytics View (`THE-1833`)
+// 5. Handler: Analytics View
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1266,7 +1266,7 @@ async fn handle_analytics(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Handlers: File Picker & File-History Graph View (`THE-1838`)
+// 6. Handlers: File Picker & File-History Graph View
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]

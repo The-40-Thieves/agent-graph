@@ -5,7 +5,7 @@ description: Query cross-agent session transcripts, observed file history, redac
 
 # Using `agent-graph`
 
-Use `agent-graph` whenever you need verified, cross-agent execution history scoped to your authorized project root (`THE-1832`):
+Use `agent-graph` whenever you need verified, cross-agent execution history scoped to your authorized project root:
 
 ## Tool Selection Guide
 
