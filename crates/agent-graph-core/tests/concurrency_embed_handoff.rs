@@ -437,3 +437,118 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
     assert!(md_raw.contains("## Objective"));
     assert!(md_raw.contains("## Failed Attempts & Open Issues"));
 }
+
+#[test]
+fn duckdb_writer_lock_serializes_concurrent_incremental_writers_and_handoff_uses_tail() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let db_path = out_dir.join("agentgraph.duckdb");
+
+    load_full(&db_path, &[make_simple_emit("sess-base", "base row")], false).unwrap();
+
+    // Two concurrent incremental writers race on the same DB: writer lock must serialize them so
+    // NEITHER writer discards the other's committed session.
+    let db1 = db_path.clone();
+    let t1 = std::thread::spawn(move || {
+        load_incremental(
+            &db1,
+            &[make_simple_emit("sess-w1", "writer 1 checkpoint")],
+            &BTreeSet::from(["sess-w1".to_string()]),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+    });
+    let db2 = db_path.clone();
+    let t2 = std::thread::spawn(move || {
+        load_incremental(
+            &db2,
+            &[make_simple_emit("sess-w2", "writer 2 checkpoint")],
+            &BTreeSet::from(["sess-w2".to_string()]),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 3);
+
+    // Long session exceeding max_steps=2: objective stays seq=0, current_state & recent_turns come from tail (seq=4,5).
+    let ts = Utc::now().naive_utc();
+    let long_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "sess-long-tail".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/sess-long.jsonl".to_string(),
+            title: Some("Long session".to_string()),
+            started_at: Some(ts),
+            ended_at: Some(ts),
+            project: Some("/tmp/demo-repo".to_string()),
+            project_key: Some("/tmp/demo-repo".to_string()),
+            git_branch: Some("main".to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 6,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local-dev".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: vec![
+            ("st-0", 0, "user", "Initial objective: build tax engine"),
+            ("st-1", 1, "assistant", "Early obsolete step 1"),
+            ("st-2", 2, "user", "Middle question 2"),
+            ("st-3", 3, "assistant", "Middle answer 3"),
+            ("st-4", 4, "user", "Latest question 4"),
+            ("st-5", 5, "assistant", "Latest current state: all tax tests pass"),
+        ]
+        .into_iter()
+        .map(|(id, seq, role, txt)| StepRow {
+            step_id: id.to_string(),
+            session_id: "sess-long-tail".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: role.to_string(),
+            kind: "message".to_string(),
+            ts: Some(ts),
+            text_len: txt.len() as i64,
+            text: Some(txt.to_string()),
+            usage: None,
+        })
+        .collect(),
+        ..Default::default()
+    };
+    load_full(&db_path, &[long_emit], false).unwrap();
+
+    let pkt_res = transfer_session(
+        &db_path,
+        &out_dir,
+        "sess-long-tail",
+        &TransferOptions {
+            target_agent: AGENT_CODEX.to_string(),
+            mode: TransferMode::Packet,
+            dry_run: true,
+            redact_secrets: true,
+            redact_home_paths: true,
+            output_path: None,
+            max_steps: 2,
+        },
+    )
+    .unwrap();
+    let pkt = pkt_res.handoff_packet.unwrap();
+    assert!(pkt.objective.contains("Initial objective: build tax engine"));
+    assert!(pkt.current_state.contains("Latest current state: all tax tests pass"));
+    let seqs: Vec<i64> = pkt.recent_turns.iter().map(|t| t.seq).collect();
+    assert_eq!(seqs, vec![4, 5]);
+}

@@ -1253,15 +1253,17 @@ fn build_handoff_packet(
         .as_deref()
         .map(|b| sanitize_text(b, red_sec, hide_home));
 
-    let capped: Vec<&ExportedStep> = steps.iter().take(opts.max_steps).collect();
-    let objective = capped
+    let objective = steps
         .iter()
         .find(|st| st.role == "user" && st.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
         .and_then(|st| st.text.as_deref())
         .map(|t| truncate_chars_with_ellipsis(&sanitize_text(t.trim(), red_sec, hide_home), 400))
         .unwrap_or_else(|| title.clone());
 
-    let current_state = capped
+    let tail_start = steps.len().saturating_sub(opts.max_steps);
+    let tail_steps: Vec<&ExportedStep> = steps[tail_start..].iter().collect();
+
+    let current_state = tail_steps
         .iter()
         .rev()
         .find(|st| {
@@ -1277,7 +1279,7 @@ fn build_handoff_packet(
     let mut failed_notes: Vec<HandoffFailureNote> = Vec::new();
     let mut tool_notes = 0usize;
 
-    for st in &capped {
+    for st in &tail_steps {
         for ft in &st.file_touches {
             let p = sanitize_text(ft.path.trim(), red_sec, hide_home);
             if !p.is_empty() {
@@ -1340,7 +1342,7 @@ fn build_handoff_packet(
     let verified_lessons =
         load_verified_lessons_from_out_dir(out_dir, raw_proj, red_sec, hide_home);
 
-    let mut chat_turns: Vec<HandoffTurn> = capped
+    let mut chat_turns: Vec<HandoffTurn> = tail_steps
         .iter()
         .filter(|st| {
             (st.role == "user" || st.role == "assistant")

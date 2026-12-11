@@ -10,11 +10,69 @@ use duckdb::types::{TimeUnit, Value as DuckValue};
 use duckdb::{AccessMode, Config, Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DbWriterLockGuard(PathBuf);
+
+impl DbWriterLockGuard {
+    fn acquire(db_path: &Path) -> anyhow::Result<Self> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let fname = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("agentgraph.duckdb");
+        let lock_path = parent.join(format!(".{fname}.writer.lock"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut lf) => {
+                    let _ = writeln!(lf, "pid={}", std::process::id());
+                    return Ok(Self(lock_path));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(120)
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out waiting for exclusive DuckDB writer lock at {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("acquiring DuckDB writer lock {}", lock_path.display())));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DbWriterLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 fn next_staging_seq() -> u64 {
     STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -828,11 +886,13 @@ pub struct FullStreamLoader {
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
     finished: bool,
+    _writer_lock: Option<DbWriterLockGuard>,
 }
 
 impl FullStreamLoader {
     /// Open a temporary staging database next to `db_path` and begin a transaction.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
+        let writer_lock = DbWriterLockGuard::acquire(db_path)?;
         let parent = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -863,6 +923,7 @@ impl FullStreamLoader {
             pricing_catalog,
             extra_models: HashMap::new(),
             finished: false,
+            _writer_lock: Some(writer_lock),
         })
     }
 
@@ -934,15 +995,33 @@ pub struct IncrementalStreamLoader {
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
     finished: bool,
+    _writer_lock: Option<DbWriterLockGuard>,
 }
 
 impl IncrementalStreamLoader {
-    /// Open `db_path` (or stage via a shadow copy when locked by concurrent readers)
-    /// and begin a single transaction across all incremental batches.
+    /// Open `db_path` (or stage via a shadow copy ONLY when exclusively read-only readers hold
+    /// file locks, never bypassing active RW writers) and begin a single incremental transaction.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
+        let writer_lock = DbWriterLockGuard::acquire(db_path)?;
         let (con, staging_path) = match Connection::open(db_path) {
             Ok(c) => (c, None),
             Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
+                // Verify whether another writer holds db_path RW vs only ReadOnly readers.
+                // DuckDB permits concurrent ReadOnly opens alongside ReadOnly holders, whereas
+                // opening ReadOnly fails if an uncoordinated external RW writer is open.
+                let ro_cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+                match Connection::open_with_flags(db_path, ro_cfg) {
+                    Ok(ro_probe) => {
+                        drop(ro_probe);
+                    }
+                    Err(ro_err) => {
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "refusing incremental shadow staging because {} has an active writer lock ({})",
+                            db_path.display(),
+                            ro_err
+                        )));
+                    }
+                }
                 let parent = db_path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -961,7 +1040,7 @@ impl IncrementalStreamLoader {
                 }
                 std::fs::copy(db_path, &st_path).with_context(|| {
                     format!(
-                        "copying locked {} to incremental staging {}",
+                        "copying read-locked {} to incremental staging {}",
                         db_path.display(),
                         st_path.display()
                     )
@@ -1008,6 +1087,7 @@ impl IncrementalStreamLoader {
             pricing_catalog,
             extra_models,
             finished: false,
+            _writer_lock: Some(writer_lock),
         })
     }
 
