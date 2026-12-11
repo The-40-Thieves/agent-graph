@@ -86,28 +86,11 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Default transcript store root for a given agent.
+/// Default transcript store root for a given agent, resolved cross-platform.
 #[must_use]
 pub fn default_root(agent: &str) -> PathBuf {
-    let home = home_dir();
-    match agent {
-        AGENT_CLAUDE => home.join(".claude"),
-        AGENT_CODEX => home.join(".codex"),
-        AGENT_ANTIGRAVITY => home.join(".gemini"),
-        AGENT_HERMES => home.join(".hermes"),
-        AGENT_GROK => home.join(".grok"),
-        AGENT_MUSE => home.join(".local").join("share").join("muse"),
-        AGENT_DROID => home.join(".factory"),
-        AGENT_CLAUDE_DESKTOP => claude_desktop::default_claude_desktop_root(&home),
-        AGENT_OPENCODE => home.join(".local").join("share").join("opencode"),
-        AGENT_COPILOT => home.join(".copilot"),
-        AGENT_GEMINI_CLI => home.join(".gemini").join("tmp"),
-        AGENT_CURSOR => home.join(".cursor"),
-        AGENT_QWEN => home.join(".qwen"),
-        AGENT_JUNIE => home.join(".junie"),
-        AGENT_CHAT_EXPORT => home.join(".agent-graph").join("exports"),
-        other => home.join(format!(".{other}")),
-    }
+    let env = crate::discovery::HostEnv::from_system();
+    crate::discovery::resolve_default_root(agent, &env)
 }
 
 /// List transcript files for `agent` under `root`.

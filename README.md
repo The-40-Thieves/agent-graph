@@ -7,11 +7,12 @@ Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Dr
 Cargo workspace with three crates:
 
 - `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 15 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
-- `agent-graph` (`crates/agent-graph`): CLI binary (`extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `session-slice`)
+- `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `session-slice`)
 - `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`10` root-isolated tools with token budgets and trust tiers)
 
 ```powershell
 cargo build --release --workspace
+.\target\release\agent-graph.exe discover               # auto-detect vendor session roots on Linux/Windows/macOS
 .\target\release\agent-graph.exe extract                # full build
 .\target\release\agent-graph.exe extract --incremental  # just the delta
 .\target\release\agent-graph.exe status                 # manifest + DB counts
@@ -129,6 +130,8 @@ one conversational root (query 11 checks the invariants).
 
 
 ## Where the data comes from
+
+`agent-graph` automatically probes standard vendor locations across **Linux** (`~/.*`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, Flatpak), **macOS** (`~/.*`, `~/Library/Application Support/*`, XDG), and **Windows** (`%USERPROFILE%\.*`, `%APPDATA%`, `%LOCALAPPDATA%`, MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`), plus vendor environment overrides (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`, `GEMINI_CLI_HOME`, `ANTIGRAVITY_HOME`, `OPENCODE_DATA_DIR`, `COPILOT_HOME`, `CURSOR_HOME`, `HERMES_HOME`, `GROK_HOME`, `MUSE_HOME`, `FACTORY_HOME`, `DROID_HOME`, `CLAUDE_DESKTOP_HOME`, `QWEN_HOME`, `JUNIE_HOME`, `AGENT_GRAPH_EXPORTS_DIR`). Run `agent-graph discover --all` to inspect every probed path on your machine.
 
 | agent | store | shape |
 |---|---|---|

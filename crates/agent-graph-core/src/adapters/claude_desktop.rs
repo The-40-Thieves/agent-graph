@@ -26,6 +26,24 @@ pub fn default_claude_desktop_root(home: &Path) -> PathBuf {
     }
 }
 
+const DESKTOP_NOISY_DIRS: &[&str] = &[
+    "Cache",
+    "CachedData",
+    "Code Cache",
+    "GPUCache",
+    "DawnCache",
+    "Crashpad",
+    "Service Worker",
+    "IndexedDB",
+    "Local Storage",
+    "Session Storage",
+    "blob_storage",
+    "logs",
+    "Dictionaries",
+    "Network",
+    "node_modules",
+];
+
 /// Yield Claude Desktop sidecar metadata files (`local_*.json`).
 #[must_use]
 pub fn iter_claude_desktop(root: &Path) -> Vec<PathBuf> {
@@ -38,7 +56,17 @@ pub fn iter_claude_desktop(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut found = Vec::new();
-    for entry in WalkDir::new(&base).into_iter().flatten() {
+    for entry in WalkDir::new(&base)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| {
+            !e.file_type().is_dir()
+                || e.file_name()
+                    .to_str()
+                    .is_none_or(|n| !DESKTOP_NOISY_DIRS.contains(&n))
+        })
+        .flatten()
+    {
         let p = entry.path();
         if p.is_file()
             && let Some(name) = p.file_name().and_then(|n| n.to_str())
