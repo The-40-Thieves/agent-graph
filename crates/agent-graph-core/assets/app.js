@@ -8,11 +8,19 @@
     currentSessionId: null,
     currentSessionData: null,
     readerTotalSteps: 0,
+    readerBaseOffset: 0,
     readerLoadedSteps: 0,
     readerHasMore: false,
     readerLoadingMore: false,
+    readerRequestSeq: 0,
+    focusSeq: null,
     findHits: [],
     findCursor: -1,
+    liveAbort: null,
+    liveConnected: false,
+    liveLatestRowid: null,
+    liveSeenIds: new Set(),
+    liveItems: [],
   };
 
   function el(tag, cls, text) {
@@ -81,6 +89,9 @@
     if (name === "file-graph" && !$("fg-picker").childElementCount) {
       loadFilePicker();
     }
+    if (name === "live" && !state.liveConnected && !state.liveAbort) {
+      startLiveTail();
+    }
   }
 
   function populateSelect(sel, items, allLabel) {
@@ -107,6 +118,7 @@
       populateSelect($("f-tag"), ov.tags || [], "All tags");
       populateSelect($("a-agent"), ov.agents || [], "All agents");
       populateSelect($("a-source"), ov.sources || [], "All sources");
+      populateSelect($("live-agent"), ov.agents || [], "All agents");
     } catch (err) {
       $("overview-pill").textContent = `Error: ${err.message}`;
     }
@@ -182,21 +194,29 @@
 
   function updateReaderMoreControls() {
     const box = $("reader-more");
-    if (!state.readerHasMore) {
+    if (!state.readerHasMore && state.readerBaseOffset === 0) {
       box.hidden = true;
       return;
     }
     box.hidden = false;
-    $("reader-more-info").textContent =
-      `Showing ${state.readerLoadedSteps} of ${state.readerTotalSteps} steps.`;
+    const startStep = state.readerBaseOffset + 1;
+    const endStep = state.readerBaseOffset + state.readerLoadedSteps;
+    $("reader-more-info").textContent = state.readerBaseOffset > 0
+      ? `Showing ${startStep}–${endStep} of ${state.readerTotalSteps} steps.`
+      : `Showing ${state.readerLoadedSteps} of ${state.readerTotalSteps} steps.`;
+    $("btn-load-start").hidden = state.readerBaseOffset === 0;
+    $("btn-load-more").hidden = !state.readerHasMore;
+    $("btn-load-all").hidden = !state.readerHasMore;
     $("btn-load-more").disabled = state.readerLoadingMore;
     $("btn-load-all").disabled = state.readerLoadingMore;
   }
 
-  function appendStepCards(stepsEl, steps) {
+  function appendStepCards(stepsEl, steps, focusSeq) {
     steps.forEach((st) => {
       const roleCls = st.role === "user" ? "role-user" : st.role === "assistant" ? "role-assistant" : "";
-      const card = el("article", `step-card ${roleCls}`);
+      const isFocused = focusSeq !== null && focusSeq !== undefined && Number(st.seq) === Number(focusSeq);
+      const card = el("article", `step-card ${roleCls}${isFocused ? " is-focused" : ""}`);
+      card.dataset.seq = String(st.seq);
       const head = el("div", "chips");
       head.appendChild(badge(`#${st.seq} ${st.role}`));
       head.appendChild(badge(st.kind));
@@ -256,25 +276,29 @@
         });
         card.appendChild(det);
       }
+      if (card.classList.contains("is-focused")) {
+        card.querySelectorAll("details").forEach((d) => { d.open = true; });
+      }
       stepsEl.appendChild(card);
     });
   }
 
   async function loadMoreSteps(loadAll) {
     const sid = state.currentSessionId;
+    const reqSeq = state.readerRequestSeq;
     if (!sid || !state.readerHasMore || state.readerLoadingMore) return;
     state.readerLoadingMore = true;
     updateReaderMoreControls();
     const stepsEl = $("reader-steps");
     try {
-      while (state.currentSessionId === sid && state.readerHasMore) {
-        const offset = state.readerLoadedSteps;
+      while (state.currentSessionId === sid && state.readerRequestSeq === reqSeq && state.readerHasMore) {
+        const offset = state.readerBaseOffset + state.readerLoadedSteps;
         const page = await apiGet(
           `/api/sessions/${encodeURIComponent(sid)}?limit=400&offset=${offset}`
         );
-        if (state.currentSessionId !== sid) return;
+        if (state.currentSessionId !== sid || state.readerRequestSeq !== reqSeq) return;
         const nextSteps = page.steps || [];
-        appendStepCards(stepsEl, nextSteps);
+        appendStepCards(stepsEl, nextSteps, state.focusSeq);
         if (state.currentSessionData && Array.isArray(state.currentSessionData.steps)) {
           state.currentSessionData.steps.push(...nextSteps);
         }
@@ -283,27 +307,39 @@
         state.readerHasMore = Boolean(page.has_more) && nextSteps.length > 0;
         if (!loadAll) break;
       }
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         runFindInSession();
       }
     } catch (err) {
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         setStateBox("reader-state", `Failed loading additional steps: ${err.message}`, true);
       }
     } finally {
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         state.readerLoadingMore = false;
         updateReaderMoreControls();
       }
     }
   }
 
-  async function openSession(sessionId) {
+  async function openSession(sessionId, focusSeq = null) {
+    const reqSeq = ++state.readerRequestSeq;
+    const normalizedSeq = focusSeq !== null && focusSeq !== undefined && !Number.isNaN(Number(focusSeq))
+      ? Number(focusSeq)
+      : null;
     state.currentSessionId = sessionId;
+    state.focusSeq = normalizedSeq;
     state.readerTotalSteps = 0;
+    state.readerBaseOffset = 0;
     state.readerLoadedSteps = 0;
     state.readerHasMore = false;
     state.readerLoadingMore = false;
+    const nextHash = normalizedSeq !== null
+      ? `#session=${encodeURIComponent(sessionId)}&seq=${encodeURIComponent(normalizedSeq)}`
+      : `#session=${encodeURIComponent(sessionId)}`;
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
     switchView("reader");
     const stepsEl = $("reader-steps");
     const ctxEl = $("reader-context");
@@ -315,8 +351,9 @@
     setStateBox("reader-state", "Loading transcript, subagents & linked commits…", false);
 
     try {
-      const data = await apiGet(`/api/sessions/${encodeURIComponent(sessionId)}?limit=400`);
-      if (state.currentSessionId !== sessionId) return;
+      const aroundParam = normalizedSeq !== null ? `&around_seq=${encodeURIComponent(normalizedSeq)}` : "";
+      const data = await apiGet(`/api/sessions/${encodeURIComponent(sessionId)}?limit=400${aroundParam}`);
+      if (state.currentSessionId !== sessionId || state.readerRequestSeq !== reqSeq) return;
       state.currentSessionData = data;
       setStateBox("reader-state", null, false);
 
@@ -376,6 +413,7 @@
 
       const steps = data.steps || [];
       state.readerTotalSteps = Number(data.total_steps ?? steps.length);
+      state.readerBaseOffset = Number(data.offset ?? 0);
       state.readerLoadedSteps = steps.length;
       state.readerHasMore = Boolean(data.has_more);
       if (!steps.length) {
@@ -384,9 +422,15 @@
         return;
       }
 
-      appendStepCards(stepsEl, steps);
+      appendStepCards(stepsEl, steps, normalizedSeq);
       updateReaderMoreControls();
       runFindInSession();
+      if (normalizedSeq !== null) {
+        const focusEl = Array.from(stepsEl.children).find((node) => node.dataset.seq === String(normalizedSeq));
+        if (focusEl) {
+          focusEl.scrollIntoView({ block: "center" });
+        }
+      }
     } catch (err) {
       if (state.currentSessionId === sessionId) {
         setStateBox("reader-state", `Failed to load session: ${err.message}`, true);
@@ -690,11 +734,20 @@
       // Build interactive SVG: Agents -> Sessions -> Anchored Commits
       const agents = Array.from(new Set(touches.map((t) => t.agent)));
       const sessions = [];
-      const sessSeen = new Set();
+      const sessMap = new Map();
       touches.forEach((t) => {
-        if (!sessSeen.has(t.session_id)) {
-          sessSeen.add(t.session_id);
-          sessions.push({ id: t.session_id, agent: t.agent, label: `${t.agent}: ${t.session_id.slice(0, 12)}` });
+        const existing = sessMap.get(t.session_id);
+        if (!existing) {
+          const entry = {
+            id: t.session_id,
+            agent: t.agent,
+            label: `${t.agent}: ${t.session_id.slice(0, 12)}`,
+            step_seq: t.step_seq ?? null,
+          };
+          sessMap.set(t.session_id, entry);
+          sessions.push(entry);
+        } else if (existing.step_seq === null && t.step_seq !== null && t.step_seq !== undefined) {
+          existing.step_seq = t.step_seq;
         }
       });
       const commits = [];
@@ -770,7 +823,7 @@
         }
         const g = document.createElementNS(svgNS, "g");
         g.style.cursor = "pointer";
-        g.addEventListener("click", () => openSession(s.id));
+        g.addEventListener("click", () => openSession(s.id, s.step_seq));
         const r = document.createElementNS(svgNS, "rect");
         r.setAttribute("x", "290");
         r.setAttribute("y", String(y));
@@ -831,9 +884,12 @@
         tr.insertCell().textContent = t.ts || "-";
         tr.insertCell().appendChild(badge(t.agent));
         tr.insertCell().textContent = `${t.op} (${t.fidelity})`;
-        const sBtn = el("button", "btn-ghost", t.session_id.slice(0, 16));
+        const btnText = t.step_seq !== null && t.step_seq !== undefined
+          ? `${t.session_id.slice(0, 14)} #${t.step_seq}`
+          : t.session_id.slice(0, 16);
+        const sBtn = el("button", "btn-ghost", btnText);
         sBtn.type = "button";
-        sBtn.addEventListener("click", () => openSession(t.session_id));
+        sBtn.addEventListener("click", () => openSession(t.session_id, t.step_seq ?? null));
         tr.insertCell().appendChild(sBtn);
 
         const cCell = tr.insertCell();
@@ -857,6 +913,193 @@
     }
   }
 
+  // ---------------- 5. Live Session Tail (SSE) ----------------
+
+  function setLiveStatus(text, isLive) {
+    const pill = $("live-status");
+    pill.textContent = text;
+    pill.classList.toggle("is-live", Boolean(isLive));
+    $("btn-live-toggle").textContent = isLive ? "Disconnect" : "Connect";
+  }
+
+  function renderLiveFeed() {
+    const feed = $("live-feed");
+    clear(feed);
+    if (!state.liveItems.length) {
+      if (state.liveConnected) {
+        setStateBox("live-state", "Connected. Waiting for new matching session steps…", false);
+      }
+      return;
+    }
+    setStateBox("live-state", null, false);
+    state.liveItems
+      .slice()
+      .reverse()
+      .forEach((item) => {
+        const card = el("article", `step-card ${item.role === "user" ? "role-user" : item.role === "assistant" ? "role-assistant" : ""}`);
+        const top = el("div", "live-item-head");
+        const chips = el("div", "chips");
+        chips.appendChild(badge(item.agent, "ok"));
+        chips.appendChild(badge(`#${item.seq} ${item.role}`));
+        chips.appendChild(badge(item.kind));
+        if (item.ts) chips.appendChild(badge(item.ts));
+        if (item.input_tokens !== null && item.input_tokens !== undefined) {
+          chips.appendChild(badge(`in:${item.input_tokens}`));
+        }
+        if (item.output_tokens !== null && item.output_tokens !== undefined) {
+          chips.appendChild(badge(`out:${item.output_tokens}`));
+        }
+        top.appendChild(chips);
+        const jumpBtn = el("button", "btn-ghost", "Jump to step →");
+        jumpBtn.type = "button";
+        jumpBtn.addEventListener("click", () => openSession(item.session_id, item.seq));
+        top.appendChild(jumpBtn);
+        card.appendChild(top);
+        const titleLine = item.session_title
+          ? `${item.session_title} (${item.session_id.slice(0, 12)})`
+          : item.session_id;
+        card.appendChild(el("div", "muted", titleLine));
+        if (item.preview) {
+          card.appendChild(el("pre", "", item.preview));
+        }
+        feed.appendChild(card);
+      });
+  }
+
+  function handleLiveSseEvent(eventName, dataText) {
+    if (!dataText) return;
+    let payload = null;
+    try {
+      payload = JSON.parse(dataText);
+    } catch (_) {
+      return;
+    }
+    if (eventName === "error") {
+      setStateBox("live-state", payload.error || "Live stream error", true);
+      return;
+    }
+    if (eventName === "snapshot") {
+      state.liveLatestRowid = payload.latest_rowid ?? null;
+      state.liveItems = (payload.items || []).slice(-200);
+      state.liveSeenIds = new Set(state.liveItems.map((it) => it.step_id));
+      renderLiveFeed();
+      return;
+    }
+    if (eventName === "steps") {
+      state.liveLatestRowid = payload.latest_rowid ?? state.liveLatestRowid;
+      const incoming = (payload.items || []).filter((it) => {
+        if (!it || !it.step_id || state.liveSeenIds.has(it.step_id)) return false;
+        state.liveSeenIds.add(it.step_id);
+        return true;
+      });
+      if (incoming.length) {
+        state.liveItems = state.liveItems.concat(incoming).slice(-200);
+        if (state.liveSeenIds.size > 4000) {
+          state.liveSeenIds = new Set(state.liveItems.map((it) => it.step_id));
+        }
+        renderLiveFeed();
+      }
+    }
+  }
+
+  function stopLiveTail() {
+    if (state.liveAbort) {
+      state.liveAbort.abort();
+      state.liveAbort = null;
+    }
+    state.liveConnected = false;
+    setLiveStatus("Disconnected", false);
+  }
+
+  async function startLiveTail(retried) {
+    stopLiveTail();
+    const ctrl = new AbortController();
+    state.liveAbort = ctrl;
+    setLiveStatus("Connecting…", true);
+    setStateBox("live-state", "Connecting to read-only SSE live stream…", false);
+
+    const params = new URLSearchParams();
+    if ($("live-agent").value) params.set("agent", $("live-agent").value);
+    if ($("live-session").value.trim()) params.set("session_id", $("live-session").value.trim());
+    params.set("limit", "40");
+    params.set("poll_ms", "1500");
+
+    const headers = { Accept: "text/event-stream" };
+    if (state.authToken) headers["X-Agent-Graph-Token"] = state.authToken;
+
+    try {
+      const res = await fetch(`/api/live?${params.toString()}`, {
+        headers,
+        signal: ctrl.signal,
+      });
+      if (res.status === 401 && !retried) {
+        const entered = window.prompt("Authentication required. Enter agent-graph UI token:");
+        if (entered && entered.trim()) {
+          state.authToken = entered.trim();
+          sessionStorage.setItem("ag_ui_token", state.authToken);
+          return startLiveTail(true);
+        }
+      }
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      state.liveConnected = true;
+      setLiveStatus("Live", true);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (state.liveAbort === ctrl) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        buf = buf.replace(/\r\n/g, "\n");
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const rawEvent = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let evtName = "message";
+          const dataLines = [];
+          rawEvent.split("\n").forEach((line) => {
+            if (!line || line.startsWith(":")) return;
+            if (line.startsWith("event:")) {
+              evtName = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          });
+          if (dataLines.length) {
+            handleLiveSseEvent(evtName, dataLines.join("\n"));
+          }
+        }
+      }
+      if (state.liveAbort === ctrl) {
+        state.liveAbort = null;
+        state.liveConnected = false;
+        setLiveStatus("Disconnected", false);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (state.liveAbort === ctrl) {
+        state.liveAbort = null;
+        state.liveConnected = false;
+        setLiveStatus("Disconnected", false);
+        setStateBox("live-state", `Live stream disconnected: ${err.message}`, true);
+      }
+    }
+  }
+
+  function parseHashTarget() {
+    const raw = (window.location.hash || "").replace(/^#/, "");
+    if (!raw) return null;
+    const params = new URLSearchParams(raw);
+    const sid = params.get("session");
+    if (!sid) return null;
+    const seqRaw = params.get("seq");
+    const seq = seqRaw !== null && seqRaw !== "" && !Number.isNaN(Number(seqRaw)) ? Number(seqRaw) : null;
+    return { sessionId: sid, seq };
+  }
+
   // ---------------- Event Wiring ----------------
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -876,6 +1119,9 @@
   $("btn-collapse-all").addEventListener("click", () => {
     document.querySelectorAll("#reader-steps details").forEach((d) => { d.open = false; });
   });
+  $("btn-load-start").addEventListener("click", () => {
+    if (state.currentSessionId) openSession(state.currentSessionId, null);
+  });
   $("btn-load-more").addEventListener("click", () => loadMoreSteps(false));
   $("btn-load-all").addEventListener("click", () => loadMoreSteps(true));
   $("btn-load-analytics").addEventListener("click", loadAnalytics);
@@ -883,6 +1129,28 @@
   $("fg-path").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") loadFileHistoryGraph();
   });
+  $("btn-live-toggle").addEventListener("click", () => {
+    if (state.liveConnected || state.liveAbort) stopLiveTail();
+    else startLiveTail();
+  });
+  $("btn-live-clear").addEventListener("click", () => {
+    state.liveItems = [];
+    renderLiveFeed();
+  });
+  $("live-agent").addEventListener("change", () => {
+    if (state.liveConnected || state.liveAbort) startLiveTail();
+  });
+  $("live-session").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") startLiveTail();
+  });
+  window.addEventListener("hashchange", () => {
+    const target = parseHashTarget();
+    if (target) openSession(target.sessionId, target.seq);
+  });
 
-  loadOverview().then(loadSessions);
+  loadOverview().then(() => {
+    loadSessions();
+    const target = parseHashTarget();
+    if (target) openSession(target.sessionId, target.seq);
+  });
 })();

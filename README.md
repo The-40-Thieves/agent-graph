@@ -522,7 +522,7 @@ agent-graph ui --bind 127.0.0.1 --port 8787
 ```
 
 - **Strict local/tailnet bind guard**: accepts only loopback (`127.0.0.1`, `::1`) or Tailscale tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses, runs strictly read-only (`GET` routes + DuckDB `AccessMode::ReadOnly` + `Content-Security-Policy: default-src 'self'`), and redacts credentials by default.
-- **Four integrated views**: Project/Session Browser (agent, source, commit, and tag badges), Threaded Session Reader (collapsible thinking/tool calls, syntax-highlighted diffs, nested subagents, per-message token/cost chips, auto-expanding Find-in-session), `THE-1833` Analytics views, and the **File-History Provenance Graph** linking agents, sessions, touches, and commits.
+- **Five integrated views**: Project/Session Browser (agent, source, commit, and tag badges), Threaded Session Reader (collapsible thinking/tool calls, syntax-highlighted diffs, nested subagents, per-message token/cost chips, auto-expanding Find-in-session, and `#session=<ID>&seq=<SEQ>` deep-link anchoring via `around_seq`), `THE-1833` Analytics views, the **File-History Provenance Graph** (click any touch or session node to jump directly to the exact step diff), and **Live Tail** (`GET /api/live` SSE feed of newly ingested steps).
 
 ## Remaining roadmap notes
 

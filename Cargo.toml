@@ -23,6 +23,7 @@ clap = { version = "4", features = ["derive"] }
 duckdb = { version = "~1.20001", features = ["bundled"] }
 ed25519-dalek = "3.0"
 fancy-regex = "0.14"
+futures-core = "0.3"
 getrandom = "0.4"
 globset = "0.4"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
@@ -35,6 +36,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net", "time"] }
 walkdir = "2"
 zstd = "0.13"

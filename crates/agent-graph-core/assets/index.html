@@ -21,6 +21,7 @@
       <button type="button" class="tab-btn" data-view="reader">Session Reader</button>
       <button type="button" class="tab-btn" data-view="analytics">Analytics</button>
       <button type="button" class="tab-btn" data-view="file-graph">File-History Graph</button>
+      <button type="button" class="tab-btn" data-view="live">Live Tail</button>
     </nav>
     <div class="status-pill" id="overview-pill" aria-live="polite">Loading store…</div>
   </header>
@@ -83,6 +84,7 @@
       <div id="reader-more" class="panel reader-more" hidden>
         <span id="reader-more-info" class="muted"></span>
         <div class="chips">
+          <button type="button" id="btn-load-start" class="btn-ghost" hidden>View from step #1</button>
           <button type="button" id="btn-load-more" class="btn-ghost">Load next 400 steps</button>
           <button type="button" id="btn-load-all" class="btn-primary">Load all remaining</button>
         </div>
@@ -139,6 +141,35 @@
       <div id="fg-state" class="state-box" hidden></div>
       <div id="fg-svg-wrap" class="panel svg-panel" hidden></div>
       <div id="fg-details" class="stack"></div>
+    </section>
+
+    <!-- 5. Live Session Tail (SSE) -->
+    <section id="view-live" class="view" hidden aria-labelledby="live-heading">
+      <div class="panel filters">
+        <div class="analytics-top">
+          <div>
+            <h2 id="live-heading">Live Read-Only Session Tail</h2>
+            <p class="subtitle">Streaming newly ingested steps over SSE from read-only DuckDB (secrets redacted).</p>
+          </div>
+          <div class="chips">
+            <span id="live-status" class="status-pill" aria-live="polite">Disconnected</span>
+            <button type="button" id="btn-live-toggle" class="btn-primary">Connect</button>
+            <button type="button" id="btn-live-clear" class="btn-ghost">Clear</button>
+          </div>
+        </div>
+        <div class="filter-row compact">
+          <label>
+            <span>Agent filter</span>
+            <select id="live-agent"><option value="">All agents</option></select>
+          </label>
+          <label class="grow">
+            <span>Session ID (optional)</span>
+            <input id="live-session" type="search" placeholder="Filter by exact session_id">
+          </label>
+        </div>
+      </div>
+      <div id="live-state" class="state-box" hidden></div>
+      <div id="live-feed" class="thread" role="log" aria-live="polite"></div>
     </section>
   </main>
 
