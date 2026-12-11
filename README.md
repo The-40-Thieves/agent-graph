@@ -291,7 +291,7 @@ connection strings, 5 AWS access keys, 4 OpenAI keys, 2 Google keys.
 That count is per run, so an incremental pass reports only what it found in the
 transcripts it re-read. The corpus total comes from a full build.
 
-`--text redacted` (the default) applies the secret filter with tiered retention (`THE-1827`): user/assistant messages keep full redacted text (64 KB ceiling), failed tool results keep 16 KB (8 KB head + 8 KB tail), and successful/other steps keep a 2 KB preview. `--text compat-preview` stores 2 KB redacted previews across all steps, `--text none` stores no text at all (safest if you only want the graph), and `--text raw` disables the filter and warns you.
+`--text redacted` (the default) applies the secret filter with tiered retention: user/assistant messages keep full redacted text (64 KB ceiling), failed tool results keep 16 KB (8 KB head + 8 KB tail), and successful/other steps keep a 2 KB preview. `--text compat-preview` stores 2 KB redacted previews across all steps, `--text none` stores no text at all (safest if you only want the graph), and `--text raw` disables the filter and warns you.
 
 Redaction is pattern-based, so treat it as risk reduction, not a guarantee. The
 database is a second copy of everything those transcripts contain — keep it
@@ -371,7 +371,7 @@ which rows to delete before inserting the new ones.
   `crates/agent-graph-core/tests/incremental_and_migrate.rs` suite verifies
   incremental builds keep pruned history and migrate `v1` databases in place.
 - **A vanished transcript keeps its rows.** Agents prune their own history, so
-  once a source is gone the graph is the only copy (THE-1827). The manifest
+  once a source is gone the graph is the only copy. The manifest
   keeps the entry and marks it `pruned`; the rows stay. A transcript that
   reappears, moved or restored, replaces its archived copy by session id.
 - **A full rebuild refuses to erase pruned history.** If any session in the
@@ -405,7 +405,7 @@ passes and then held steady. A full rebuild compacts it.
 
 Chat history cannot stream at all: it comes from periodic manual exports.
 
-## Search & Indexing (`THE-1831`)
+## Search & Indexing
 
 `agent-graph` pairs read-only DuckDB storage with an atomically refreshed SQLite FTS5 + embedding sidecar at `~/.agent-graph/indexes/search_index.sqlite` (`index`, `search`, `related`, and `search-eval`, plus the MCP `search` tool):
 
@@ -422,12 +422,12 @@ agent-graph search-eval --live                                    # before/after
 - **Embeddings fail-open**: configurable via `AGENT_GRAPH_EMBED_URL` / `AGENT_GRAPH_EMBED_MODEL` (`embeddinggemma` default, loopback HTTP `/api/embed` or `/v1/embeddings`); fails open to BM25 whenever vectors or local model runtimes are absent.
 - **Reference corpus build**: 701,601 steps / 1,452 sessions / 42,170 file links indexed in 20.1s (42ms freshness check).
 
-| Eval Suite (`THE-1831`, 7 fixed categories) | Hit@1 | Recall@5 | MRR | Zero-Result | Median Latency |
+| Eval Suite (7 fixed categories) | Hit@1 | Recall@5 | MRR | Zero-Result | Median Latency |
 |---|---|---|---|---|---|
 | Legacy baseline (`ILIKE` over 2 KB preview) | 0.0% | 0.0% | 0.000 | 100.0% | 3.49 ms |
 | New engine (`exact` + `bm25` + `hybrid RRF`) | 100.0% | 100.0% | 1.000 | 0.0% | 31.19 ms |
 
-## Freshness, Operations & Privacy (`THE-1837`)
+## Freshness, Operations & Privacy
 
 ### Freshness automation & low-priority scheduling
 - **`agent-graph refresh`**: Runs incremental extraction + raw mirror capture + SQLite FTS5 search index refresh in one pass.
@@ -455,7 +455,7 @@ Excluding a noisy agent persists into `~/.agent-graph/ops.json`, skips future sc
 - **Zero-secret rotation report**: Extractions with secret hits (or `--rotation-report <PATH>`) write `~/.agent-graph/secret-rotation-report.json` with `(kind, 8-char SHA-256 fingerprint_prefix, occurrences, agents, sessions, source_paths)` — zero raw secret material stored.
 - **Independent export redaction**: `agent-graph session-slice --redaction full|off` (and `McpService` `get_session` / `pack` via `RedactionPolicy`) apply output redaction independently of how DuckDB was indexed.
 
-## Memory, Instruction Files, Skills Inventory & Active Memory Loop (`THE-1835`)
+## Memory, Instruction Files, Skills Inventory & Active Memory Loop
 
 ```powershell
 agent-graph skills                                # symlink-resolved skills, plugin owners, usage counts, unused/missing & model pins
@@ -471,7 +471,7 @@ agent-graph brief --repo . --budget 1000 --format prompt   # token-budgeted Sess
 - **Memories & instructions in search (`SCHEMA_VERSION = 3`)**: indexes redacted live instruction files and Claude/Codex memories alongside transcripts (`content_kind = 'instruction' | 'memory' | 'transcript'`) with deep links to producing and last-modifying sessions.
 - **Lessons lifecycle & active push+pull loop**: tracks durable lesson states (`candidate` → `verified` → `deprecated` in `~/.agent-graph/lessons-state.json`) so verified lessons outrank candidates and deprecated lessons stay suppressed. Pair with `hooks/session-start.{sh,ps1}` (`SessionStart` → budgeted `brief` / compaction `session-slice`) and `hooks/pre-compact.{sh,ps1}` (`PreCompact` → `refresh` + `lessons`) for automatic context injection across agent turns.
 
-## Token, Cost & Efficiency Analytics (`THE-1833`)
+## Token, Cost & Efficiency Analytics
 
 > **Note:** Cost columns (`steps.cost_usd`, `steps.cost_source`) and analytics reports show **list-price estimates** based on public API rate cards, **not subscription charges**. Unknown models remain visibly `unpriced`, and metrics unsupported by an agent render `n/a (<reason>)` rather than `0`.
 
@@ -485,7 +485,7 @@ agent-graph digest --days 7 --out-file digest.md  # generate vault-ready Markdow
 - **Token capture**: Claude Code `usage`, Codex `token_count` attached to the preceding assistant turn (without double counting), Grok `updates.jsonl`, and Hermes `state.db`.
 - **Windmill digest job**: see `hooks/windmill-weekly-digest.sh`.
 
-## Git Anchoring & Line Attribution (`THE-1836`)
+## Git Anchoring & Line Attribution
 
 ```powershell
 agent-graph anchor --repo . --write-notes         # link sessions <-> commits, compute agent/human line attribution, union-merge git notes
@@ -502,7 +502,7 @@ agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/
 - **Agent vs human attribution & CI gates**: compares commit diff additions against agent edit/patch payloads to compute `agent_lines`, `human_lines`, `attribution_ratio`, per-line `blame`, and `verify-pr` policy checks (exit code `2` on invalid/replayed/unsigned protected paths).
 - **Commit-backed trust tiers**: `file_history`, `list_sessions`, `get_session`, `pack`, and `search` surface linked commit provenance and upgrade trust tiers (`landed` → `trusted`, `reverted` → `failed`).
 
-## Session Operations (`THE-1834`)
+## Session Operations
 
 ```powershell
 agent-graph resume --session-id <ID> [--dry-run]                       # claude --resume, codex resume, grok --resume, agy --conversation
@@ -518,18 +518,18 @@ agent-graph expand --session-id <ID> --seq 12 --before 5 --after 5
 - **Structured Handoff Packets v2 (`transfer --mode packet`)**: emits an `agent-graph.handoff-packet.v2` Markdown + `.packet.json` summary containing redacted `objective`, `current_state`, deduplicated `files_touched`, `failed_tools_and_open_issues`, bookmarks, verified project lessons, and trailing turns.
 - **Contention-Free Windows DuckDB Swaps & Embedder Batching**: incremental/full DB refreshes fall back cleanly to copy-on-write shadow staging when concurrent readers hold file locks while readers retry transiently; `LocalHttpEmbedder` supports batched chunking, transient `429/5xx` retries, out-of-order OpenAI `index` sorting, and embedder model/dimension telemetry (`embedder_dim`, `embeddings_reused`, `embeddings_computed`, `embedder_model_changed`).
 
-## Local Read-Only Web UI (`THE-1838`)
+## Local Read-Only Web UI
 
 ```powershell
 agent-graph ui --bind 127.0.0.1 --port 8787
 ```
 
 - **Strict local/tailnet bind guard**: accepts only loopback (`127.0.0.1`, `::1`) or Tailscale tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses, runs strictly read-only (`GET` routes + DuckDB `AccessMode::ReadOnly` + `Content-Security-Policy: default-src 'self'`), and redacts credentials by default.
-- **Five integrated views**: Project/Session Browser (agent, source, commit, and tag badges), Threaded Session Reader (collapsible thinking/tool calls, syntax-highlighted diffs, nested subagents, per-message token/cost chips, auto-expanding Find-in-session, and `#session=<ID>&seq=<SEQ>` deep-link anchoring via `around_seq`), `THE-1833` Analytics views, the **File-History Provenance Graph** (click any touch or session node to jump directly to the exact step diff), and **Live Tail** (`GET /api/live` SSE feed of newly ingested steps).
+- **Five integrated views**: Project/Session Browser (agent, source, commit, and tag badges), Threaded Session Reader (collapsible thinking/tool calls, syntax-highlighted diffs, nested subagents, per-message token/cost chips, auto-expanding Find-in-session, and `#session=<ID>&seq=<SEQ>` deep-link anchoring via `around_seq`), Analytics views, the **File-History Provenance Graph** (click any touch or session node to jump directly to the exact step diff), and **Live Tail** (`GET /api/live` SSE feed of newly ingested steps).
 
 ## Remaining roadmap notes
 
-- **Multi-host sync**: additive remote Linux / workstation corpus sync with remote DuckLake / Hermes sync (`THE-1941`).
+- **Multi-host sync**: additive remote Linux / workstation corpus sync with remote DuckLake / Hermes sync.
 - **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
 - Antigravity has no `thread_id` grouping beyond one transcript per brain
   session, so resumed Antigravity work is not linked the way Codex threads are.

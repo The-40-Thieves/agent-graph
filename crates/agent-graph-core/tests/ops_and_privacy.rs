@@ -638,7 +638,7 @@ fn legacy_manifest_missing_redaction_mode_triggers_full_privacy_rebuild() {
     };
     load_full(&db_path, &[emit], false).unwrap();
 
-    // Write pre-THE-1837 manifest JSON lacking `redaction_mode`.
+    // Write legacy manifest JSON lacking `redaction_mode`.
     let fp = current_fingerprint(false);
     let legacy_json = serde_json::json!({
         "version": MANIFEST_VERSION,

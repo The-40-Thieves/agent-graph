@@ -1,4 +1,4 @@
-//! Standalone and host-pluggable MCP server surface for agent-graph (`THE-1832`).
+//! Standalone and host-pluggable MCP server surface for agent-graph.
 
 use agent_graph_core::adapters::home_dir;
 use agent_graph_core::host::{

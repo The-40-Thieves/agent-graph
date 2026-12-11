@@ -1,6 +1,5 @@
 //! Transport-agnostic MCP service surface with repo-root isolation, advisory trust tiers,
-//! token budgets, field projection, structured errors, redaction metadata, and compaction slices
-//! (`THE-1832`).
+//! token budgets, field projection, structured errors, redaction metadata, and compaction slices.
 
 use crate::host::{
     AnalyticsFilter, CallerIdentity, FileHistoryQuery, HostContext, PackRequest, RegisteredRoot,
@@ -82,7 +81,7 @@ pub fn parse_timestamp_utc(raw: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Compute advisory trust tier from explicit health, provenance, pruning state, and recency.
-/// Advisory trust tier with optional git commit provenance override (`THE-1836`).
+/// Advisory trust tier with optional git commit provenance override.
 #[must_use]
 pub fn compute_trust_tier_with_commit(
     ts: Option<&str>,

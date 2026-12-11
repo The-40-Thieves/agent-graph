@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Windmill weekly analytics digest job (`THE-1833`).
+# Windmill weekly analytics digest job.
 # Writes a vault-ready Markdown digest (list-price cost estimates, cache hit ratio,
 # per-agent scorecard with explicit n/a reasons, skill/MCP usage, timeline & incidents).
 #

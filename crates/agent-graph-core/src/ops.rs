@@ -1,5 +1,5 @@
 //! Freshness automation, health/doctor diagnostics, fingerprint-gated repairs,
-//! noisy-agent exclusion config, stale-on-read catch-up, and self-test (`THE-1837`).
+//! noisy-agent exclusion config, stale-on-read catch-up, and self-test.
 
 use crate::adapters::{ALL_AGENTS, claude_code::parse_claude_code};
 use crate::host::{

@@ -1,4 +1,4 @@
-//! Integration and fixture tests covering all connectors added for THE-1828.
+//! Integration and fixture tests covering all harness connectors.
 
 use agent_graph_core::adapters::{iter_agent_files, parse_agent_file};
 use agent_graph_core::store::{load_full, read_counts};

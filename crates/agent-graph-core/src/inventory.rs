@@ -1,6 +1,6 @@
 //! Skills inventory (symlink-resolved, plugin-attributed, usage-counted, model-pin aware),
 //! live instruction-file & agent-memory discovery with session provenance, redacted `plur`
-//! lessons-mining candidates, and pre-task briefs (`THE-1835`).
+//! lessons-mining candidates, and pre-task briefs.
 
 use crate::adapters::{AGENT_CLAUDE, AGENT_CODEX, home_dir};
 use crate::model::take_chars;
