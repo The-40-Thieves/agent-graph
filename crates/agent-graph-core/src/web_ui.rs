@@ -23,14 +23,16 @@ use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -1100,7 +1102,7 @@ pub fn query_session_detail(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        before_count.saturating_sub(limit / 2)
+        before_count.saturating_sub(limit / 2).max(0)
     } else {
         0
     };
@@ -1516,6 +1518,7 @@ pub struct LiveStreamParams {
     pub limit: Option<usize>,
     pub poll_ms: Option<u64>,
     pub since_rowid: Option<i64>,
+    pub db_generation: Option<String>,
     pub once: Option<bool>,
 }
 
@@ -1539,8 +1542,62 @@ pub struct LiveStepItem {
 #[derive(Debug, Serialize)]
 pub struct LiveSnapshotPayload {
     pub latest_rowid: i64,
+    pub db_generation: String,
     pub reset: bool,
     pub items: Vec<LiveStepItem>,
+}
+
+const MAX_KNOWN_LIVE_STEPS: usize = 20_000;
+
+struct KnownStepCache {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl KnownStepCache {
+    fn new() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    fn insert(&mut self, step_id: String) -> bool {
+        if !self.set.insert(step_id.clone()) {
+            return false;
+        }
+        self.order.push_back(step_id);
+        while self.order.len() > MAX_KNOWN_LIVE_STEPS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
+fn db_file_generation(db_path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(db_path) else {
+        return "missing".to_string();
+    };
+    #[cfg(unix)]
+    {
+        format!("ino:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        format!("cr:{created}")
+    }
 }
 
 fn truncate_live_preview(text: &str, max_chars: usize) -> String {
@@ -1551,11 +1608,37 @@ fn truncate_live_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn seed_known_step_ids(con: &Connection, cache: &mut KnownStepCache) {
+    cache.clear();
+    let sql = format!(
+        "SELECT step_id FROM (SELECT step_id, rowid FROM steps ORDER BY rowid DESC LIMIT {MAX_KNOWN_LIVE_STEPS}) sub ORDER BY rowid ASC"
+    );
+    if let Ok(mut stmt) = con.prepare(&sql)
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(step_id) = r.get::<_, String>(0) {
+                cache.insert(step_id);
+            }
+        }
+    }
+}
+
 pub fn query_live_steps(
     st: &UiState,
     q: &LiveStreamParams,
     since_rowid: Option<i64>,
 ) -> anyhow::Result<LiveSnapshotPayload> {
+    query_live_steps_internal(st, q, since_rowid, None)
+}
+
+fn query_live_steps_internal(
+    st: &UiState,
+    q: &LiveStreamParams,
+    since_rowid: Option<i64>,
+    mut cache: Option<&mut KnownStepCache>,
+) -> anyhow::Result<LiveSnapshotPayload> {
+    let db_generation = db_file_generation(&st.db_path);
     let con = open_ro(&st.db_path)?;
     let v1 = is_schema_v1(&st.db_path)?;
     let has_cost = !v1 && has_step_cost(&con);
@@ -1567,35 +1650,19 @@ pub fn query_live_steps(
         )
         .unwrap_or(-1);
 
-    // If DuckDB was rebuilt with fewer rows, fall back to a fresh snapshot cursor.
-    let effective_since = since_rowid.filter(|&rid| rid <= max_rowid);
+    let gen_mismatch = q
+        .db_generation
+        .as_deref()
+        .is_some_and(|g| !g.is_empty() && g != db_generation);
+
+    // If DuckDB was replaced (file generation changed or fewer rows), fall back to a fresh snapshot.
+    let effective_since = if gen_mismatch {
+        None
+    } else {
+        since_rowid.filter(|&rid| rid <= max_rowid)
+    };
     let reset = since_rowid.is_some() && effective_since.is_none();
 
-    let mut wheres = Vec::new();
-    let mut bind_vals: Vec<DuckVal> = Vec::new();
-    if let Some(agent) = q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        wheres.push("s.agent = ?".to_string());
-        bind_vals.push(DuckVal::Text(agent.to_string()));
-    }
-    if let Some(sid) = q
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        wheres.push("stp.session_id = ?".to_string());
-        bind_vals.push(DuckVal::Text(sid.to_string()));
-    }
-    if let Some(rid) = effective_since {
-        wheres.push("stp.rowid > ?".to_string());
-        bind_vals.push(DuckVal::BigInt(rid));
-    }
-
-    let where_sql = if wheres.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", wheres.join(" AND "))
-    };
     let tok_sql = if v1 {
         "NULL::BIGINT, NULL::BIGINT"
     } else {
@@ -1606,63 +1673,155 @@ pub fn query_live_steps(
     } else {
         "NULL::DOUBLE"
     };
-    let limit = q
-        .limit
-        .unwrap_or(if effective_since.is_some() { 50 } else { 40 })
-        .clamp(1, 200) as i64;
-    let order_sql = if effective_since.is_some() {
-        "ORDER BY stp.rowid ASC"
-    } else {
-        "ORDER BY coalesce(stp.ts, s.started_at) DESC NULLS LAST, stp.rowid DESC"
+    let agent_filter = q
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let session_filter = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some(start_rid) = effective_since else {
+        if let Some(c) = cache.as_deref_mut() {
+            seed_known_step_ids(&con, c);
+        }
+
+        let mut wheres = Vec::new();
+        let mut bind_vals: Vec<DuckVal> = Vec::new();
+        if let Some(ref agent) = agent_filter {
+            wheres.push("s.agent = ?".to_string());
+            bind_vals.push(DuckVal::Text(agent.clone()));
+        }
+        if let Some(ref sid) = session_filter {
+            wheres.push("stp.session_id = ?".to_string());
+            bind_vals.push(DuckVal::Text(sid.clone()));
+        }
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", wheres.join(" AND "))
+        };
+        let limit = q.limit.unwrap_or(40).clamp(1, 200) as i64;
+        let sql = format!(
+            "SELECT stp.rowid::BIGINT, stp.session_id, s.title, s.agent, stp.step_id, \
+                    stp.seq::BIGINT, coalesce(stp.role, ''), coalesce(stp.kind, ''), \
+                    stp.ts::VARCHAR, coalesce(stp.text, ''), {tok_sql}, {cost_sql} \
+             FROM steps stp \
+             JOIN sessions s ON s.session_id = stp.session_id \
+             {where_sql} \
+             ORDER BY coalesce(stp.ts, s.started_at) DESC NULLS LAST, stp.rowid DESC \
+             LIMIT ?"
+        );
+        bind_vals.push(DuckVal::BigInt(limit));
+
+        let mut stmt = con.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_vals.iter()))?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let raw_text: String = r.get(9)?;
+            let redacted = st.redact(raw_text.trim());
+            let preview = truncate_live_preview(&redacted, 240);
+            items.push(LiveStepItem {
+                rowid: r.get(0)?,
+                session_id: r.get(1)?,
+                session_title: st.redact_opt(r.get(2)?),
+                agent: r.get(3)?,
+                step_id: r.get(4)?,
+                seq: r.get(5)?,
+                role: r.get(6)?,
+                kind: r.get(7)?,
+                ts: r.get(8)?,
+                preview,
+                input_tokens: r.get(10)?,
+                output_tokens: r.get(11)?,
+                cost_usd: r.get(12)?,
+            });
+        }
+        items.reverse();
+        return Ok(LiveSnapshotPayload {
+            latest_rowid: max_rowid,
+            db_generation,
+            reset,
+            items,
+        });
     };
-    let sql = format!(
+
+    // Incremental tail: scan unfiltered chunks by physical rowid so filtered-out rows and
+    // re-inserted historical steps from replace_batch advance the cursor without replaying.
+    let want_limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let mut scan_cursor = start_rid;
+    let mut items = Vec::new();
+    let chunk_sql = format!(
         "SELECT stp.rowid::BIGINT, stp.session_id, s.title, s.agent, stp.step_id, \
                 stp.seq::BIGINT, coalesce(stp.role, ''), coalesce(stp.kind, ''), \
                 stp.ts::VARCHAR, coalesce(stp.text, ''), {tok_sql}, {cost_sql} \
          FROM steps stp \
          JOIN sessions s ON s.session_id = stp.session_id \
-         {where_sql} \
-         {order_sql} \
-         LIMIT ?"
+         WHERE stp.rowid > ? \
+         ORDER BY stp.rowid ASC \
+         LIMIT 256"
     );
-    bind_vals.push(DuckVal::BigInt(limit));
+    let mut chunk_stmt = con.prepare(&chunk_sql)?;
 
-    let mut stmt = con.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(bind_vals.iter()))?;
-    let mut items = Vec::new();
-    let mut latest_rowid = effective_since.unwrap_or(max_rowid);
+    while scan_cursor < max_rowid && items.len() < want_limit {
+        let mut rows = chunk_stmt.query(params![scan_cursor])?;
+        let mut scanned_in_chunk = 0usize;
+        while let Some(r) = rows.next()? {
+            scanned_in_chunk += 1;
+            let rowid: i64 = r.get(0)?;
+            scan_cursor = rowid;
+            let sid: String = r.get(1)?;
+            let agent: String = r.get(3)?;
+            let step_id: String = r.get(4)?;
 
-    while let Some(r) = rows.next()? {
-        let rowid: i64 = r.get(0)?;
-        if rowid > latest_rowid {
-            latest_rowid = rowid;
+            if let Some(c) = cache.as_deref_mut()
+                && !c.insert(step_id.clone())
+            {
+                continue;
+            }
+            if agent_filter.as_ref().is_some_and(|a| a != &agent) {
+                continue;
+            }
+            if session_filter.as_ref().is_some_and(|s| s != &sid) {
+                continue;
+            }
+
+            let raw_text: String = r.get(9)?;
+            let redacted = st.redact(raw_text.trim());
+            let preview = truncate_live_preview(&redacted, 240);
+            items.push(LiveStepItem {
+                rowid,
+                session_id: sid,
+                session_title: st.redact_opt(r.get(2)?),
+                agent,
+                step_id,
+                seq: r.get(5)?,
+                role: r.get(6)?,
+                kind: r.get(7)?,
+                ts: r.get(8)?,
+                preview,
+                input_tokens: r.get(10)?,
+                output_tokens: r.get(11)?,
+                cost_usd: r.get(12)?,
+            });
+            if items.len() >= want_limit {
+                break;
+            }
         }
-        let raw_text: String = r.get(9)?;
-        let redacted = st.redact(raw_text.trim());
-        let preview = truncate_live_preview(&redacted, 240);
-        items.push(LiveStepItem {
-            rowid,
-            session_id: r.get(1)?,
-            session_title: st.redact_opt(r.get(2)?),
-            agent: r.get(3)?,
-            step_id: r.get(4)?,
-            seq: r.get(5)?,
-            role: r.get(6)?,
-            kind: r.get(7)?,
-            ts: r.get(8)?,
-            preview,
-            input_tokens: r.get(10)?,
-            output_tokens: r.get(11)?,
-            cost_usd: r.get(12)?,
-        });
-    }
-
-    if effective_since.is_none() {
-        items.reverse();
+        if scanned_in_chunk < 256 && items.len() < want_limit {
+            scan_cursor = max_rowid;
+            break;
+        }
     }
 
     Ok(LiveSnapshotPayload {
-        latest_rowid,
+        latest_rowid: scan_cursor,
+        db_generation,
         reset,
         items,
     })
@@ -1690,15 +1849,26 @@ async fn handle_live_sse(
     let initial_since = q.since_rowid;
 
     tokio::spawn(async move {
+        let mut known_cache = KnownStepCache::new();
         let st_init = Arc::clone(&st);
         let q_init = q.clone();
-        let initial =
-            tokio::task::spawn_blocking(move || query_live_steps(&st_init, &q_init, initial_since))
-                .await;
+        let (initial, mut known_cache) = tokio::task::spawn_blocking(move || {
+            let res = query_live_steps_internal(
+                &st_init,
+                &q_init,
+                initial_since,
+                (!once).then_some(&mut known_cache),
+            );
+            (res, known_cache)
+        })
+        .await
+        .unwrap_or_else(|e| (Err(anyhow::anyhow!("{e}")), KnownStepCache::new()));
 
+        let mut db_gen = q.db_generation.clone();
         let mut cursor: Option<i64> = match initial {
-            Ok(Ok(snap)) => {
+            Ok(snap) => {
                 let next_cursor = snap.latest_rowid;
+                db_gen = Some(snap.db_generation.clone());
                 let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
                 if tx
                     .send(Ok(Event::default().event("snapshot").data(data)))
@@ -1709,18 +1879,13 @@ async fn handle_live_sse(
                 }
                 Some(next_cursor)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let data = json!({ "error": format!("{err:#}") }).to_string();
                 let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
                 if once {
                     return;
                 }
                 initial_since
-            }
-            Err(join_err) => {
-                let data = json!({ "error": format!("{join_err}") }).to_string();
-                let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
-                return;
             }
         };
 
@@ -1734,18 +1899,28 @@ async fn handle_live_sse(
                 break;
             }
             let st_poll = Arc::clone(&st);
-            let q_poll = q.clone();
+            let mut q_poll = q.clone();
+            q_poll.db_generation = db_gen.clone();
             let poll_cursor = cursor;
-            let poll_res = tokio::task::spawn_blocking(move || {
-                query_live_steps(&st_poll, &q_poll, poll_cursor)
+            let (poll_res, next_cache) = tokio::task::spawn_blocking(move || {
+                let res = query_live_steps_internal(
+                    &st_poll,
+                    &q_poll,
+                    poll_cursor,
+                    Some(&mut known_cache),
+                );
+                (res, known_cache)
             })
-            .await;
+            .await
+            .unwrap_or_else(|e| (Err(anyhow::anyhow!("{e}")), KnownStepCache::new()));
+            known_cache = next_cache;
 
             match poll_res {
-                Ok(Ok(delta)) => {
+                Ok(delta) => {
                     let is_snapshot = cursor.is_none() || delta.reset;
-                    if is_snapshot || Some(delta.latest_rowid) != cursor || !delta.items.is_empty() {
-                        cursor = Some(delta.latest_rowid);
+                    cursor = Some(delta.latest_rowid);
+                    db_gen = Some(delta.db_generation.clone());
+                    if is_snapshot || !delta.items.is_empty() {
                         let event_name = if is_snapshot { "snapshot" } else { "steps" };
                         let data =
                             serde_json::to_string(&delta).unwrap_or_else(|_| "{}".to_string());
@@ -1758,7 +1933,7 @@ async fn handle_live_sse(
                         }
                     }
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     let data = json!({ "error": format!("{err:#}") }).to_string();
                     if tx
                         .send(Ok(Event::default().event("error").data(data)))
@@ -1767,11 +1942,6 @@ async fn handle_live_sse(
                     {
                         break;
                     }
-                }
-                Err(join_err) => {
-                    let data = json!({ "error": format!("{join_err}") }).to_string();
-                    let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
-                    break;
                 }
             }
         }

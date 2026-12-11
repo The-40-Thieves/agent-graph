@@ -4,7 +4,7 @@ use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, TokenUsag
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::redact::RedactionMode;
 use agent_graph_core::session_ops::{AddBookmarkRequest, add_bookmark, update_session_annotation};
-use agent_graph_core::store::load_full;
+use agent_graph_core::store::{IncrementalStreamLoader, load_full};
 use agent_graph_core::web_ui::{
     WebUiConfig, build_web_ui_router, parse_and_validate_bind_ip, prepare_web_ui,
 };
@@ -809,7 +809,8 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     assert_eq!(touch["step_id"].as_str(), Some("st-dl-8"));
     assert_eq!(touch["step_seq"].as_i64(), Some(8));
 
-    // 5. Session Detail with around_seq=8&limit=4 centers window around seq 8
+    // 5. Session Detail with around_seq=8&limit=4 centers window around seq 8,
+    // and small before_count clamps safely to offset=0 rather than negative SQL offset.
     let (st_dl, _, body_dl) = http_get_headers(
         addr,
         "/api/sessions/ui-dl-sess?around_seq=8&limit=4",
@@ -834,6 +835,17 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     );
     assert!(body_dl.contains("[REDACTED:bearer]"));
 
+    let (st_clamp, _, body_clamp) = http_get_headers(
+        addr,
+        "/api/sessions/ui-dl-sess?around_seq=8&limit=400",
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_clamp.contains("200 OK"), "{st_clamp}");
+    let clamp_v: serde_json::Value = serde_json::from_str(&body_clamp).unwrap();
+    assert_eq!(clamp_v["offset"].as_i64(), Some(0));
+    assert_eq!(clamp_v["steps"].as_array().unwrap().len(), 12);
+
     // 6. Live SSE stream emits redacted snapshot JSON and closes cleanly with once=true
     let (st_live, head_live, body_live) = http_get_headers(
         addr,
@@ -854,6 +866,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         .expect("SSE data line present");
     let snap: serde_json::Value = serde_json::from_str(data_line).unwrap();
     let latest_rowid = snap["latest_rowid"].as_i64().unwrap();
+    let db_gen = snap["db_generation"].as_str().unwrap().to_string();
     assert!(latest_rowid > 0);
     assert_eq!(snap["reset"].as_bool(), Some(false));
     let items = snap["items"].as_array().unwrap();
@@ -916,6 +929,221 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     let rst_snap: serde_json::Value = serde_json::from_str(rst_line).unwrap();
     assert_eq!(rst_snap["reset"].as_bool(), Some(true));
     assert_eq!(rst_snap["items"].as_array().unwrap().len(), 5);
+
+    // 10. Live SSE stream deduplicates replace_batch reinserted steps, advances cursor past
+    // filtered-out sessions, and detects full DB rebuilds of equal/greater row counts via db_generation.
+    let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+    let sse_req = format!(
+        "GET /api/live?session_id=ui-dl-sess&poll_ms=250&limit=5 HTTP/1.1\r\nHost: {addr}\r\nX-Agent-Graph-Token: tok-live-42\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+
+    let mut sse_buf = Vec::new();
+    let mut tmp_chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), sse_stream.read(&mut tmp_chunk))
+                .await
+        {
+            if n == 0 {
+                break;
+            }
+            sse_buf.extend_from_slice(&tmp_chunk[..n]);
+            if String::from_utf8_lossy(&sse_buf).contains("event: snapshot") {
+                break;
+            }
+        }
+    }
+    let init_text = String::from_utf8_lossy(&sse_buf).into_owned();
+    assert!(init_text.contains("event: snapshot"), "{init_text}");
+
+    // Apply incremental replace_batch: insert 3 unrelated-session steps AND re-insert ui-dl-sess
+    // steps 1..=12 plus one genuinely new step 13.
+    let other_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "ui-other-sess".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/other.jsonl".to_string(),
+            title: Some("Other".to_string()),
+            started_at: Some(sess_ts),
+            ended_at: Some(sess_ts),
+            project: Some(repo_norm.clone()),
+            project_key: Some(path_key(&repo_norm)),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 2,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: (1..=2_i64)
+            .map(|seq| StepRow {
+                step_id: format!("st-other-{seq}"),
+                session_id: "ui-other-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "user".to_string(),
+                kind: "message".to_string(),
+                ts: Some(sess_ts),
+                text_len: 5,
+                text: Some("other".to_string()),
+                usage: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut repl_steps: Vec<StepRow> = (1..=13_i64)
+        .map(|seq| {
+            let text_str = format!("step body #{seq}");
+            StepRow {
+                step_id: format!("st-dl-{seq}"),
+                session_id: "ui-dl-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq,
+                prev_step_id: (seq > 1).then(|| format!("st-dl-{}", seq - 1)),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(sess_ts + chrono::Duration::seconds(seq)),
+                text_len: text_str.len() as i64,
+                text: Some(text_str),
+                usage: None,
+            }
+        })
+        .collect();
+    let repl_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "ui-dl-sess".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/deeplink.jsonl".to_string(),
+            title: Some("Deep-link session".to_string()),
+            started_at: Some(sess_ts),
+            ended_at: Some(sess_ts + chrono::Duration::seconds(13)),
+            project: Some(repo_norm.clone()),
+            project_key: Some(path_key(&repo_norm)),
+            git_branch: Some("main".to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: repl_steps.len() as i64,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: std::mem::take(&mut repl_steps),
+        ..Default::default()
+    };
+    let mut inc = IncrementalStreamLoader::new(&db_path, false).unwrap();
+    let mut stale = std::collections::BTreeSet::new();
+    stale.insert("ui-dl-sess".to_string());
+    inc.replace_batch(&[other_emit, repl_emit], &stale).unwrap();
+    inc.finish(&[], &[]).unwrap();
+
+    sse_buf.clear();
+    let step_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    while tokio::time::Instant::now() < step_deadline {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), sse_stream.read(&mut tmp_chunk))
+                .await
+        {
+            if n == 0 {
+                break;
+            }
+            sse_buf.extend_from_slice(&tmp_chunk[..n]);
+            if String::from_utf8_lossy(&sse_buf).contains("event: steps") {
+                break;
+            }
+        }
+    }
+    let delta_text = String::from_utf8_lossy(&sse_buf).into_owned();
+    assert!(delta_text.contains("event: steps"), "expected delta event: {delta_text}");
+    let delta_line = delta_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .unwrap();
+    let delta_v: serde_json::Value = serde_json::from_str(delta_line).unwrap();
+    let delta_items = delta_v["items"].as_array().unwrap();
+    assert_eq!(delta_items.len(), 1, "must not replay reinserted steps: {delta_items:?}");
+    assert_eq!(delta_items[0]["step_id"].as_str(), Some("st-dl-13"));
+    assert_eq!(delta_items[0]["seq"].as_i64(), Some(13));
+    drop(sse_stream);
+
+    // Same/greater-row full rebuild alters db_generation -> triggers reset=true
+    let rebuilt_steps: Vec<StepRow> = (1..=14_i64)
+        .map(|seq| StepRow {
+            step_id: format!("st-rebuilt-{seq}"),
+            session_id: "ui-dl-sess".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq,
+            prev_step_id: (seq > 1).then(|| format!("st-rebuilt-{}", seq - 1)),
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "message".to_string(),
+            ts: Some(sess_ts + chrono::Duration::seconds(seq)),
+            text_len: 10,
+            text: Some(format!("rebuilt #{seq}")),
+            usage: None,
+        })
+        .collect();
+    let rebuilt_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "ui-dl-sess".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/deeplink.jsonl".to_string(),
+            title: Some("Rebuilt".to_string()),
+            started_at: Some(sess_ts),
+            ended_at: Some(sess_ts + chrono::Duration::seconds(14)),
+            project: Some(repo_norm.clone()),
+            project_key: Some(path_key(&repo_norm)),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 14,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: rebuilt_steps,
+        ..Default::default()
+    };
+    load_full(&db_path, &[rebuilt_emit], false).unwrap();
+
+    let (st_gen, _, body_gen) = http_get_headers(
+        addr,
+        &format!("/api/live?once=true&session_id=ui-dl-sess&since_rowid={latest_rowid}&db_generation={db_gen}&limit=5"),
+        &auth_hdr,
+    )
+    .await;
+    assert!(st_gen.contains("200 OK"), "{st_gen}");
+    let gen_line = body_gen
+        .lines()
+        .find_map(|l| l.strip_prefix("data:").map(str::trim))
+        .unwrap();
+    let gen_snap: serde_json::Value = serde_json::from_str(gen_line).unwrap();
+    assert_eq!(gen_snap["reset"].as_bool(), Some(true));
+    assert_ne!(gen_snap["db_generation"].as_str(), Some(db_gen.as_str()));
+    assert_eq!(gen_snap["items"].as_array().unwrap().len(), 5);
 
     handle.abort();
 }

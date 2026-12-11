@@ -12,12 +12,14 @@
     readerLoadedSteps: 0,
     readerHasMore: false,
     readerLoadingMore: false,
+    readerRequestSeq: 0,
     focusSeq: null,
     findHits: [],
     findCursor: -1,
     liveAbort: null,
     liveConnected: false,
     liveLatestRowid: null,
+    liveSeenIds: new Set(),
     liveItems: [],
   };
 
@@ -283,17 +285,18 @@
 
   async function loadMoreSteps(loadAll) {
     const sid = state.currentSessionId;
+    const reqSeq = state.readerRequestSeq;
     if (!sid || !state.readerHasMore || state.readerLoadingMore) return;
     state.readerLoadingMore = true;
     updateReaderMoreControls();
     const stepsEl = $("reader-steps");
     try {
-      while (state.currentSessionId === sid && state.readerHasMore) {
+      while (state.currentSessionId === sid && state.readerRequestSeq === reqSeq && state.readerHasMore) {
         const offset = state.readerBaseOffset + state.readerLoadedSteps;
         const page = await apiGet(
           `/api/sessions/${encodeURIComponent(sid)}?limit=400&offset=${offset}`
         );
-        if (state.currentSessionId !== sid) return;
+        if (state.currentSessionId !== sid || state.readerRequestSeq !== reqSeq) return;
         const nextSteps = page.steps || [];
         appendStepCards(stepsEl, nextSteps, state.focusSeq);
         if (state.currentSessionData && Array.isArray(state.currentSessionData.steps)) {
@@ -304,15 +307,15 @@
         state.readerHasMore = Boolean(page.has_more) && nextSteps.length > 0;
         if (!loadAll) break;
       }
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         runFindInSession();
       }
     } catch (err) {
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         setStateBox("reader-state", `Failed loading additional steps: ${err.message}`, true);
       }
     } finally {
-      if (state.currentSessionId === sid) {
+      if (state.currentSessionId === sid && state.readerRequestSeq === reqSeq) {
         state.readerLoadingMore = false;
         updateReaderMoreControls();
       }
@@ -320,6 +323,7 @@
   }
 
   async function openSession(sessionId, focusSeq = null) {
+    const reqSeq = ++state.readerRequestSeq;
     const normalizedSeq = focusSeq !== null && focusSeq !== undefined && !Number.isNaN(Number(focusSeq))
       ? Number(focusSeq)
       : null;
@@ -349,7 +353,7 @@
     try {
       const aroundParam = normalizedSeq !== null ? `&around_seq=${encodeURIComponent(normalizedSeq)}` : "";
       const data = await apiGet(`/api/sessions/${encodeURIComponent(sessionId)}?limit=400${aroundParam}`);
-      if (state.currentSessionId !== sessionId) return;
+      if (state.currentSessionId !== sessionId || state.readerRequestSeq !== reqSeq) return;
       state.currentSessionData = data;
       setStateBox("reader-state", null, false);
 
@@ -977,16 +981,24 @@
     if (eventName === "snapshot") {
       state.liveLatestRowid = payload.latest_rowid ?? null;
       state.liveItems = (payload.items || []).slice(-200);
+      state.liveSeenIds = new Set(state.liveItems.map((it) => it.step_id));
       renderLiveFeed();
       return;
     }
     if (eventName === "steps") {
       state.liveLatestRowid = payload.latest_rowid ?? state.liveLatestRowid;
-      const incoming = payload.items || [];
+      const incoming = (payload.items || []).filter((it) => {
+        if (!it || !it.step_id || state.liveSeenIds.has(it.step_id)) return false;
+        state.liveSeenIds.add(it.step_id);
+        return true;
+      });
       if (incoming.length) {
         state.liveItems = state.liveItems.concat(incoming).slice(-200);
+        if (state.liveSeenIds.size > 4000) {
+          state.liveSeenIds = new Set(state.liveItems.map((it) => it.step_id));
+        }
+        renderLiveFeed();
       }
-      renderLiveFeed();
     }
   }
 
