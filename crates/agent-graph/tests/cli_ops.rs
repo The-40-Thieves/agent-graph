@@ -155,6 +155,134 @@ fn redaction_mode_rebuild_preserves_excluded_agent_archived_rows_without_history
 }
 
 #[test]
+fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "dev@example.com"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        assert!(st.success());
+    }
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "lib.rs"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "revert: avoid unbounded retry backoff"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let mined = Command::new(bin)
+        .args([
+            "lessons",
+            "--out",
+            &out_dir.display().to_string(),
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(mined.status.success(), "lessons failed: {}", String::from_utf8_lossy(&mined.stderr));
+    let mined_json: serde_json::Value = serde_json::from_slice(&mined.stdout).unwrap();
+    let cand_id = mined_json["report"]["candidates"][0]["candidate_id"]
+        .as_str()
+        .expect("mined candidate_id")
+        .to_string();
+
+    let verify = Command::new(bin)
+        .args([
+            "lessons",
+            "--out",
+            &out_dir.display().to_string(),
+            "--verify",
+            &cand_id,
+            "--note",
+            "validated in integration test",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    let verify_json: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(verify_json["state"], serde_json::json!("verified"));
+
+    let brief_prompt = Command::new(bin)
+        .args([
+            "brief",
+            "--out",
+            &out_dir.display().to_string(),
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--budget",
+            "400",
+            "--format",
+            "prompt",
+        ])
+        .output()
+        .unwrap();
+    assert!(brief_prompt.status.success());
+    let prompt_text = String::from_utf8_lossy(&brief_prompt.stdout);
+    assert!(prompt_text.contains("[verified]"));
+    assert!(prompt_text.contains("agent-graph session brief"));
+
+    // Verify a git-mined candidate BEFORE any DuckDB or plur-candidates.jsonl exists:
+    let git_only_out = tmp.path().join("git_only_out");
+    std::fs::create_dir_all(&git_only_out).unwrap();
+    let verify_git_only = Command::new(bin)
+        .args([
+            "lessons",
+            "--out",
+            &git_only_out.display().to_string(),
+            "--repo",
+            &repo_dir.display().to_string(),
+            "--verify",
+            &cand_id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_git_only.status.success(),
+        "git-only verify failed: {}",
+        String::from_utf8_lossy(&verify_git_only.stderr)
+    );
+    let git_only_json: serde_json::Value =
+        serde_json::from_slice(&verify_git_only.stdout).unwrap();
+    assert!(
+        git_only_json["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unbounded retry backoff"),
+        "expected mined git snapshot title in git-only verify: {git_only_json}"
+    );
+
+    // Unknown candidate_id without snapshot or durable record must fail cleanly
+    let unknown_verify = Command::new(bin)
+        .args([
+            "lessons",
+            "--out",
+            &git_only_out.display().to_string(),
+            "--verify",
+            "plur-exp-doesnotexist",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unknown_verify.status.success());
+}
+
+#[test]
 fn verify_pr_writes_report_file_when_out_given() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("repo");
@@ -170,8 +298,8 @@ fn verify_pr_writes_report_file_when_out_given() {
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "base"]).status().unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "base"]).status().unwrap().success());
     let base_sha = String::from_utf8_lossy(
         &Command::new("git").arg("-C").arg(&repo_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
     )
@@ -179,8 +307,8 @@ fn verify_pr_writes_report_file_when_out_given() {
     .to_string();
 
     std::fs::write(repo_dir.join("a.txt"), "base\nnext\n").unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap();
-    Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "next"]).status().unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "next"]).status().unwrap().success());
 
     let bin = env!("CARGO_BIN_EXE_agent-graph");
     let out = Command::new(bin)

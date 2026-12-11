@@ -19,9 +19,11 @@ use agent_graph_core::host::{
     SessionFilter, Store,
 };
 use agent_graph_core::inventory::{
-    LessonsMineConfig, build_memory_inventory, build_skills_inventory, build_task_brief,
-    default_memory_scan_config, default_skills_scan_config, mine_lessons,
-    submit_candidates_to_plur, write_plur_candidates,
+    LessonLifecycleState, LessonsMineConfig, PlurCandidate, TaskBriefOptions,
+    apply_lesson_lifecycle, build_budgeted_task_brief, build_memory_inventory,
+    build_skills_inventory, default_memory_scan_config, default_skills_scan_config,
+    load_lesson_states, mine_lessons, set_lesson_state, submit_candidates_to_plur,
+    write_plur_candidates,
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
@@ -582,6 +584,24 @@ struct LessonsArgs {
     write_candidates: Option<PathBuf>,
     #[arg(long)]
     submit_plur: bool,
+    /// Promote a candidate lesson to `verified`.
+    #[arg(long)]
+    verify: Option<String>,
+    /// Deprecate a lesson so it is omitted from future pre-task briefs.
+    #[arg(long)]
+    deprecate: Option<String>,
+    /// Reset a lesson's lifecycle state back to `candidate`.
+    #[arg(long)]
+    reset_state: Option<String>,
+    /// Optional note explaining a `--verify` / `--deprecate` / `--reset-state` transition.
+    #[arg(long)]
+    note: Option<String>,
+    /// Filter displayed lessons by lifecycle state (`all`, `candidate`, `verified`, `deprecated`).
+    #[arg(long, default_value = "all")]
+    state: String,
+    /// Include `deprecated` lessons in mining output.
+    #[arg(long)]
+    include_deprecated: bool,
     #[arg(long)]
     json: bool,
 }
@@ -590,12 +610,26 @@ struct LessonsArgs {
 struct BriefArgs {
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Target repository directory (alias/preferred over `--project` for live git context).
+    #[arg(long)]
+    repo: Option<PathBuf>,
     #[arg(long)]
     project: Option<PathBuf>,
     #[arg(long)]
     file: Option<PathBuf>,
     #[arg(long)]
     task: Option<String>,
+    /// Approximate token budget for the rendered prompt brief.
+    #[arg(long, default_value = "1200")]
+    budget: usize,
+    /// Output format: `text`, `prompt`, or `json`.
+    #[arg(long, default_value = "text")]
+    format: String,
+    #[arg(long)]
+    include_deprecated: bool,
+    /// Skip collecting live git branch, recent commits, and working-tree status.
+    #[arg(long)]
+    no_git: bool,
     #[arg(long)]
     json: bool,
 }
@@ -2769,6 +2803,36 @@ fn run_memories_cmd(args: MemoriesArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn find_candidate_snapshot(
+    cand_path: &Path,
+    db_path: &Path,
+    cfg: &LessonsMineConfig,
+    candidate_id: &str,
+) -> Option<PlurCandidate> {
+    if cand_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(cand_path)
+    {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(c) = serde_json::from_str::<PlurCandidate>(trimmed)
+                && c.candidate_id == candidate_id
+            {
+                return Some(c);
+            }
+        }
+    }
+    if let Ok(rep) = mine_lessons(db_path, cfg) {
+        return rep
+            .candidates
+            .into_iter()
+            .find(|c| c.candidate_id == candidate_id);
+    }
+    None
+}
+
 fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -2778,11 +2842,87 @@ fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
         limit: args.limit,
         project_filter: args.project,
     };
-    let report = mine_lessons(&db_path, &cfg)?;
+    let explicit_write = args.write_candidates.is_some();
     let cand_path = args
         .write_candidates
         .unwrap_or_else(|| out_dir.join("plur-candidates.jsonl"));
-    let written = write_plur_candidates(&cand_path, &report.candidates)?;
+
+    let mut transitions: Vec<(&str, LessonLifecycleState)> = Vec::new();
+    if let Some(ref id) = args.verify {
+        transitions.push((id.as_str(), LessonLifecycleState::Verified));
+    }
+    if let Some(ref id) = args.deprecate {
+        transitions.push((id.as_str(), LessonLifecycleState::Deprecated));
+    }
+    if let Some(ref id) = args.reset_state {
+        transitions.push((id.as_str(), LessonLifecycleState::Candidate));
+    }
+    if transitions.len() > 1 {
+        anyhow::bail!("pass at most one of --verify, --deprecate, or --reset-state per command");
+    }
+    if let Some((target_id, new_state)) = transitions.first().copied() {
+        let trimmed_id = target_id.trim();
+        let snap = find_candidate_snapshot(&cand_path, &db_path, &cfg, trimmed_id);
+        let existing_store = load_lesson_states(&out_dir)?;
+        if snap.is_none() && !existing_store.states.contains_key(trimmed_id) {
+            anyhow::bail!(
+                "lesson '{trimmed_id}' not found in {}, lessons-state.json, or active mining sources; pass --repo <DIR> or run `agent-graph lessons` first",
+                cand_path.display()
+            );
+        }
+        let rec = set_lesson_state(
+            &out_dir,
+            trimmed_id,
+            new_state,
+            args.note.as_deref(),
+            None,
+            snap.as_ref(),
+        )?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+        } else {
+            println!(
+                "Lesson {} -> {} ({})",
+                rec.candidate_id,
+                rec.state.as_str(),
+                rec.title.as_deref().unwrap_or("no snapshot title")
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let state_filter = match args.state.trim().to_ascii_lowercase().as_str() {
+        "all" => None,
+        other => Some(LessonLifecycleState::parse(other)?),
+    };
+    let include_deprecated =
+        args.include_deprecated || state_filter == Some(LessonLifecycleState::Deprecated);
+
+    let mut report = mine_lessons(&db_path, &cfg)?;
+    let mut lifecycle_candidates = apply_lesson_lifecycle(
+        &out_dir,
+        report.candidates,
+        cfg.project_filter.as_deref(),
+        include_deprecated,
+    )?;
+    // Preserve the full candidate store when listing with `--state <subset>` on the default
+    // `<out_dir>/plur-candidates.jsonl`; only write the filtered subset when `--write-candidates`
+    // is explicitly provided.
+    let to_write = if explicit_write || state_filter.is_none() {
+        None
+    } else {
+        Some(lifecycle_candidates.clone())
+    };
+    if let Some(sf) = state_filter {
+        lifecycle_candidates.retain(|c| c.lifecycle_state == sf);
+    }
+    report.candidates = lifecycle_candidates;
+    report.total_candidates = report.candidates.len();
+
+    let written = write_plur_candidates(
+        &cand_path,
+        to_write.as_deref().unwrap_or(&report.candidates),
+    )?;
     let submit_res = if args.submit_plur {
         Some(submit_candidates_to_plur(&cand_path, None)?)
     } else {
@@ -2812,7 +2952,13 @@ fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
         written
     );
     for c in report.candidates.iter().take(15) {
-        println!("  [{}] {:?}: {}", c.candidate_id, c.source_kind, c.title);
+        println!(
+            "  [{}|{}] {:?}: {}",
+            c.lifecycle_state.as_str(),
+            c.candidate_id,
+            c.source_kind,
+            c.title
+        );
     }
     if let Some(sub) = submit_res {
         println!("plur admission [{}]: {}", sub.method, sub.detail);
@@ -2822,19 +2968,43 @@ fn run_lessons_cmd(args: LessonsArgs) -> anyhow::Result<ExitCode> {
 
 fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
-    let report = build_task_brief(
+    let repo_or_proj = args.repo.or(args.project);
+    let fmt = args.format.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(fmt.as_str(), "text" | "prompt" | "json"),
+        "invalid --format '{}'; expected text, prompt, or json",
+        args.format
+    );
+
+    let brief = build_budgeted_task_brief(
         &out_dir,
-        args.project.as_deref(),
-        args.file.as_deref(),
-        args.task.as_deref(),
+        &TaskBriefOptions {
+            repo: repo_or_proj,
+            file: args.file,
+            task: args.task,
+            budget_tokens: args.budget,
+            include_deprecated: args.include_deprecated,
+            include_live_git_context: !args.no_git,
+        },
     )?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+
+    if args.json || fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&brief)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if fmt == "prompt" {
+        if !brief.prompt_markdown.is_empty() {
+            println!("{}", brief.prompt_markdown);
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
+    let report = &brief.report;
     println!(
-        "Pre-task brief (instructions={}, memories={}, sessions={}, lessons={}):",
+        "Pre-task brief (tokens~{}/{}, truncated={}, instructions={}, memories={}, sessions={}, lessons={}):",
+        brief.estimated_tokens,
+        brief.budget_tokens,
+        brief.truncated,
         report.instruction_files.len(),
         report.agent_memories.len(),
         report.recent_sessions.len(),
@@ -2860,7 +3030,15 @@ fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<ExitCode> {
         );
     }
     for l in &report.relevant_lessons {
-        println!("  [lesson] {}: {}", l.title, agent_graph_core::model::take_chars(&l.lesson, 140));
+        println!(
+            "  [lesson|{}] {}: {}",
+            l.lifecycle_state.as_str(),
+            l.title,
+            agent_graph_core::model::take_chars(&l.lesson, 140)
+        );
+    }
+    if !brief.prompt_markdown.is_empty() {
+        println!("\n{}", brief.prompt_markdown);
     }
     Ok(ExitCode::SUCCESS)
 }

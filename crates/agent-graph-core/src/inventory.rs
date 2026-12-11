@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -1496,6 +1496,45 @@ pub enum LessonSourceKind {
     ClosedTicket,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonLifecycleState {
+    #[default]
+    Candidate,
+    Verified,
+    Deprecated,
+}
+
+impl LessonLifecycleState {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "candidate" => Ok(Self::Candidate),
+            "verified" => Ok(Self::Verified),
+            "deprecated" => Ok(Self::Deprecated),
+            other => anyhow::bail!(
+                "invalid lesson lifecycle state '{other}'; expected candidate, verified, or deprecated"
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Verified => "verified",
+            Self::Deprecated => "deprecated",
+        }
+    }
+
+    const fn tier_rank(self) -> u8 {
+        match self {
+            Self::Verified => 0,
+            Self::Candidate => 1,
+            Self::Deprecated => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlurCandidate {
     pub candidate_id: String,
@@ -1518,6 +1557,287 @@ pub struct PlurCandidate {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
+    #[serde(default)]
+    pub lifecycle_state: LessonLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_updated_at: Option<String>,
+}
+
+const LESSON_STATE_SCHEMA: &str = "agent-graph.lessons-state.v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LessonStateRecord {
+    pub candidate_id: String,
+    pub state: LessonLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lesson: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LessonLifecycleStore {
+    pub schema: String,
+    #[serde(default)]
+    pub states: BTreeMap<String, LessonStateRecord>,
+}
+
+impl Default for LessonLifecycleStore {
+    fn default() -> Self {
+        Self {
+            schema: LESSON_STATE_SCHEMA.to_string(),
+            states: BTreeMap::new(),
+        }
+    }
+}
+
+/// Path to durable out-of-index lesson lifecycle state (`lessons-state.json`).
+#[must_use]
+pub fn lesson_state_path(out_dir: &Path) -> PathBuf {
+    out_dir.join("lessons-state.json")
+}
+
+/// Load `lessons-state.json`. Missing files return an empty default store; corrupt files error
+/// cleanly rather than silently clobbering user state.
+pub fn load_lesson_states(out_dir: &Path) -> anyhow::Result<LessonLifecycleStore> {
+    let p = lesson_state_path(out_dir);
+    if !p.exists() {
+        return Ok(LessonLifecycleStore::default());
+    }
+    let raw = std::fs::read_to_string(&p)
+        .with_context(|| format!("reading lesson lifecycle state {}", p.display()))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("parsing corrupt lesson lifecycle state {}", p.display()))
+}
+
+struct LessonStateLockGuard(PathBuf);
+
+impl LessonStateLockGuard {
+    fn acquire(out_dir: &Path) -> anyhow::Result<Self> {
+        let lock_path = out_dir.join("lessons-state.json.lock");
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = std::io::Write::write_all(
+                        &mut f,
+                        format!("pid={}\n", std::process::id()).as_bytes(),
+                    );
+                    return Ok(Self(lock_path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if start.elapsed() >= timeout {
+                        anyhow::bail!(
+                            "timed out waiting for lesson state lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("acquiring lesson state lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LessonStateLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Promote, deprecate, or reset a lesson (`candidate` / `verified` / `deprecated`) atomically in
+/// `<out_dir>/lessons-state.json`, preserving & redacting any lesson snapshot metadata.
+pub fn set_lesson_state(
+    out_dir: &Path,
+    candidate_id: &str,
+    state: LessonLifecycleState,
+    note: Option<&str>,
+    actor: Option<&str>,
+    snapshot: Option<&PlurCandidate>,
+) -> anyhow::Result<LessonStateRecord> {
+    let cid = candidate_id.trim();
+    anyhow::ensure!(!cid.is_empty(), "candidate_id must not be empty");
+    std::fs::create_dir_all(out_dir)?;
+    let _lock = LessonStateLockGuard::acquire(out_dir)?;
+    let mut store = load_lesson_states(out_dir)?;
+    let prev = store.states.get(cid).cloned();
+
+    let clean_note = match note {
+        None => prev.as_ref().and_then(|p| p.note.clone()),
+        Some(n) => {
+            let trimmed = redact(n.trim()).0;
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    };
+    let clean_actor = match actor {
+        None => prev.as_ref().and_then(|p| p.actor.clone()),
+        Some(a) => {
+            let trimmed = redact(a.trim()).0;
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    };
+
+    let title = snapshot
+        .map(|s| redact(&s.title).0)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.as_ref().and_then(|p| p.title.clone()));
+    let lesson = snapshot
+        .map(|s| redact(&s.lesson).0)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.as_ref().and_then(|p| p.lesson.clone()));
+    let project = snapshot
+        .and_then(|s| s.project.as_deref())
+        .map(|p| redact(p).0)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.as_ref().and_then(|p| p.project.clone()));
+    let files = snapshot
+        .map(|s| {
+            s.files
+                .iter()
+                .map(|f| redact(f).0)
+                .take(12)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| prev.as_ref().map(|p| p.files.clone()))
+        .unwrap_or_default();
+
+    let rec = LessonStateRecord {
+        candidate_id: cid.to_string(),
+        state,
+        title,
+        lesson,
+        project,
+        files,
+        note: clean_note,
+        actor: clean_actor,
+        updated_at: utc_now_rfc3339(),
+    };
+    store.schema = LESSON_STATE_SCHEMA.to_string();
+    store.states.insert(cid.to_string(), rec.clone());
+
+    let path = lesson_state_path(out_dir);
+    let json = serde_json::to_string_pretty(&store)?;
+    let tmp = tempfile::NamedTempFile::new_in(out_dir)?;
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(tmp.path())?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    tmp.persist(&path)
+        .map_err(|e| anyhow::anyhow!("persisting {}: {}", path.display(), e.error))?;
+    Ok(rec)
+}
+
+fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool {
+    let Some(flt) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(rp) = rec_proj.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let fk = flt.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let rk = rp.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    rk == fk || rk.starts_with(&format!("{fk}/")) || fk.starts_with(&format!("{rk}/"))
+}
+
+/// Overlay persisted lesson lifecycle states (`candidate`/`verified`/`deprecated`), inject stored
+/// `verified` lessons that survive DB rebuilds/pruning, filter deprecated items unless requested,
+/// and sort `verified -> candidate -> deprecated`.
+pub fn apply_lesson_lifecycle(
+    out_dir: &Path,
+    candidates: Vec<PlurCandidate>,
+    project_filter: Option<&str>,
+    include_deprecated: bool,
+) -> anyhow::Result<Vec<PlurCandidate>> {
+    let store = load_lesson_states(out_dir)?;
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::with_capacity(candidates.len());
+
+    for mut cand in candidates {
+        seen_ids.insert(cand.candidate_id.clone());
+        if let Some(rec) = store.states.get(&cand.candidate_id) {
+            cand.lifecycle_state = rec.state;
+            cand.state_note = rec.note.clone();
+            cand.state_updated_at = Some(rec.updated_at.clone());
+        }
+        if cand.lifecycle_state == LessonLifecycleState::Verified {
+            cand.status = "verified".to_string();
+        } else if cand.lifecycle_state == LessonLifecycleState::Deprecated {
+            cand.status = "deprecated".to_string();
+        }
+        if cand.lifecycle_state == LessonLifecycleState::Deprecated && !include_deprecated {
+            continue;
+        }
+        out.push(cand);
+    }
+
+    // Re-inject persisted verified (or deprecated when explicitly requested) lessons even if their
+    // source session/commit rolled out of the active mining window.
+    for rec in store.states.values() {
+        if seen_ids.contains(&rec.candidate_id) {
+            continue;
+        }
+        let wanted = rec.state == LessonLifecycleState::Verified
+            || (include_deprecated && rec.state == LessonLifecycleState::Deprecated);
+        if !wanted {
+            continue;
+        }
+        if !project_matches_filter(rec.project.as_deref(), project_filter) {
+            continue;
+        }
+        let title = rec
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Verified lesson {}", rec.candidate_id));
+        let lesson = rec
+            .lesson
+            .clone()
+            .or_else(|| rec.note.clone())
+            .unwrap_or_else(|| title.clone());
+        out.push(PlurCandidate {
+            candidate_id: rec.candidate_id.clone(),
+            plane: "experiential".to_string(),
+            status: rec.state.as_str().to_string(),
+            source_kind: LessonSourceKind::SessionRecovery,
+            title,
+            lesson,
+            project: rec.project.clone(),
+            agent: None,
+            session_id: None,
+            commit_sha: None,
+            ticket_id: None,
+            files: rec.files.clone(),
+            ts: Some(rec.updated_at.clone()),
+            lifecycle_state: rec.state,
+            state_note: rec.note.clone(),
+            state_updated_at: Some(rec.updated_at.clone()),
+        });
+    }
+
+    out.sort_by_key(|c| c.lifecycle_state.tier_rank());
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -1593,6 +1913,9 @@ fn make_candidate(
         ticket_id,
         files: clean_files,
         ts,
+        lifecycle_state: LessonLifecycleState::Candidate,
+        state_note: None,
+        state_updated_at: None,
     }
 }
 
@@ -2116,10 +2439,16 @@ pub fn build_task_brief(
     let lessons_cfg = LessonsMineConfig {
         repos: extra_roots,
         tickets_json: None,
-        limit: 8,
+        limit: 16,
         project_filter: proj_norm.clone(),
     };
     let lessons_report = mine_lessons(&db_path, &lessons_cfg)?;
+    let relevant_lessons = apply_lesson_lifecycle(
+        out_dir,
+        lessons_report.candidates,
+        proj_norm.as_deref(),
+        false,
+    )?;
 
     Ok(TaskBriefReport {
         generated_at: utc_now_rfc3339(),
@@ -2129,6 +2458,392 @@ pub fn build_task_brief(
         instruction_files: filter_mem(mem_report.instruction_files, 12),
         agent_memories: filter_mem(mem_report.agent_memories, 12),
         recent_sessions,
-        relevant_lessons: lessons_report.candidates,
+        relevant_lessons,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskBriefOptions {
+    pub repo: Option<PathBuf>,
+    pub file: Option<PathBuf>,
+    pub task: Option<String>,
+    pub budget_tokens: usize,
+    pub include_deprecated: bool,
+    pub include_live_git_context: bool,
+}
+
+impl Default for TaskBriefOptions {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            file: None,
+            task: None,
+            budget_tokens: 1_200,
+            include_deprecated: false,
+            include_live_git_context: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetedTaskBrief {
+    pub report: TaskBriefReport,
+    pub budget_tokens: usize,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+    pub prompt_markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub recent_commits: Vec<String>,
+    #[serde(default)]
+    pub hot_files: Vec<String>,
+}
+
+/// Estimate prompt token usage (~4 chars per token, matching `mcp_service`).
+#[must_use]
+pub fn estimate_brief_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.chars().count().div_ceil(4)
+    }
+}
+
+fn run_git_brief_cmd(repo: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(args);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(GIT_TIMEOUT_SECS), false)
+        .ok()??;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn collect_live_git_context(repo: &Path) -> (Option<String>, Vec<String>, Vec<String>) {
+    if !repo.exists() {
+        return (None, Vec::new(), Vec::new());
+    }
+    let Some(top_raw) = run_git_brief_cmd(repo, &["rev-parse", "--show-toplevel"]) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let top = PathBuf::from(top_raw.trim());
+    let branch = run_git_brief_cmd(&top, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| redact(s.trim()).0)
+        .filter(|s| !s.is_empty());
+
+    let commits = run_git_brief_cmd(&top, &["log", "-n", "5", "--format=%h %s"])
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| redact(l).0)
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hot_files = run_git_brief_cmd(&top, &["-c", "core.quotePath=false", "status", "--porcelain"])
+        .map(|raw| {
+            let mut files = Vec::new();
+            let mut seen = HashSet::new();
+            for line in raw.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let path_part = line[3..].trim();
+                let rel = path_part
+                    .rsplit_once(" -> ")
+                    .map_or(path_part, |(_, rhs)| rhs)
+                    .trim_matches('"')
+                    .replace('\\', "/");
+                if !rel.is_empty() && seen.insert(rel.clone()) {
+                    files.push(redact(&rel).0);
+                    if files.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+            files
+        })
+        .unwrap_or_default();
+
+    (branch, commits, hot_files)
+}
+
+fn keyword_overlap_score(text: &str, query_terms: &HashSet<String>) -> usize {
+    if query_terms.is_empty() {
+        return 0;
+    }
+    let lower = text.to_ascii_lowercase();
+    query_terms
+        .iter()
+        .filter(|t| lower.contains(t.as_str()))
+        .count()
+}
+
+fn push_budget_line(buf: &mut String, line: &str, max_tokens: usize, truncated: &mut bool) -> bool {
+    let mut candidate = String::with_capacity(buf.len() + line.len() + 2);
+    candidate.push_str(buf);
+    if !candidate.is_empty() && !candidate.ends_with('\n') {
+        candidate.push('\n');
+    }
+    if line.is_empty() {
+        if !candidate.is_empty() {
+            candidate.push('\n');
+        }
+    } else {
+        candidate.push_str(line);
+    }
+    if estimate_brief_tokens(&candidate) <= max_tokens {
+        *buf = candidate;
+        true
+    } else {
+        *truncated = true;
+        false
+    }
+}
+
+/// Build a token-budgeted pre-task / `SessionStart` context brief combining verified lessons,
+/// live git branch/commits/hot files, recent sessions, candidate lessons, and memories.
+pub fn build_budgeted_task_brief(
+    out_dir: &Path,
+    opts: &TaskBriefOptions,
+) -> anyhow::Result<BudgetedTaskBrief> {
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let proj_opt = opts.repo.as_deref();
+    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
+
+    if opts.include_deprecated {
+        let proj_norm = proj_opt.map(|p| normalized_canon(p).0);
+        let extra_roots: Vec<PathBuf> = proj_opt.into_iter().map(Path::to_path_buf).collect();
+        let lessons_cfg = LessonsMineConfig {
+            repos: extra_roots,
+            tickets_json: None,
+            limit: 16,
+            project_filter: proj_norm.clone(),
+        };
+        let mined = mine_lessons(&db_path, &lessons_cfg)?;
+        report.relevant_lessons =
+            apply_lesson_lifecycle(out_dir, mined.candidates, proj_norm.as_deref(), true)?;
+    }
+
+    let (git_branch, recent_commits, hot_files) = if opts.include_live_git_context {
+        if let Some(repo) = proj_opt {
+            collect_live_git_context(repo)
+        } else {
+            (None, Vec::new(), Vec::new())
+        }
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
+
+    // Rank lessons within each lifecycle tier by overlap with task/file/hot_files.
+    let mut query_terms: HashSet<String> = HashSet::new();
+    if let Some(ref t) = opts.task {
+        for tok in t.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(ref f) = opts.file
+        && let Some(name) = f.file_name().and_then(|n| n.to_str())
+    {
+        for tok in name.split(|c: char| !c.is_alphanumeric()) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    for hf in &hot_files {
+        for tok in hf.split(['/', '.', '_', '-']) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    report.relevant_lessons.sort_by(|a, b| {
+        let tier = a
+            .lifecycle_state
+            .tier_rank()
+            .cmp(&b.lifecycle_state.tier_rank());
+        if tier != std::cmp::Ordering::Equal {
+            return tier;
+        }
+        let hay_a = format!("{} {} {}", a.title, a.lesson, a.files.join(" "));
+        let hay_b = format!("{} {} {}", b.title, b.lesson, b.files.join(" "));
+        keyword_overlap_score(&hay_b, &query_terms)
+            .cmp(&keyword_overlap_score(&hay_a, &query_terms))
+    });
+
+    let max_tokens = opts.budget_tokens;
+    let mut buf = String::new();
+    let mut truncated = false;
+
+    if max_tokens > 0 {
+        let header = "=== agent-graph session brief ===";
+        if !push_budget_line(&mut buf, header, max_tokens, &mut truncated) {
+            buf = take_chars(header, max_tokens * 4).to_string();
+        }
+        if let Some(ref p) = report.project {
+            let mut meta = format!("repo: {p}");
+            if let Some(ref br) = git_branch {
+                meta.push_str(&format!(" | branch: {br}"));
+            }
+            let _ = push_budget_line(&mut buf, &meta, max_tokens, &mut truncated);
+        } else if let Some(ref br) = git_branch {
+            let _ = push_budget_line(&mut buf, &format!("branch: {br}"), max_tokens, &mut truncated);
+        }
+        if let Some(ref f) = report.file {
+            let _ = push_budget_line(&mut buf, &format!("file: {f}"), max_tokens, &mut truncated);
+        }
+        if let Some(ref t) = report.task {
+            let _ = push_budget_line(
+                &mut buf,
+                &format!("task: {}", take_chars(t, 160)),
+                max_tokens,
+                &mut truncated,
+            );
+        }
+
+        let verified: Vec<&PlurCandidate> = report
+            .relevant_lessons
+            .iter()
+            .filter(|l| l.lifecycle_state == LessonLifecycleState::Verified)
+            .collect();
+        if !verified.is_empty()
+            && push_budget_line(&mut buf, "", max_tokens, &mut truncated)
+            && push_budget_line(&mut buf, "Verified lessons:", max_tokens, &mut truncated)
+        {
+            for l in verified {
+                let line = format!(
+                    "- [verified] {} ({}): {}",
+                    l.title,
+                    l.candidate_id,
+                    take_chars(&l.lesson, 160)
+                );
+                if !push_budget_line(&mut buf, &line, max_tokens, &mut truncated) {
+                    break;
+                }
+            }
+        }
+
+        if (!hot_files.is_empty() || !recent_commits.is_empty())
+            && push_budget_line(&mut buf, "", max_tokens, &mut truncated)
+            && push_budget_line(&mut buf, "Active git context:", max_tokens, &mut truncated)
+        {
+            if !hot_files.is_empty() {
+                let hf_line = format!("- working tree: {}", hot_files.join(", "));
+                let _ = push_budget_line(&mut buf, &hf_line, max_tokens, &mut truncated);
+            }
+            for c in recent_commits.iter().take(5) {
+                if !push_budget_line(
+                    &mut buf,
+                    &format!("- commit: {}", take_chars(c, 120)),
+                    max_tokens,
+                    &mut truncated,
+                ) {
+                    break;
+                }
+            }
+        }
+
+        if !report.recent_sessions.is_empty()
+            && push_budget_line(&mut buf, "", max_tokens, &mut truncated)
+            && push_budget_line(&mut buf, "Recent sessions:", max_tokens, &mut truncated)
+        {
+            for s in report.recent_sessions.iter().take(5) {
+                let title = s.title.as_deref().unwrap_or("-");
+                let line = format!(
+                    "- [{}] {} {}",
+                    s.agent,
+                    &s.session_id[..s.session_id.len().min(12)],
+                    take_chars(title, 100)
+                );
+                if !push_budget_line(&mut buf, &line, max_tokens, &mut truncated) {
+                    break;
+                }
+            }
+        }
+
+        let candidates: Vec<&PlurCandidate> = report
+            .relevant_lessons
+            .iter()
+            .filter(|l| l.lifecycle_state != LessonLifecycleState::Verified)
+            .collect();
+        if !candidates.is_empty()
+            && push_budget_line(&mut buf, "", max_tokens, &mut truncated)
+            && push_budget_line(&mut buf, "Candidate lessons:", max_tokens, &mut truncated)
+        {
+            for l in candidates {
+                let line = format!(
+                    "- [{}] {} ({}): {}",
+                    l.lifecycle_state.as_str(),
+                    l.title,
+                    l.candidate_id,
+                    take_chars(&l.lesson, 140)
+                );
+                if !push_budget_line(&mut buf, &line, max_tokens, &mut truncated) {
+                    break;
+                }
+            }
+        }
+
+        if (!report.instruction_files.is_empty() || !report.agent_memories.is_empty())
+            && push_budget_line(&mut buf, "", max_tokens, &mut truncated)
+            && push_budget_line(
+                &mut buf,
+                "Instructions & memories:",
+                max_tokens,
+                &mut truncated,
+            )
+        {
+            for m in report.instruction_files.iter().take(4) {
+                if !push_budget_line(
+                    &mut buf,
+                    &format!("- [instruction/{}] {}", m.agent, m.path),
+                    max_tokens,
+                    &mut truncated,
+                ) {
+                    break;
+                }
+            }
+            for m in report.agent_memories.iter().take(4) {
+                if !push_budget_line(
+                    &mut buf,
+                    &format!("- [memory/{}] {}", m.agent, m.path),
+                    max_tokens,
+                    &mut truncated,
+                ) {
+                    break;
+                }
+            }
+        }
+
+        let _ = push_budget_line(
+            &mut buf,
+            "Tip: use MCP `search`, `file_history`, `get_session`, or `pack` for deep history.",
+            max_tokens,
+            &mut truncated,
+        );
+    } else if !report.relevant_lessons.is_empty()
+        || !report.recent_sessions.is_empty()
+        || !hot_files.is_empty()
+    {
+        truncated = true;
+    }
+
+    let estimated_tokens = estimate_brief_tokens(&buf);
+    Ok(BudgetedTaskBrief {
+        report,
+        budget_tokens: max_tokens,
+        estimated_tokens,
+        truncated,
+        prompt_markdown: buf,
+        git_branch,
+        recent_commits,
+        hot_files,
     })
 }
