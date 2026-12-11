@@ -259,20 +259,37 @@ fn shell_quote_single(s: &str) -> String {
 }
 
 fn strip_managed_hook_block(existing: &str) -> String {
-    let mut kept = Vec::new();
-    let mut skipping = false;
-    for line in existing.lines() {
-        if line.trim() == HOOK_START_MARK {
-            skipping = true;
+    let lines: Vec<&str> = existing.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut pending_block: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if !in_block && trimmed == HOOK_START_MARK {
+            in_block = true;
+            pending_block.clear();
+            pending_block.push(line);
             continue;
         }
-        if line.trim() == HOOK_END_MARK {
-            skipping = false;
+        if in_block {
+            if trimmed == HOOK_START_MARK {
+                // Previous start marker had no closing end marker; preserve those lines and restart here.
+                kept.append(&mut pending_block);
+                pending_block.push(line);
+                continue;
+            }
+            pending_block.push(line);
+            if trimmed == HOOK_END_MARK {
+                in_block = false;
+                pending_block.clear();
+            }
             continue;
         }
-        if !skipping {
-            kept.push(line);
-        }
+        kept.push(line);
+    }
+    // Missing end marker: keep lines intact rather than truncating user commands below start mark.
+    if in_block {
+        kept.extend(pending_block);
     }
     let mut out = kept.join("\n");
     if !out.is_empty() && !out.ends_with('\n') {
@@ -409,9 +426,19 @@ fn parse_unified_zero_diff(raw: &str) -> BTreeMap<String, Vec<AddedDiffLine>> {
     let mut by_file: BTreeMap<String, Vec<AddedDiffLine>> = BTreeMap::new();
     let mut cur_file: Option<String> = None;
     let mut next_new_line: u32 = 0;
+    let mut in_hunk = false;
 
     for raw_line in raw.lines() {
-        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+        if raw_line.starts_with("diff --git ") {
+            in_hunk = false;
+            next_new_line = 0;
+            continue;
+        }
+        if !in_hunk && raw_line.starts_with("--- ") {
+            next_new_line = 0;
+            continue;
+        }
+        if !in_hunk && let Some(rest) = raw_line.strip_prefix("+++ ") {
             let trimmed = rest.trim();
             if trimmed == "/dev/null" {
                 cur_file = None;
@@ -420,9 +447,6 @@ fn parse_unified_zero_diff(raw: &str) -> BTreeMap<String, Vec<AddedDiffLine>> {
                 cur_file = Some(rel);
             }
             next_new_line = 0;
-            continue;
-        }
-        if raw_line.starts_with("--- ") {
             continue;
         }
         if let Some(rest) = raw_line.strip_prefix("@@ ") {
@@ -434,10 +458,11 @@ fn parse_unified_zero_diff(raw: &str) -> BTreeMap<String, Vec<AddedDiffLine>> {
                     next_new_line = start;
                 }
             }
+            in_hunk = true;
             continue;
         }
-        if let Some(added) = raw_line.strip_prefix('+')
-            && !raw_line.starts_with("+++")
+        if in_hunk
+            && let Some(added) = raw_line.strip_prefix('+')
             && let Some(ref f) = cur_file
             && next_new_line > 0
         {
@@ -749,7 +774,7 @@ pub fn handle_post_commit(
                     .any(|mk| mk.ends_with(&format!("/{rel_low}")))
         });
         if overlaps {
-            session_counts.entry(cand.session_id.clone()).or_insert((0, total_human));
+            session_counts.entry(cand.session_id.clone()).or_insert((0, 0));
         }
     }
 
@@ -869,10 +894,12 @@ pub fn handle_post_rewrite(
         let mut old_commit_ranges: Vec<(String, Vec<AttributedLineRange>)> = Vec::new();
         let mut rewrite_from: BTreeSet<String> = BTreeSet::new();
 
+        let mut existing_target_ranges: Vec<AttributedLineRange> = Vec::new();
         if let Some(existing) = read_git_note(&top, new_sha)? {
             for s in existing.sessions {
                 sess_map.insert(s.session_id.clone(), s);
             }
+            existing_target_ranges = existing.line_ranges.clone();
             carried_ranges.extend(existing.line_ranges);
             for rf in existing.rewrite_from {
                 rewrite_from.insert(rf);
@@ -907,7 +934,9 @@ pub fn handle_post_rewrite(
         let new_added = parse_unified_zero_diff(&new_diff_raw);
         let old_added_by_content = collect_content_attribution(&top, &old_commit_ranges)?;
 
-        let remapped_ranges = if !new_added.is_empty() && !old_added_by_content.is_empty() {
+        let remapped_ranges = if !new_added.is_empty()
+            && (!old_added_by_content.is_empty() || !existing_target_ranges.is_empty())
+        {
             let mut remapped = Vec::new();
             for (rel_path, new_lines) in &new_added {
                 let mut pool = old_added_by_content
@@ -925,6 +954,19 @@ pub fn handle_post_rewrite(
                     {
                         let (kind, sid, agent, model) = vec_attr.remove(0);
                         per_line.push((line.new_line, kind, sid, agent, model));
+                    } else if let Some(target_range) = existing_target_ranges.iter().find(|r| {
+                        r.path == *rel_path
+                            && line.new_line >= r.start_line
+                            && line.new_line <= r.end_line
+                    }) {
+                        // Preserve attribution recorded on the target commit itself (e.g. post-commit on --amend).
+                        per_line.push((
+                            line.new_line,
+                            target_range.author_kind.clone(),
+                            target_range.session_id.clone(),
+                            target_range.agent.clone(),
+                            target_range.model.clone(),
+                        ));
                     } else {
                         // Fall back cleanly to human if newly introduced during squash resolution.
                         per_line.push((line.new_line, "human".to_string(), None, None, None));
@@ -1268,6 +1310,40 @@ fn compile_globs(patterns: &[String]) -> anyhow::Result<Option<GlobSet>> {
     Ok(Some(b.build()?))
 }
 
+fn commit_changed_files_nul(repo: &Path, commit_sha: &str) -> anyhow::Result<Vec<String>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "--root",
+            "-c",
+            "--no-commit-id",
+            "--name-only",
+            "-z",
+            "-r",
+            commit_sha,
+        ])
+        .output()
+        .context("running git diff-tree -z")?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let mut dedup = BTreeSet::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(raw).replace('\\', "/");
+        if !s.is_empty() {
+            dedup.insert(s);
+        }
+    }
+    Ok(dedup.into_iter().collect())
+}
+
 /// Verify provenance notes, Ed25519 signatures, and protected-path policies across `base_ref..head_ref`.
 pub fn verify_pr_range(
     repo: &Path,
@@ -1301,17 +1377,7 @@ pub fn verify_pr_range(
         let Some((sha, subj)) = trimmed.split_once('\t') else {
             continue;
         };
-        let files_raw = run_git(
-            &top,
-            &["diff-tree", "--no-commit-id", "--name-only", "-r", sha],
-        )?
-        .unwrap_or_default();
-        let files: Vec<String> = files_raw
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.replace('\\', "/"))
-            .collect();
+        let files = commit_changed_files_nul(&top, sha)?;
 
         let protected_hit: Vec<String> = match &protected_set {
             Some(gs) => files.iter().filter(|f| gs.is_match(f.as_str())).cloned().collect(),

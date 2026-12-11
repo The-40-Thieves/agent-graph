@@ -1,5 +1,5 @@
 use agent_graph_core::adapters::AGENT_CLAUDE;
-use agent_graph_core::git_anchor::{GIT_NOTES_REF, GitNotePayload};
+use agent_graph_core::git_anchor::{AnchorConfig, GIT_NOTES_REF, GitNotePayload, anchor_repo_commits};
 use agent_graph_core::git_hooks::{
     NoteSignatureStatus, VerifyPrOptions, blame_file, handle_post_commit, handle_post_rewrite,
     install_git_hooks, load_or_create_signing_key, uninstall_git_hooks, verify_pr_range,
@@ -44,15 +44,14 @@ fn commit_with_message(repo: &Path, msg: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-fn seed_session_for_edit(
-    db_path: &Path,
+fn build_session_edit_emit(
     repo_str: &str,
     session_id: &str,
     file_rel: &str,
     prompt_text: &str,
     agent_snippet: &str,
     commit_dt: chrono::NaiveDateTime,
-) {
+) -> Emit {
     let repo_key = path_key(repo_str);
     let file_abs = format!("{repo_str}/{file_rel}");
     let edit_payload = serde_json::json!({
@@ -61,7 +60,7 @@ fn seed_session_for_edit(
     })
     .to_string();
 
-    let emit = Emit {
+    Emit {
         sessions: vec![SessionRow {
             session_id: session_id.to_string(),
             thread_id: None,
@@ -111,7 +110,7 @@ fn seed_session_for_edit(
                 role: "assistant".to_string(),
                 kind: "message".to_string(),
                 ts: Some(commit_dt),
-                text_len: 20,
+                text_len: "Applied requested change.".len() as i64,
                 text: Some("Applied requested change.".to_string()),
                 usage: None,
             },
@@ -143,8 +142,26 @@ fn seed_session_for_edit(
             ts: Some(commit_dt),
         }],
         ..Default::default()
-    };
+    }
+}
 
+fn seed_session_for_edit(
+    db_path: &Path,
+    repo_str: &str,
+    session_id: &str,
+    file_rel: &str,
+    prompt_text: &str,
+    agent_snippet: &str,
+    commit_dt: chrono::NaiveDateTime,
+) {
+    let emit = build_session_edit_emit(
+        repo_str,
+        session_id,
+        file_rel,
+        prompt_text,
+        agent_snippet,
+        commit_dt,
+    );
     load_full(db_path, &[emit], false).unwrap();
 }
 
@@ -538,4 +555,301 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     .unwrap();
     assert!(verify.passed, "violations: {:?}", verify.policy_violations);
     assert_eq!(verify.verified_commits, 1);
+}
+
+#[test]
+fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and_anchor_preserve() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(repo_dir.join("src/billing")).unwrap();
+
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "dev@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Dev"]);
+
+    // 1. Missing HOOK_END_MARK keeps user commands below HOOK_START_MARK intact.
+    let hooks_dir_raw = Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
+    let hooks_abs = if hooks_dir_raw.is_absolute() {
+        hooks_dir_raw
+    } else {
+        repo_dir.join(hooks_dir_raw)
+    };
+    std::fs::create_dir_all(&hooks_abs).unwrap();
+    let post_commit_path = hooks_abs.join("post-commit");
+    std::fs::write(
+        &post_commit_path,
+        "#!/usr/bin/env sh\n# >>> agent-graph hook >>>\necho user-line-after-broken-marker\n",
+    )
+    .unwrap();
+    install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap();
+    let installed_hook = std::fs::read_to_string(&post_commit_path).unwrap();
+    assert!(installed_hook.contains("user-line-after-broken-marker"));
+    uninstall_git_hooks(&repo_dir).unwrap();
+    let uninstalled_hook = std::fs::read_to_string(&post_commit_path).unwrap();
+    assert!(uninstalled_hook.contains("user-line-after-broken-marker"));
+    assert!(!uninstalled_hook.contains("git-hooks post-commit"));
+
+    // 2. Added lines starting with `++` (like `++counter;`) are not dropped & don't shift line numbers.
+    // Also test a second overlapping zero-hit candidate session gets human_lines == 0 (not total_human).
+    let cpp_file = repo_dir.join("src/billing/core.rs");
+    std::fs::write(&cpp_file, "// base\n").unwrap();
+    git(&repo_dir, &["add", "src/billing/core.rs"]);
+    let base_sha = commit_with_message(&repo_dir, "chore: base");
+
+    let plus_plus_line = "++counter;";
+    let after_plus_line = "pub fn after_plus() -> i32 { 7 }";
+    let manual_line = "pub fn manual_top() -> i32 { 0 }";
+    std::fs::write(
+        &cpp_file,
+        format!("// base\n{manual_line}\n{plus_plus_line}\n{after_plus_line}\n"),
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/core.rs"]);
+    let pp_sha = commit_with_message(&repo_dir, "feat: add ++counter line");
+
+    let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
+    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let pp_dt = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &pp_sha]))
+        .unwrap()
+        .naive_utc();
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let emit_pp = build_session_edit_emit(
+        &repo_str,
+        "sess-plusplus",
+        "src/billing/core.rs",
+        "Add counter bump and helper",
+        &format!("{plus_plus_line}\n{after_plus_line}"),
+        pp_dt,
+    );
+    // Zero-hit overlapping session that touched core.rs with non-matching snippet:
+    let emit_zero = build_session_edit_emit(
+        &repo_str,
+        "sess-zero-hit",
+        "src/billing/core.rs",
+        "Other check",
+        "completely_absent_token_xyz()",
+        pp_dt,
+    );
+    load_full(&db_path, &[emit_pp, emit_zero], false).unwrap();
+    handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&pp_sha), true).unwrap();
+
+    let signer = load_or_create_signing_key(&out_dir).unwrap();
+    let pubkey = signer.public_key_b64();
+    let blame_pp = blame_file(
+        &repo_dir,
+        "src/billing/core.rs",
+        None,
+        None,
+        None,
+        std::slice::from_ref(&pubkey),
+    )
+    .unwrap();
+    assert_eq!(blame_pp.lines[1].author_kind, "human");
+    assert_eq!(blame_pp.lines[2].text, plus_plus_line);
+    assert_eq!(blame_pp.lines[2].author_kind, "agent");
+    assert_eq!(blame_pp.lines[3].text, after_plus_line);
+    assert_eq!(blame_pp.lines[3].author_kind, "agent");
+
+    let pp_note: GitNotePayload = serde_json::from_str(&git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha],
+    ))
+    .unwrap();
+    let zero_hit = pp_note
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sess-zero-hit")
+        .expect("overlapping zero-hit session recorded");
+    assert_eq!(zero_hit.human_lines, 0);
+
+    // 3. `anchor --write-notes` must preserve signed notes and unparseable raw notes.
+    let pp_raw_before = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha]);
+    anchor_repo_commits(
+        &db_path,
+        &AnchorConfig {
+            repos: vec![repo_dir.clone()],
+            limit_commits: 50,
+            write_notes: true,
+        },
+    )
+    .unwrap();
+    let pp_raw_after = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha]);
+    assert_eq!(pp_raw_after, pp_raw_before);
+    let verify_after_anchor = verify_pr_range(
+        &repo_dir,
+        &base_sha,
+        &pp_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: vec![pubkey.clone()],
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: true,
+        },
+    )
+    .unwrap();
+    assert!(verify_after_anchor.passed);
+
+    // Unparseable existing note on base_sha must not be overwritten by anchor_repo_commits
+    git(
+        &repo_dir,
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-m",
+            "custom-legacy-unparseable-note",
+            &base_sha,
+        ],
+    );
+    anchor_repo_commits(
+        &db_path,
+        &AnchorConfig {
+            repos: vec![repo_dir.clone()],
+            limit_commits: 50,
+            write_notes: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &base_sha]),
+        "custom-legacy-unparseable-note"
+    );
+
+    // 4. `handle_post_rewrite` preserves target commit attribution recorded by `post-commit` on --amend
+    let amend_agent_line = "pub fn amend_agent_added() -> i32 { 99 }";
+    std::fs::write(
+        &cpp_file,
+        format!("// base\n{manual_line}\n{plus_plus_line}\n{after_plus_line}\n{amend_agent_line}\n"),
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/core.rs"]);
+    git(&repo_dir, &["commit", "--amend", "--no-edit"]);
+    let amended_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let amend_dt = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &amended_sha]))
+        .unwrap()
+        .naive_utc();
+    seed_session_for_edit(
+        &db_path,
+        &repo_str,
+        "sess-amend-new",
+        "src/billing/core.rs",
+        "Add amend_agent_added",
+        amend_agent_line,
+        amend_dt,
+    );
+    // Simulate post-commit running on amended_sha before post-rewrite runs:
+    handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&amended_sha), true).unwrap();
+    handle_post_rewrite(
+        &repo_dir,
+        &[(pp_sha.clone(), amended_sha.clone())],
+        Some(&out_dir),
+        true,
+    )
+    .unwrap();
+    let blame_amend = blame_file(
+        &repo_dir,
+        "src/billing/core.rs",
+        None,
+        None,
+        None,
+        std::slice::from_ref(&pubkey),
+    )
+    .unwrap();
+    assert_eq!(blame_amend.lines[2].author_kind, "agent");
+    assert_eq!(blame_amend.lines[4].text, amend_agent_line);
+    assert_eq!(blame_amend.lines[4].author_kind, "agent");
+
+    // 5. Protected-path detection with UTF-8 non-ASCII filename, merge resolution edit, and root commit.
+    let utf8_file = repo_dir.join("src/billing/café.rs");
+    std::fs::write(&utf8_file, "pub fn cafe() -> i32 { 1 }\n").unwrap();
+    git(&repo_dir, &["add", "src/billing/café.rs"]);
+    let utf8_sha = commit_with_message(&repo_dir, "chore: unsigned utf8 protected file");
+    let utf8_verify = verify_pr_range(
+        &repo_dir,
+        &amended_sha,
+        &utf8_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: vec![pubkey.clone()],
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: false,
+        },
+    )
+    .unwrap();
+    assert!(!utf8_verify.passed);
+    assert!(
+        utf8_verify
+            .commits[0]
+            .protected_files_hit
+            .iter()
+            .any(|p| p == "src/billing/café.rs")
+    );
+
+    // Merge commit introducing a merge-only edit to src/billing/merge_only.rs
+    let main_branch = git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(&repo_dir, &["checkout", "-b", "side-branch", &amended_sha]);
+    std::fs::write(repo_dir.join("src/side.rs"), "pub fn side() {}\n").unwrap();
+    git(&repo_dir, &["add", "src/side.rs"]);
+    commit_with_message(&repo_dir, "feat: side change");
+    git(&repo_dir, &["checkout", &main_branch]);
+    git(&repo_dir, &["merge", "--no-ff", "--no-commit", "side-branch"]);
+    std::fs::write(
+        repo_dir.join("src/billing/merge_only.rs"),
+        "pub fn sneak_in_merge() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/merge_only.rs"]);
+    let merge_sha = commit_with_message(&repo_dir, "merge side-branch with billing change");
+    let merge_verify = verify_pr_range(
+        &repo_dir,
+        &amended_sha,
+        &merge_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: vec![pubkey.clone()],
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: false,
+        },
+    )
+    .unwrap();
+    assert!(!merge_verify.passed);
+    assert!(
+        merge_verify
+            .commits
+            .iter()
+            .any(|c| c.commit_sha == merge_sha
+                && c.protected_files_hit.iter().any(|p| p == "src/billing/merge_only.rs"))
+    );
+
+    // Root commit checked against an unrelated branch (git log base..orphan evaluates orphan root commit)
+    git(&repo_dir, &["checkout", "--orphan", "orphan-root"]);
+    git(&repo_dir, &["rm", "-rf", "."]);
+    std::fs::create_dir_all(repo_dir.join("src/billing")).unwrap();
+    std::fs::write(
+        repo_dir.join("src/billing/root_only.rs"),
+        "pub fn root_fee() -> i32 { 5 }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/billing/root_only.rs"]);
+    let root_sha = commit_with_message(&repo_dir, "chore: orphan root protected file");
+    let root_verify = verify_pr_range(
+        &repo_dir,
+        &amended_sha,
+        &root_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: vec![pubkey],
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: false,
+        },
+    )
+    .unwrap();
+    assert!(!root_verify.passed);
+    assert!(
+        root_verify
+            .commits
+            .iter()
+            .any(|c| c.commit_sha == root_sha
+                && c.protected_files_hit.iter().any(|p| p == "src/billing/root_only.rs"))
+    );
 }

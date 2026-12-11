@@ -515,19 +515,8 @@ fn load_candidate_sessions(con: &Connection) -> anyhow::Result<Vec<CandidateSess
 fn push_lines_from_text(text: &str, out: &mut HashMap<String, usize>) {
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Strip leading `+` when extracting from unified diffs / apply_patch blocks
-        let normalized = if let Some(rest) = line.strip_prefix('+')
-            && !line.starts_with("+++")
-        {
-            rest.trim()
-        } else {
-            line
-        };
-        if !normalized.is_empty() {
-            *out.entry(normalized.to_string()).or_insert(0) += 1;
+        if !line.is_empty() {
+            *out.entry(line.to_string()).or_insert(0) += 1;
         }
     }
 }
@@ -551,22 +540,32 @@ fn parse_patch_lines_by_file(
 ) {
     let mut active_file = default_file.map(norm_file_hint).filter(|s| !s.is_empty());
     let mut saw_header = false;
+    let mut in_hunk = false;
     for raw_line in patch.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.starts_with("diff --git ") || (!in_hunk && trimmed.starts_with("--- ")) {
+            in_hunk = false;
+            continue;
+        }
         if let Some(rest) = trimmed
             .strip_prefix("*** Update File:")
             .or_else(|| trimmed.strip_prefix("*** Add File:"))
-            .or_else(|| trimmed.strip_prefix("+++ "))
+            .or_else(|| if !in_hunk { trimmed.strip_prefix("+++ ") } else { None })
         {
             let hint = norm_file_hint(rest);
             if !hint.is_empty() && hint != "/dev/null" {
                 active_file = Some(hint);
                 saw_header = true;
             }
+            in_hunk = false;
+            continue;
+        }
+        if trimmed.starts_with("@@ ") || trimmed == "@@" {
+            in_hunk = true;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('+')
-            && !trimmed.starts_with("+++")
+            && (in_hunk || !trimmed.starts_with("+++ "))
         {
             let norm = rest.trim();
             if !norm.is_empty()
@@ -970,9 +969,15 @@ fn write_union_git_note(repo: &Path, link: &CommitLinkRow) -> anyhow::Result<boo
     let mut existing_ranges: Vec<AttributedLineRange> = Vec::new();
     let mut existing_rewrites: Vec<String> = Vec::new();
     let mut existing_schema = "agent-graph.commit-link.v1".to_string();
-    if let Some(existing_raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha])?
-        && let Ok(parsed) = serde_json::from_str::<GitNotePayload>(&existing_raw)
-    {
+    if let Some(existing_raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha])? {
+        let Ok(parsed) = serde_json::from_str::<GitNotePayload>(&existing_raw) else {
+            // Preserve unparseable/newer note formats rather than overwriting them.
+            return Ok(false);
+        };
+        if parsed.attestation.is_some() {
+            // Preserve signed provenance notes untouched rather than stripping their Ed25519 signature.
+            return Ok(false);
+        }
         if !parsed.schema.is_empty() {
             existing_schema = parsed.schema;
         }

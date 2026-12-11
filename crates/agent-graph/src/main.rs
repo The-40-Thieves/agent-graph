@@ -802,6 +802,7 @@ struct VerifyPrCliArgs {
     require_signed_paths: Vec<String>,
     #[arg(long)]
     strict: bool,
+    /// Optional file path to write the JSON verification report.
     #[arg(long)]
     out: Option<PathBuf>,
     #[arg(long)]
@@ -3616,7 +3617,14 @@ fn run_verify_pr_cmd(args: VerifyPrCliArgs) -> anyhow::Result<ExitCode> {
             strict: args.strict,
         },
     )?;
-    let _ = args.out;
+    if let Some(ref out_file) = args.out {
+        if let Some(parent) = out_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_file, serde_json::to_string_pretty(&report)?)?;
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
