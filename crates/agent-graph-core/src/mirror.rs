@@ -1,8 +1,10 @@
 //! Archive-first raw mirror (`4 MiB` content-addressed chunks), named gap states,
 //! quarantine, audited prune plans (`forget` / `mirror prune`), and storage footprint.
 
-use crate::adapters::{default_root, dependency_paths, is_sqlite_path, materialize_sqlite_backup};
-use crate::discovery::{HostEnv, has_any_existing_root};
+use crate::adapters::{dependency_paths, is_sqlite_path, materialize_sqlite_backup};
+use crate::discovery::{
+    CandidateRoot, HostEnv, candidate_roots, containing_candidate_root, is_root_accessible,
+};
 use crate::manifest::{
     Manifest, load_manifest, manifest_key, stat_entry_for_agent, write_manifest,
 };
@@ -532,6 +534,17 @@ pub fn compute_gaps(
     roots: &BTreeMap<String, PathBuf>,
     manifest: Option<&Manifest>,
 ) -> anyhow::Result<GapReport> {
+    let host_env = HostEnv::from_system();
+    compute_gaps_with_env(out_dir, roots, manifest, &host_env)
+}
+
+/// Inspect named gap states against an explicit [`HostEnv`] for deterministic multi-root testing.
+pub fn compute_gaps_with_env(
+    out_dir: &Path,
+    roots: &BTreeMap<String, PathBuf>,
+    manifest: Option<&Manifest>,
+    host_env: &HostEnv,
+) -> anyhow::Result<GapReport> {
     let index = load_mirror_index(out_dir)?;
     let mut report = GapReport::default();
 
@@ -568,16 +581,31 @@ pub fn compute_gaps(
         );
     }
 
-    let host_env = HostEnv::from_system();
+    let mut candidates_by_agent: HashMap<String, Vec<CandidateRoot>> = HashMap::new();
     for (source_key, item) in tracked {
-        let (root_exists, root_display) = match roots.get(&item.agent) {
-            Some(r) => (r.exists(), r.clone()),
-            None => (
-                has_any_existing_root(&item.agent, &host_env),
-                default_root(&item.agent),
-            ),
+        let (root_ok, root_display) = match roots.get(&item.agent) {
+            Some(r) => (is_root_accessible(r), r.clone()),
+            None => {
+                let cands = candidates_by_agent
+                    .entry(item.agent.clone())
+                    .or_insert_with(|| candidate_roots(&item.agent, host_env));
+                if let Some(owner_root) =
+                    containing_candidate_root(cands, &item.source_path, host_env.platform)
+                {
+                    (is_root_accessible(&owner_root), owner_root)
+                } else if item.source_path.exists() {
+                    (true, item.source_path.clone())
+                } else {
+                    let fallback = cands
+                        .first()
+                        .map(|c| c.path.clone())
+                        .unwrap_or_else(|| host_env.home.join(format!(".{}", item.agent)));
+                    let any_root_accessible = cands.iter().any(|c| is_root_accessible(&c.path));
+                    (any_root_accessible, fallback)
+                }
+            }
         };
-        let (state, reason) = if !root_exists {
+        let (state, reason) = if !root_ok {
             (
                 GapState::SourceUnavailable,
                 format!("agent root absent: {}", root_display.display()),

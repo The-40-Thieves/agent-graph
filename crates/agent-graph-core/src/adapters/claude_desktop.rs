@@ -57,7 +57,6 @@ pub fn iter_claude_desktop(root: &Path) -> Vec<PathBuf> {
     }
     let mut found = Vec::new();
     for entry in WalkDir::new(&base)
-        .max_depth(6)
         .into_iter()
         .filter_entry(|e| {
             !e.file_type().is_dir()

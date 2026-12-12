@@ -83,7 +83,10 @@ pub fn iter_antigravity(root: &Path) -> Vec<PathBuf> {
                 p.is_dir()
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("antigravity"))
+                        .is_some_and(|n| {
+                            n.get(..11)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("antigravity"))
+                        })
             })
             .collect();
         sort_paths(&mut variants);
@@ -133,7 +136,17 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     let variant = parents
         .get(4)
         .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned());
+        .map(|n| n.to_string_lossy().into_owned())
+        .map(|name| {
+            if name
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("antigravity"))
+            {
+                name
+            } else {
+                "antigravity".to_string()
+            }
+        });
 
     let mut first_ts = None;
     let mut last_ts = None;
