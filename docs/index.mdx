@@ -1,0 +1,19 @@
+---
+title: "How Agent Graph works"
+description: "Trace a file across coding sessions in Claude Code, Codex, Cursor and other agents."
+---
+
+Which agent last edited a file? What else happened in that session? Agent Graph reads local session transcripts and joins file activity, tool calls and conversations in a DuckDB database.
+
+<Columns cols={2}>
+  <Card title="Build your first graph" icon="terminal" href="/getting-started">
+    Discover session folders and index metadata locally.
+  </Card>
+  <Card title="Trace one file" icon="clock-rotate-left" href="/file-history">
+    Query the file history and check how each path was identified.
+  </Card>
+</Columns>
+
+The CLI builds and updates the graph. A separate [MCP server](https://github.com/The-40-Thieves/agent-graph#run-it) lets an agent query it.
+
+[Explore Agent Graph on The 40 Thieves](https://the40thieves.dev/agent-graph/)

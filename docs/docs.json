@@ -1,0 +1,22 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Agent Graph",
+  "colors": {
+    "primary": "#BD2331",
+    "light": "#D6B473",
+    "dark": "#80520C"
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Agent Graph",
+        "pages": [
+          "index",
+          "getting-started",
+          "file-history"
+        ]
+      }
+    ]
+  }
+}
