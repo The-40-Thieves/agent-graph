@@ -926,7 +926,6 @@ pub fn iter_cursor(root: &Path) -> Vec<PathBuf> {
     }
     let mut found = Vec::new();
     for entry in WalkDir::new(&base)
-        .max_depth(8)
         .into_iter()
         .filter_entry(|e| {
             !e.file_type().is_dir()

@@ -1,7 +1,10 @@
 //! Incremental manifest tracking, schema fingerprinting, and history-loss guard.
 
 use crate::adapters::{ALL_AGENTS, iter_agent_files};
-use crate::discovery::iter_agent_files_auto;
+use crate::discovery::{
+    CandidateRoot, HostEnv, candidate_roots, containing_candidate_root, is_root_accessible,
+    iter_agent_files_with_env,
+};
 use crate::model::py_json_dumps;
 use crate::store::history_at_risk_sources;
 use serde::{Deserialize, Serialize};
@@ -237,14 +240,15 @@ pub fn stat_entry_for_agent(agent: &str, path: &Path) -> Option<(u64, i128)> {
     stat_entry_with_deps(path, &deps)
 }
 
-fn list_files_for_agent(
+fn list_files_for_agent_with_env(
     agent: &str,
     roots: &BTreeMap<String, PathBuf>,
     limit: Option<usize>,
+    env: &HostEnv,
 ) -> Vec<PathBuf> {
     let mut files = match roots.get(agent) {
         Some(root) => iter_agent_files(agent, root),
-        None => iter_agent_files_auto(agent),
+        None => iter_agent_files_with_env(agent, env, None),
     };
     if let Some(lim) = limit {
         files.truncate(lim);
@@ -252,6 +256,7 @@ fn list_files_for_agent(
     files
 }
 
+/// Build an incremental vs full extraction plan from the prior manifest and live disk state.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_plan(
@@ -265,9 +270,42 @@ pub fn build_plan(
     derivation: i64,
     limit: Option<usize>,
 ) -> Plan {
+    let env = HostEnv::from_system();
+    build_plan_with_env(
+        agents,
+        roots,
+        incremental,
+        db_exists,
+        manifest,
+        text_mode,
+        fingerprint,
+        derivation,
+        limit,
+        &env,
+    )
+}
+
+/// Build an extraction plan against an explicit [`HostEnv`] (useful for deterministic cross-OS tests).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_plan_with_env(
+    agents: &[String],
+    roots: &BTreeMap<String, PathBuf>,
+    incremental: bool,
+    db_exists: bool,
+    manifest: Option<&Manifest>,
+    text_mode: &str,
+    fingerprint: &str,
+    derivation: i64,
+    limit: Option<usize>,
+    env: &HostEnv,
+) -> Plan {
     let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for agent in agents {
-        listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
+        listed.insert(
+            agent.clone(),
+            list_files_for_agent_with_env(agent, roots, limit, env),
+        );
     }
 
     let reason = if !incremental {
@@ -342,11 +380,25 @@ pub fn build_plan(
     plan.seen_paths = seen;
 
     if limit.is_none() {
+        let mut candidates_by_agent: HashMap<String, Vec<CandidateRoot>> = HashMap::new();
         for (key, entry) in known {
             if agent_set.contains(entry.agent.as_str()) && !plan.seen_paths.contains(key) {
                 if entry.pruned == Some(true) {
                     plan.already_pruned += 1;
                 } else {
+                    let root_unavailable = match roots.get(&entry.agent) {
+                        Some(r) => r.exists() && !is_root_accessible(r),
+                        None => {
+                            let cands = candidates_by_agent
+                                .entry(entry.agent.clone())
+                                .or_insert_with(|| candidate_roots(&entry.agent, env));
+                            containing_candidate_root(cands, Path::new(key), env.platform)
+                                .is_some_and(|owner| !is_root_accessible(&owner))
+                        }
+                    };
+                    if root_unavailable {
+                        continue;
+                    }
                     plan.pruned += 1;
                     plan.pruned_paths.insert(key.clone());
                 }
@@ -388,9 +440,13 @@ pub fn build_plan_with_provenance(
     }
     let prior_fp = manifest.and_then(|m| m.provenance_fingerprint.as_deref());
     if prior_fp != provenance_fingerprint {
+        let env = HostEnv::from_system();
         let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for agent in agents {
-            listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
+            listed.insert(
+                agent.clone(),
+                list_files_for_agent_with_env(agent, roots, limit, &env),
+            );
         }
         plan = Plan {
             agent_files: listed,
@@ -443,9 +499,13 @@ pub fn build_plan_with_options(
         && let Some(m) = manifest
         && m.redaction_mode != redaction_mode
     {
+        let env = HostEnv::from_system();
         let mut listed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for agent in &active_agents {
-            listed.insert(agent.clone(), list_files_for_agent(agent, roots, limit));
+            listed.insert(
+                agent.clone(),
+                list_files_for_agent_with_env(agent, roots, limit, &env),
+            );
         }
         plan = Plan {
             agent_files: listed,

@@ -1,11 +1,18 @@
 use agent_graph_core::adapters::{
     AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP, AGENT_CODEX, AGENT_COPILOT,
     AGENT_CURSOR, AGENT_GEMINI_CLI, AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, ALL_AGENTS,
+    iter_agent_files, parse_agent_file,
 };
 use agent_graph_core::discovery::{
-    HostEnv, HostPlatform, RootSource, candidate_roots, discover_all_vendors, discover_vendor,
-    has_any_existing_root, iter_agent_files_with_env, resolve_default_root,
+    HostEnv, HostPlatform, RootSource, candidate_roots, containing_candidate_root,
+    discover_all_vendors, discover_vendor, has_any_existing_root, iter_agent_files_with_env,
+    resolve_default_root,
 };
+use agent_graph_core::manifest::{
+    FileEntry, MANIFEST_VERSION, Manifest, build_plan_with_env, manifest_key,
+};
+use agent_graph_core::mirror::{GapState, compute_gaps_with_env};
+use agent_graph_core::model::TextMode;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tempfile::tempdir;
@@ -255,4 +262,167 @@ fn honors_env_overrides_deduplicates_overlapping_roots_and_isolates_explicit_roo
     assert_eq!(report.total_vendors, ALL_AGENTS.len());
     assert_eq!(report.detected_vendors, 4);
     assert_eq!(report.total_files, 4);
+}
+
+#[test]
+fn handles_unicode_msix_packages_case_insensitive_antigravity_and_deep_cursor_desktop_trees() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("win_home");
+    let local = tmp.path().join("AppDataLocal");
+    let roaming = tmp.path().join("AppDataRoaming");
+
+    // 1. Non-ASCII package name where byte index 7 falls inside a multi-byte UTF-8 sequence must not panic
+    std::fs::create_dir_all(local.join("Packages").join("éééé_badpkg")).unwrap();
+    touch_file(
+        &local.join("Packages/Claude_ok/LocalCache/Roaming/Claude/claude-code-sessions/a/b/c/d/e/f/g/local_deep.json"),
+        r#"{"sessionId":"deep-cd"}"#,
+    );
+    touch_file(
+        &local.join("Packages/Claude_ok/LocalCache/Roaming/Claude/Cache/local_ignored.json"),
+        r#"{"sessionId":"ignored"}"#,
+    );
+
+    let mut vars = BTreeMap::new();
+    vars.insert("APPDATA".to_string(), roaming.display().to_string());
+    vars.insert("LOCALAPPDATA".to_string(), local.display().to_string());
+    let win_env = HostEnv::synthetic(HostPlatform::Windows, &home, vars);
+    let cd_files = iter_agent_files_with_env(AGENT_CLAUDE_DESKTOP, &win_env, None);
+    assert_eq!(cd_files.len(), 1, "expected deep Claude Desktop sidecar: {cd_files:?}");
+
+    // 2. Deep Cursor transcript (>8 levels below root) still found while Cache/node_modules excluded
+    let cursor_root = roaming.join("Cursor");
+    touch_file(
+        &cursor_root.join("projects/org/repo/sub1/sub2/sub3/sub4/sub5/sub6/agent-transcripts/deep.jsonl"),
+        "{\"role\":\"user\",\"content\":\"deep\"}\n",
+    );
+    touch_file(
+        &cursor_root.join("projects/org/node_modules/pkg/agent-transcripts/ignored.jsonl"),
+        "{\"role\":\"user\",\"content\":\"skip\"}\n",
+    );
+    let cur_files = iter_agent_files(AGENT_CURSOR, &cursor_root);
+    assert_eq!(cur_files.len(), 1, "expected deep Cursor file: {cur_files:?}");
+
+    // 3. Antigravity handles capitalized `Antigravity` variant AND direct `<root>/brain` without
+    // polluting cli_version with an arbitrary custom folder name.
+    let cap_root = tmp.path().join("gemini_home");
+    let cap_tx = cap_root.join("Antigravity/brain/sess-cap/.system_generated/logs/transcript.jsonl");
+    touch_file(
+        &cap_tx,
+        "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+    );
+    let cap_found = iter_agent_files(AGENT_ANTIGRAVITY, &cap_root);
+    assert_eq!(cap_found.len(), 1, "expected capitalized Antigravity dir match");
+    let cap_emit = parse_agent_file(AGENT_ANTIGRAVITY, &cap_found[0], TextMode::TieredRedacted).unwrap();
+    assert_eq!(cap_emit.sessions[0].cli_version.as_deref(), Some("Antigravity"));
+
+    let custom_root = tmp.path().join("custom_agy_store");
+    let direct_tx = custom_root.join("brain/sess-direct/.system_generated/logs/transcript.jsonl");
+    touch_file(
+        &direct_tx,
+        "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"direct\"}\n",
+    );
+    let direct_found = iter_agent_files(AGENT_ANTIGRAVITY, &custom_root);
+    assert_eq!(direct_found.len(), 1, "expected direct <root>/brain match");
+    let direct_emit = parse_agent_file(AGENT_ANTIGRAVITY, &direct_found[0], TextMode::TieredRedacted).unwrap();
+    assert_eq!(
+        direct_emit.sessions[0].cli_version.as_deref(),
+        Some("antigravity"),
+        "direct <root>/brain must normalize variant instead of using root folder name"
+    );
+}
+
+#[test]
+fn offline_auto_detected_root_reports_source_unavailable_without_pruning_across_multi_roots() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(xdg_cfg.join("claude/projects/repo")).unwrap();
+
+    // Two auto-detected candidate roots for claude_code on Linux:
+    // 1) ~/.claude/projects/repo/offline.jsonl  (root ~/.claude gets deleted/unmounted)
+    // 2) $XDG_CONFIG_HOME/claude/projects/repo/{live.jsonl, deleted.jsonl} (root stays present)
+    let home_sess = home.join(".claude/projects/repo/offline.jsonl");
+    let xdg_live = xdg_cfg.join("claude/projects/repo/live.jsonl");
+    let xdg_deleted = xdg_cfg.join("claude/projects/repo/deleted.jsonl");
+    touch_file(&xdg_live, "{}\n");
+
+    let mut vars = BTreeMap::new();
+    vars.insert("XDG_CONFIG_HOME".to_string(), xdg_cfg.display().to_string());
+    let env = HostEnv::synthetic(HostPlatform::Linux, &home, vars);
+
+    let cands = candidate_roots(AGENT_CLAUDE, &env);
+    assert_eq!(
+        containing_candidate_root(&cands, &home_sess, env.platform),
+        Some(home.join(".claude"))
+    );
+    assert_eq!(
+        containing_candidate_root(&cands, &xdg_deleted, env.platform),
+        Some(xdg_cfg.join("claude"))
+    );
+
+    // Seed a manifest containing all 3 files (home_sess's ~/.claude is absent; xdg_deleted was deleted while XDG root is still online)
+    let mut files = BTreeMap::new();
+    for (p, sid) in [
+        (&home_sess, "s-home"),
+        (&xdg_live, "s-live"),
+        (&xdg_deleted, "s-deleted"),
+    ] {
+        files.insert(
+            manifest_key(p),
+            FileEntry {
+                agent: AGENT_CLAUDE.to_string(),
+                size: 3,
+                mtime_ns: 1,
+                sessions: vec![sid.to_string()],
+                pruned: None,
+                pruned_at: None,
+            },
+        );
+    }
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: "tiered-redacted".to_string(),
+        redaction_mode: "full".to_string(),
+        schema_fingerprint: "fp".to_string(),
+        derivation_version: 1,
+        provenance_fingerprint: None,
+        built_at: "2026-12-11T00:00:00Z".to_string(),
+        files,
+    };
+
+    // build_plan_with_env must mark ONLY xdg_deleted as pruned, NOT home_sess whose owner root ~/.claude is absent
+    let plan = build_plan_with_env(
+        &[AGENT_CLAUDE.to_string()],
+        &BTreeMap::new(),
+        true,
+        true,
+        Some(&manifest),
+        "tiered-redacted",
+        "fp",
+        1,
+        None,
+        &env,
+    );
+    assert!(plan.pruned_paths.contains(&manifest_key(&xdg_deleted)));
+    assert!(
+        !plan.pruned_paths.contains(&manifest_key(&home_sess)),
+        "session under unavailable root ~/.claude must not be marked pruned when XDG root exists"
+    );
+
+    // compute_gaps_with_env must classify home_sess as SourceUnavailable and xdg_deleted as SourcePruned
+    let gaps = compute_gaps_with_env(&out_dir, &BTreeMap::new(), Some(&manifest), &env).unwrap();
+    let home_gap = gaps
+        .items
+        .iter()
+        .find(|g| g.source_key == manifest_key(&home_sess))
+        .expect("home_sess gap");
+    let xdg_del_gap = gaps
+        .items
+        .iter()
+        .find(|g| g.source_key == manifest_key(&xdg_deleted))
+        .expect("xdg_deleted gap");
+    assert_eq!(home_gap.state, GapState::SourceUnavailable);
+    assert_eq!(xdg_del_gap.state, GapState::SourcePruned);
 }

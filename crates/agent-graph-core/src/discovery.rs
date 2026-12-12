@@ -287,8 +287,34 @@ pub struct DiscoveryReport {
     pub vendors: Vec<VendorDiscovery>,
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists()
+            && let Ok(canon) = std::fs::canonicalize(p)
+        {
+            let mut out = canon;
+            for part in missing.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = p.file_name() {
+            missing.push(name.to_os_string());
+        } else {
+            break;
+        }
+        cur = p.parent();
+    }
+    path.to_path_buf()
+}
+
 fn path_dedup_key(path: &Path, platform: HostPlatform) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_best_effort(path);
     let mut s = resolved.to_string_lossy().into_owned();
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
         s = format!(r"\\{stripped}");
@@ -307,6 +333,48 @@ fn path_dedup_key(path: &Path, platform: HostPlatform) -> String {
     } else {
         base.to_string()
     }
+}
+
+/// Return `true` iff `path` is an existing readable directory or regular file.
+#[must_use]
+pub fn is_root_accessible(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    path.is_dir() && std::fs::read_dir(path).is_ok()
+}
+
+/// Return `true` iff `child` is equal to or nested beneath `parent`.
+#[must_use]
+pub fn path_is_within(child: &Path, parent: &Path, platform: HostPlatform) -> bool {
+    let ck = path_dedup_key(child, platform);
+    let pk = path_dedup_key(parent, platform);
+    if ck == pk {
+        return true;
+    }
+    if pk == "/" {
+        return ck.starts_with('/');
+    }
+    ck.len() > pk.len() && ck.starts_with(&pk) && ck.as_bytes()[pk.len()] == b'/'
+}
+
+/// Return the most specific candidate root directory containing `source_path`.
+#[must_use]
+pub fn containing_candidate_root(
+    candidates: &[CandidateRoot],
+    source_path: &Path,
+    platform: HostPlatform,
+) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for cand in candidates {
+        if path_is_within(source_path, &cand.path, platform) {
+            let klen = path_dedup_key(&cand.path, platform).len();
+            if best.as_ref().is_none_or(|(blen, _)| klen > *blen) {
+                best = Some((klen, cand.path.clone()));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn push_unique(
@@ -339,7 +407,8 @@ fn windows_msix_claude_roots(local_appdata: &Path) -> Vec<PathBuf> {
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| {
-                    n.len() >= 7 && n[..7].eq_ignore_ascii_case("claude_")
+                    n.get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude_"))
                 })
         {
             found.push(p.join("LocalCache").join("Roaming").join("Claude"));
