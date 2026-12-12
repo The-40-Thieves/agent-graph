@@ -1,0 +1,40 @@
+---
+title: "Build your first graph"
+description: "Install the Agent Graph CLI and index session metadata on your machine."
+---
+
+## Install the CLI
+
+With Git and Rust's Cargo available, install the CLI from the project repository. The build compiles DuckDB locally.
+
+```bash
+cargo install --git https://github.com/The-40-Thieves/agent-graph.git agent-graph --locked
+```
+
+## Find your sessions
+
+```bash
+agent-graph discover
+```
+
+Review the detected session folders. If your transcripts live elsewhere, use a root override such as `--root codex=D:/codex` on the extraction command.
+
+## Index metadata
+
+For a first run, skip storing message text. Paths and other metadata can still identify projects, so keep the database private.
+
+```bash
+agent-graph extract --text none
+agent-graph status
+agent-graph report
+```
+
+Check the session counts in the report. The default database is `~/.agent-graph/agentgraph.duckdb`. You can now [trace a file](/file-history).
+
+## Refresh after a session
+
+```bash
+agent-graph extract --text none --incremental
+```
+
+The incremental pass processes changes since the last extraction.

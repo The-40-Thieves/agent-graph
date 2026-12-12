@@ -1,0 +1,36 @@
+---
+title: "Trace a file across agents"
+description: "Use DuckDB to see which sessions touched a file and how Agent Graph identified the path."
+---
+
+After [building the graph](/getting-started), open the database with the DuckDB CLI.
+
+```bash
+duckdb ~/.agent-graph/agentgraph.duckdb
+```
+
+## Find a path
+
+Start with a file name from your project. Substitute it for `registry.ts` below.
+
+```sql
+SELECT DISTINCT path_key
+FROM file_history
+WHERE path_key LIKE '%/registry.ts'
+LIMIT 10;
+```
+
+## Read the timeline
+
+Paste a returned path into the filter. Ordering by time puts the earliest recorded touch first.
+
+```sql
+SELECT ts, agent, op, raw_tool, collection_method, fidelity, session_id
+FROM file_history
+WHERE path_key = lower('C:/work/example-repo/packages/server/src/mcp/registry.ts')
+ORDER BY ts;
+```
+
+Check `op` before attributing an edit. An agent can read a file without changing it. The `collection_method` column tells you where the path came from, such as a tool argument or shell command. A fidelity of `inferred` means the path involved an assumption, such as the working directory.
+
+Use `session_id` to follow a row back to its session. The repository has [more SQL examples](https://github.com/The-40-Thieves/agent-graph/blob/main/queries.sql).
