@@ -874,6 +874,16 @@ fn apply_pruned_updates(
     Ok(())
 }
 
+fn generate_db_generation() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("gen:{hex}")
+    } else {
+        format!("gen-fallback-{}-{}", std::process::id(), next_staging_seq())
+    }
+}
+
 /// Streaming full-rebuild loader backed by a temporary staging DuckDB file.
 ///
 /// Dropping without calling [`FullStreamLoader::finish`] removes the staging file
@@ -966,6 +976,14 @@ impl FullStreamLoader {
         con.execute_batch("COMMIT")?;
         assert_unique_keys(&con)?;
         create_indexes_and_views(&con, self.schema_v1)?;
+        con.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
+        )?;
+        let db_gen = generate_db_generation();
+        con.execute(
+            "INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES ('db_generation', ?)",
+            [db_gen.as_str()],
+        )?;
         let counts = query_counts(&con)?;
         drop(con);
 

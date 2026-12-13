@@ -1602,6 +1602,20 @@ fn db_file_generation(db_path: &Path) -> String {
     }
 }
 
+fn db_generation_for_connection(con: &Connection, db_path: &Path) -> String {
+    if table_exists(con, "agent_graph_meta")
+        && let Ok(val) = con.query_row(
+            "SELECT value FROM agent_graph_meta WHERE key = 'db_generation'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        && !val.trim().is_empty()
+    {
+        return val;
+    }
+    db_file_generation(db_path)
+}
+
 fn truncate_live_preview(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -1640,8 +1654,8 @@ fn query_live_steps_internal(
     since_rowid: Option<i64>,
     mut cache: Option<&mut KnownStepCache>,
 ) -> anyhow::Result<LiveSnapshotPayload> {
-    let db_generation = db_file_generation(&st.db_path);
     let con = open_ro(&st.db_path)?;
+    let db_generation = db_generation_for_connection(&con, &st.db_path);
     let v1 = is_schema_v1(&st.db_path)?;
     let has_cost = !v1 && has_step_cost(&con);
     let max_rowid: i64 = con
