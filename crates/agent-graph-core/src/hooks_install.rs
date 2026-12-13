@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
 
 const SESSION_START_SH: &str = include_str!("../../../hooks/session-start.sh");
 const PRE_COMPACT_SH: &str = include_str!("../../../hooks/pre-compact.sh");
@@ -136,30 +138,39 @@ impl HooksEnv {
         dry_run: bool,
     ) -> anyhow::Result<Self> {
         let os = TargetOs::current();
-        let home = home_dir();
-        let effective_out = out_dir
-            .or_else(|| {
-                std::env::var_os("AGENT_GRAPH_OUT")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| home.join(".agent-graph"));
-        let effective_claude = claude_settings_path.unwrap_or_else(|| {
+        let home = absolutize_path(home_dir())?;
+        let effective_out = absolutize_path(
+            out_dir
+                .or_else(|| {
+                    std::env::var_os("AGENT_GRAPH_OUT")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| home.join(".agent-graph")),
+        )?;
+        let effective_claude = absolutize_path(claude_settings_path.unwrap_or_else(|| {
             let base = std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".claude"));
             base.join("settings.json")
-        });
+        }))?;
         let bin_fallback = if os == TargetOs::Windows {
             "agent-graph.exe"
         } else {
             "agent-graph"
         };
-        let agent_graph_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(bin_fallback));
+        let raw_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(bin_fallback));
+        let agent_graph_bin = if raw_bin.components().count() > 1 {
+            absolutize_path(raw_bin)?
+        } else {
+            raw_bin
+        };
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .map(absolutize_path)
+            .transpose()?;
         Ok(Self {
             os,
             home_dir: home,
@@ -358,6 +369,7 @@ pub fn install_hooks(
         );
     }
 
+    let env = &resolve_env_paths(env)?;
     let mut warnings = Vec::new();
     let mut scripts_written = Vec::new();
     let mut claude_settings_updated = false;
@@ -425,8 +437,10 @@ pub fn install_hooks(
             if !opts.dry_run {
                 if let Some(ref prev) = existing_raw {
                     let backup = backup_path_for(&env.claude_settings_path);
-                    atomic_write_text(&backup, prev)?;
-                    claude_backup_path = Some(backup.display().to_string());
+                    if !backup.exists() {
+                        atomic_write_text(&backup, prev)?;
+                        claude_backup_path = Some(backup.display().to_string());
+                    }
                 }
                 atomic_write_text(&env.claude_settings_path, &formatted)?;
             }
@@ -434,8 +448,7 @@ pub fn install_hooks(
     }
 
     let scheduler = if opts.install_scheduler {
-        let status = install_scheduler_for_os(env, opts, &mut warnings)?;
-        Some(status)
+        Some(install_scheduler_for_os(env, opts)?)
     } else {
         None
     };
@@ -458,9 +471,10 @@ pub fn install_hooks(
 
 /// Inspect installed Claude Code hooks and OS scheduler configuration without mutating files.
 pub fn hooks_status(env: &HooksEnv) -> anyhow::Result<HooksStatusReport> {
+    let env = &resolve_env_paths(env)?;
     let mut warnings = Vec::new();
     let claude_hooks = inspect_claude_hooks(env, &mut warnings);
-    let scheduler = inspect_scheduler_status(env, &mut warnings);
+    let scheduler = inspect_scheduler_status(env);
     Ok(HooksStatusReport {
         os: env.os.as_str().to_string(),
         out_dir: env.out_dir.display().to_string(),
@@ -477,6 +491,7 @@ pub fn uninstall_hooks(
     env: &HooksEnv,
     opts: &HooksUninstallOptions,
 ) -> anyhow::Result<HooksUninstallReport> {
+    let env = &resolve_env_paths(env)?;
     let mut warnings = Vec::new();
     let mut files_removed = Vec::new();
     let mut claude_settings_updated = false;
@@ -502,8 +517,10 @@ pub fn uninstall_hooks(
                     claude_settings_updated = true;
                     if !opts.dry_run {
                         let backup = backup_path_for(&env.claude_settings_path);
-                        atomic_write_text(&backup, &raw)?;
-                        claude_backup_path = Some(backup.display().to_string());
+                        if !backup.exists() {
+                            atomic_write_text(&backup, &raw)?;
+                            claude_backup_path = Some(backup.display().to_string());
+                        }
                         let formatted = format!("{}\n", serde_json::to_string_pretty(&val)?);
                         atomic_write_text(&env.claude_settings_path, &formatted)?;
                     }
@@ -607,8 +624,56 @@ fn normalize_script_line_endings(body: &str, os: TargetOs) -> String {
     }
 }
 
+fn absolutize_path(path: PathBuf) -> anyhow::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .context("resolving current working directory")?
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_env_paths(env: &HooksEnv) -> anyhow::Result<HooksEnv> {
+    let agent_graph_bin = if env.agent_graph_bin.components().count() > 1 {
+        absolutize_path(env.agent_graph_bin.clone())?
+    } else {
+        env.agent_graph_bin.clone()
+    };
+    Ok(HooksEnv {
+        os: env.os,
+        home_dir: absolutize_path(env.home_dir.clone())?,
+        out_dir: absolutize_path(env.out_dir.clone())?,
+        claude_settings_path: absolutize_path(env.claude_settings_path.clone())?,
+        agent_graph_bin,
+        xdg_config_home: env
+            .xdg_config_home
+            .clone()
+            .map(absolutize_path)
+            .transpose()?,
+        activate_scheduler: env.activate_scheduler,
+    })
+}
+
 fn is_agent_graph_hook_command(cmd: &str, script_stem: &str, hooks_dir: &Path) -> bool {
-    let norm_cmd = cmd.replace('\\', "/").to_ascii_lowercase();
+    let norm_cmd = cmd
+        .replace('\\', "/")
+        .replace("'\\''", "'")
+        .replace("''", "'")
+        .to_ascii_lowercase();
     let hooks_norm = hooks_dir
         .to_string_lossy()
         .replace('\\', "/")
@@ -616,11 +681,22 @@ fn is_agent_graph_hook_command(cmd: &str, script_stem: &str, hooks_dir: &Path) -
         .to_ascii_lowercase();
 
     for ext in ["sh", "ps1"] {
-        let filename = format!("{script_stem}.{ext}");
-        let exact = format!("{hooks_norm}/{filename}");
-        let rel = format!("hooks/{filename}");
-        if norm_cmd.contains(&exact) || norm_cmd.contains(&rel) {
-            return true;
+        let exact = format!("{hooks_norm}/{script_stem}.{ext}");
+        for (idx, _) in norm_cmd.match_indices(&exact) {
+            let left_ok = idx == 0
+                || matches!(
+                    norm_cmd.as_bytes()[idx - 1],
+                    b' ' | b'\t' | b'\'' | b'"' | b'='
+                );
+            let end = idx + exact.len();
+            let right_ok = end == norm_cmd.len()
+                || matches!(
+                    norm_cmd.as_bytes()[end],
+                    b' ' | b'\t' | b'\'' | b'"' | b';' | b'\n' | b'\r'
+                );
+            if left_ok && right_ok {
+                return true;
+            }
         }
     }
     false
@@ -808,30 +884,25 @@ fn backup_path_for(path: &Path) -> PathBuf {
 }
 
 fn atomic_write_text(path: &Path, body: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating parent directory for {}", path.display()))?;
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    tmp.write_all(body.as_bytes())
+        .with_context(|| format!("writing temp file for {}", path.display()))?;
+    tmp.flush()
+        .with_context(|| format!("flushing temp file for {}", path.display()))?;
+    #[cfg(unix)]
     {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating parent directory for {}", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644));
     }
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "agent-graph".to_string()),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, body.as_bytes())
-        .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(anyhow::Error::new(err)
-            .context(format!("renaming {} -> {}", tmp_path.display(), path.display())));
-    }
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("persisting {}: {}", path.display(), e.error))?;
     Ok(())
 }
 
@@ -1016,14 +1087,33 @@ fn run_bounded_cmd(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning `{program}`"))?;
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            let output = child.wait_with_output()?;
+            let stdout_bytes = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr_bytes = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             let combined = format!(
                 "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
             )
             .trim()
             .to_string();
@@ -1032,7 +1122,16 @@ fn run_bounded_cmd(
         if start.elapsed() >= SUBPROCESS_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("timed out waiting for `{program}` after {}s", SUBPROCESS_TIMEOUT.as_secs());
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            bail!(
+                "timed out waiting for `{program}` after {}s",
+                SUBPROCESS_TIMEOUT.as_secs()
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1041,7 +1140,6 @@ fn run_bounded_cmd(
 fn install_scheduler_for_os(
     env: &HooksEnv,
     opts: &HooksInstallOptions,
-    warnings: &mut Vec<String>,
 ) -> anyhow::Result<SchedulerStatus> {
     match env.os {
         TargetOs::Linux => {
@@ -1062,6 +1160,20 @@ fn install_scheduler_for_os(
                 if !opts.dry_run {
                     atomic_write_text(&nightly_svc_path, &render_systemd_nightly_service(env))?;
                     atomic_write_text(&nightly_timer_path, &render_systemd_nightly_timer())?;
+                }
+            } else if !opts.dry_run {
+                if env.activate_scheduler && cfg!(target_os = "linux") {
+                    let _ = run_bounded_cmd(
+                        "systemctl",
+                        &["--user", "disable", "--now", SYSTEMD_NIGHTLY_TIMER_NAME],
+                        &[],
+                    );
+                }
+                for stale in [&nightly_svc_path, &nightly_timer_path] {
+                    if stale.exists() {
+                        fs::remove_file(stale)
+                            .with_context(|| format!("removing stale {}", stale.display()))?;
+                    }
                 }
             }
 
@@ -1109,7 +1221,6 @@ fn install_scheduler_for_os(
                     }
                 }
             }
-            warnings.extend(sched_warnings.clone());
             Ok(SchedulerStatus {
                 backend: "systemd_user".to_string(),
                 installed: true,
@@ -1135,6 +1246,17 @@ fn install_scheduler_for_os(
                 if !opts.dry_run {
                     atomic_write_text(&nightly_plist, &render_launchd_nightly_plist(env))?;
                 }
+            } else if !opts.dry_run && nightly_plist.exists() {
+                if env.activate_scheduler && cfg!(target_os = "macos") {
+                    let plist_s = nightly_plist.to_string_lossy().into_owned();
+                    if let Ok((true, uid_val)) = run_bounded_cmd("id", &["-u"], &[]) {
+                        let domain = format!("gui/{uid_val}");
+                        let _ = run_bounded_cmd("launchctl", &["bootout", &domain, &plist_s], &[]);
+                    }
+                    let _ = run_bounded_cmd("launchctl", &["unload", "-w", &plist_s], &[]);
+                }
+                fs::remove_file(&nightly_plist)
+                    .with_context(|| format!("removing stale {}", nightly_plist.display()))?;
             }
 
             let mut active = None;
@@ -1178,7 +1300,6 @@ fn install_scheduler_for_os(
                 }
                 active = Some(loaded_all);
             }
-            warnings.extend(sched_warnings.clone());
             Ok(SchedulerStatus {
                 backend: "launchd".to_string(),
                 installed: true,
@@ -1270,14 +1391,29 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
                     if !matches!(n_res, Ok((true, _))) {
                         ok_all = false;
                         sched_warnings.push(format!(
-                            "Task Scheduler registration for '{WINDOWS_NIGHTLY_TASK_NAME}' failed; you can register manually via `.\\refresh.ps1 -RegisterNightlyVerify`."
+                            "Task Scheduler registration for '{WINDOWS_NIGHTLY_TASK_NAME}' failed; re-run `agent-graph hooks install --nightly-verify` or register a task for `{} -NightlyVerify`.",
+                            script_path.display()
+                        ));
+                    }
+                } else {
+                    let unreg_nightly_ps = r#"
+if (Get-ScheduledTask -TaskName $env:AG_HOOK_NIGHTLY -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $env:AG_HOOK_NIGHTLY -Confirm:$false
+}
+"#;
+                    if let Ok((false, out)) = run_bounded_cmd(
+                        "powershell.exe",
+                        &["-NoProfile", "-NonInteractive", "-Command", unreg_nightly_ps],
+                        &[("AG_HOOK_NIGHTLY", WINDOWS_NIGHTLY_TASK_NAME)],
+                    ) {
+                        sched_warnings.push(format!(
+                            "Could not unregister stale '{WINDOWS_NIGHTLY_TASK_NAME}' task: {out}"
                         ));
                     }
                 }
 
                 active = Some(ok_all);
             }
-            warnings.extend(sched_warnings.clone());
             Ok(SchedulerStatus {
                 backend: "task_scheduler".to_string(),
                 installed: true,
@@ -1290,7 +1426,8 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
     }
 }
 
-fn inspect_scheduler_status(env: &HooksEnv, warnings: &mut Vec<String>) -> SchedulerStatus {
+fn inspect_scheduler_status(env: &HooksEnv) -> SchedulerStatus {
+    let mut sched_warnings = Vec::new();
     match env.os {
         TargetOs::Linux => {
             let unit_dir = env.systemd_user_dir();
@@ -1312,7 +1449,7 @@ fn inspect_scheduler_status(env: &HooksEnv, warnings: &mut Vec<String>) -> Sched
                     Ok((true, _)) => Some(true),
                     Ok((false, _)) => Some(false),
                     Err(e) => {
-                        warnings.push(format!("`systemctl --user is-active` failed: {e}"));
+                        sched_warnings.push(format!("`systemctl --user is-active` failed: {e}"));
                         None
                     }
                 }
@@ -1325,7 +1462,7 @@ fn inspect_scheduler_status(env: &HooksEnv, warnings: &mut Vec<String>) -> Sched
                 nightly_verify_installed,
                 active,
                 files,
-                warnings: Vec::new(),
+                warnings: sched_warnings,
             }
         }
         TargetOs::Macos => {
@@ -1345,7 +1482,7 @@ fn inspect_scheduler_status(env: &HooksEnv, warnings: &mut Vec<String>) -> Sched
                 match run_bounded_cmd("launchctl", &["list", LAUNCHD_REFRESH_LABEL], &[]) {
                     Ok((ok, _)) => Some(ok),
                     Err(e) => {
-                        warnings.push(format!("`launchctl list` failed: {e}"));
+                        sched_warnings.push(format!("`launchctl list` failed: {e}"));
                         None
                     }
                 }
@@ -1358,7 +1495,7 @@ fn inspect_scheduler_status(env: &HooksEnv, warnings: &mut Vec<String>) -> Sched
                 nightly_verify_installed,
                 active,
                 files,
-                warnings: Vec::new(),
+                warnings: sched_warnings,
             }
         }
         TargetOs::Windows => {
@@ -1404,7 +1541,7 @@ Write-Output "$rOn|$nOn|$rActive"
                 nightly_verify_installed,
                 active,
                 files,
-                warnings: Vec::new(),
+                warnings: sched_warnings,
             }
         }
     }
@@ -1524,4 +1661,55 @@ Write-Output $removed
     let dedup: BTreeSet<String> = files_removed.drain(..).collect();
     files_removed.extend(dedup);
     Ok(removed_any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_env_paths_absolutizes_relative_out_dir_for_persisted_hooks() {
+        let env = HooksEnv {
+            os: TargetOs::Linux,
+            home_dir: PathBuf::from("./tmp-home"),
+            out_dir: PathBuf::from("./tmp-a/../tmp-out"),
+            claude_settings_path: PathBuf::from("./tmp-cfg/settings.json"),
+            agent_graph_bin: PathBuf::from("./bin/agent-graph"),
+            xdg_config_home: Some(PathBuf::from("./xdg")),
+            activate_scheduler: false,
+        };
+        let resolved = resolve_env_paths(&env).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(resolved.out_dir, cwd.join("tmp-out"));
+        assert!(resolved.claude_settings_path.is_absolute());
+        assert!(resolved.agent_graph_bin.is_absolute());
+        let cmd = build_claude_hook_command(&resolved, &resolved.hooks_dir().join("session-start.sh"));
+        assert!(cmd.contains(&cwd.join("tmp-out").to_string_lossy().into_owned()));
+        assert!(!cmd.contains(".."));
+    }
+
+    #[test]
+    fn run_bounded_cmd_drains_large_output_without_deadlocking() {
+        #[cfg(windows)]
+        let res = run_bounded_cmd(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Write-Output ('x' * 204800)",
+            ],
+            &[],
+        );
+        #[cfg(not(windows))]
+        let res = run_bounded_cmd(
+            "sh",
+            &["-c", "printf '%0.s x' $(seq 1 110000)"],
+            &[],
+        );
+
+        let (ok, out) = res.expect("large output command should finish cleanly");
+        assert!(ok, "command should succeed: {out}");
+        assert!(out.len() >= 150_000, "expected >=150KB drained output, got {}", out.len());
+    }
 }

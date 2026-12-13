@@ -39,15 +39,15 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
                 {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo pre"}]}
             ],
             "SessionStart": [
-                {"matcher": "", "hooks": [{"type": "command", "command": "echo user-start"}]}
+                {"matcher": "", "hooks": [
+                    {"type": "command", "command": "echo user-start"},
+                    {"type": "command", "command": "bash /opt/other-tool/hooks/session-start.sh"}
+                ]}
             ]
         }
     });
-    std::fs::write(
-        &env.claude_settings_path,
-        serde_json::to_string_pretty(&initial).unwrap(),
-    )
-    .unwrap();
+    let initial_raw = serde_json::to_string_pretty(&initial).unwrap();
+    std::fs::write(&env.claude_settings_path, &initial_raw).unwrap();
 
     let opts = HooksInstallOptions {
         install_claude: true,
@@ -65,6 +65,18 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     let rep2 = install_hooks(&env, &opts).unwrap();
     assert!(!rep2.claude_settings_updated);
 
+    // Mutate settings.json via an unrelated change + re-run install; original `.bak` must NOT be overwritten.
+    let bak_path = std::path::PathBuf::from(rep1.claude_backup_path.as_deref().unwrap());
+    assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), initial_raw);
+    let mut mid: Value =
+        serde_json::from_str(&std::fs::read_to_string(&env.claude_settings_path).unwrap()).unwrap();
+    mid["extraFlag"] = json!(true);
+    std::fs::write(&env.claude_settings_path, serde_json::to_string(&mid).unwrap()).unwrap();
+    let rep3 = install_hooks(&env, &opts).unwrap();
+    assert!(rep3.claude_settings_updated);
+    assert!(rep3.claude_backup_path.is_none());
+    assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), initial_raw);
+
     let after_install: Value =
         serde_json::from_str(&std::fs::read_to_string(&env.claude_settings_path).unwrap()).unwrap();
     assert_eq!(after_install["model"], json!("claude-sonnet-4-6"));
@@ -72,6 +84,10 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     assert_eq!(after_install["mcpServers"], json!({"local": {"command": "echo"}}));
     assert_eq!(after_install["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(after_install["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        after_install["hooks"]["SessionStart"][0]["hooks"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(after_install["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
     assert_eq!(after_install["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
 
@@ -86,6 +102,8 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     };
     let un = uninstall_hooks(&env, &un_opts).unwrap();
     assert!(un.claude_settings_updated);
+    assert!(un.claude_backup_path.is_none());
+    assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), initial_raw);
     assert_eq!(un.files_removed.len(), 3);
 
     let after_un: Value =
@@ -96,6 +114,10 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     assert_eq!(
         after_un["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         json!("echo user-start")
+    );
+    assert_eq!(
+        after_un["hooks"]["SessionStart"][0]["hooks"][1]["command"],
+        json!("bash /opt/other-tool/hooks/session-start.sh")
     );
     assert!(after_un["hooks"].get("PreCompact").is_none());
     assert!(after_un["hooks"].get("SessionEnd").is_none());
@@ -170,6 +192,23 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
     assert!(st.scheduler.installed);
     assert!(st.scheduler.nightly_verify_installed);
 
+    // Reinstalling with nightly_verify=false must remove stale nightly service/timer!
+    let linux_rep_no_nightly = install_hooks(
+        &linux_env,
+        &HooksInstallOptions {
+            install_claude: false,
+            install_scheduler: true,
+            interval_minutes: 20,
+            nightly_verify: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!linux_rep_no_nightly.scheduler.unwrap().nightly_verify_installed);
+    assert!(!linux_env.systemd_user_dir().join("agent-graph-nightly-verify.service").exists());
+    assert!(!linux_env.systemd_user_dir().join("agent-graph-nightly-verify.timer").exists());
+    assert!(!hooks_status(&linux_env).unwrap().scheduler.nightly_verify_installed);
+
     let un_linux = uninstall_hooks(
         &linux_env,
         &HooksUninstallOptions {
@@ -180,7 +219,7 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
     )
     .unwrap();
     assert!(un_linux.scheduler_removed);
-    assert_eq!(un_linux.files_removed.len(), 4);
+    assert_eq!(un_linux.files_removed.len(), 2);
 
     // 2. macOS launchd with XML-sensitive '&' in path + nightly verify
     let mac_dir = tmp.path().join("mac & test");
@@ -207,6 +246,21 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
     .unwrap();
     assert!(plist_body.contains("mac &amp; test"));
     assert!(plist_body.contains("<integer>900</integer>"));
+
+    // Reinstalling macOS without nightly_verify removes the nightly plist cleanly.
+    let _ = install_hooks(
+        &mac_env,
+        &HooksInstallOptions {
+            install_claude: false,
+            install_scheduler: true,
+            interval_minutes: 15,
+            nightly_verify: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!mac_env.launch_agents_dir().join("com.agent-graph.nightly-verify.plist").exists());
+    assert!(!hooks_status(&mac_env).unwrap().scheduler.nightly_verify_installed);
 
     // 3. Windows Task Scheduler runner + interval bounds checks
     let win_dir = tmp.path().join("win's path");

@@ -3730,6 +3730,9 @@ fn run_hooks_cmd(args: HooksCliArgs) -> anyhow::Result<ExitCode> {
                     for f in &sched.files {
                         println!("    file:    {f}");
                     }
+                    for w in &sched.warnings {
+                        println!("    warning: {w}");
+                    }
                 }
                 for w in &report.warnings {
                     println!("  warning:   {w}");
@@ -3765,6 +3768,9 @@ fn run_hooks_cmd(args: HooksCliArgs) -> anyhow::Result<ExitCode> {
                 );
                 for f in &report.scheduler.files {
                     println!("    file:    {f}");
+                }
+                for w in &report.scheduler.warnings {
+                    println!("    warning: {w}");
                 }
                 for w in &report.warnings {
                     println!("  warning:   {w}");
