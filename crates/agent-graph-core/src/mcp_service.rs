@@ -1800,12 +1800,13 @@ impl McpService {
 
         let observed_only = !req.include_inferred;
         let limit = req.limit.unwrap_or(50).clamp(1, 200);
-        let touches = match self.ctx.store.file_history(&FileHistoryQuery {
+        let query_limit = (limit * 4).clamp(50, 1000);
+        let mut touches = match self.ctx.store.file_history(&FileHistoryQuery {
             path_key: path_key(&resolved.canonical_path),
             observed_only,
             agent: req.agent.clone(),
             source_id: req.source_id.clone(),
-            limit: (limit * 4).clamp(50, 1000),
+            limit: query_limit,
         }) {
             Ok(t) => t,
             Err(e) => {
@@ -1819,6 +1820,31 @@ impl McpService {
                 );
             }
         };
+        if let Some(alias_path) =
+            matched_root.and_then(|r| crate::host::alias_path_for_resolved(&r.path, &resolved))
+        {
+            let alias_touches = match self.ctx.store.file_history(&FileHistoryQuery {
+                path_key: path_key(&alias_path),
+                observed_only,
+                agent: req.agent.clone(),
+                source_id: req.source_id.clone(),
+                limit: query_limit,
+            }) {
+                Ok(t) => t,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(
+                        "file_history",
+                        &caller.subject,
+                        Some(resolved.root_id),
+                        se,
+                        &req.budget,
+                    );
+                }
+            };
+            touches =
+                crate::host::merge_file_history_touches(touches, alias_touches, query_limit);
+        }
 
         let now = Utc::now();
         let mut hits = 0usize;
@@ -1832,9 +1858,10 @@ impl McpService {
             .map(|db| crate::git_anchor::query_file_touch_commit_badges(&db))
             .unwrap_or_default();
         for t in touches {
-            if matched_root
-                .is_some_and(|r| path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none())
-            {
+            if matched_root.is_some_and(|r| {
+                path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none()
+                    && path_within_root(Path::new(&resolved.root_path), Path::new(&t.path)).is_none()
+            }) {
                 continue;
             }
             let sess_ok = if let Some(&cached) = session_cache.get(&t.session_id) {
@@ -2277,7 +2304,7 @@ impl McpService {
             );
         }
 
-        let resolved_file_path = if let Some(ref raw_path) = req.file_path {
+        let resolved_file_paths = if let Some(ref raw_path) = req.file_path {
             let resolved = match self
                 .ctx
                 .roots
@@ -2325,7 +2352,13 @@ impl McpService {
                     &req.budget,
                 );
             }
-            Some(resolved.canonical_path)
+            let mut paths = vec![resolved.canonical_path.clone()];
+            if let Some(alias_path) =
+                matched_root.and_then(|r| crate::host::alias_path_for_resolved(&r.path, &resolved))
+            {
+                paths.push(alias_path);
+            }
+            Some(paths)
         } else {
             None
         };
@@ -2398,7 +2431,8 @@ impl McpService {
                     role: req.role.clone(),
                     session_id: req.session_id.clone(),
                     session_ids: req.session_ids.clone(),
-                    file_path: resolved_file_path.clone(),
+                    file_path: None,
+                    file_paths: resolved_file_paths.clone(),
                     include_inferred: req.include_inferred,
                     failed_tools_only: req.failed_tools_only,
                     case_sensitive: req.case_sensitive,

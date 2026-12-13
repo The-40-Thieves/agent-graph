@@ -770,7 +770,14 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
         budget: BudgetOptions::default(),
     });
     assert!(extra_hist.ok, "{:?}", extra_hist.error);
-    let extra_touch = &extra_hist.data.as_ref().unwrap()["touches"][0];
+    let touches = extra_hist.data.as_ref().unwrap()["touches"]
+        .as_array()
+        .expect("touches array");
+    assert!(
+        !touches.is_empty(),
+        "expected uncommitted_touch.rs file history to contain at least one touch"
+    );
+    let extra_touch = &touches[0];
     assert!(extra_touch.get("commit_sha").is_none());
     assert_ne!(
         serde_json::from_value::<TrustTier>(extra_touch["trust_tier"].clone()).unwrap(),
