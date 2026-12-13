@@ -39,12 +39,13 @@ jobs:
         id: meta
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$REF_TYPE" = "tag" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
             VERSION="${TAG#v}"
             CARGO_VERSION="$(tr -d '\r' < Cargo.toml | awk '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}')"
@@ -137,12 +138,13 @@ jobs:
         id: meta
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$REF_TYPE" = "tag" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
             VERSION="${TAG#v}"
           else
@@ -192,10 +194,9 @@ jobs:
             license "Apache-2.0"
 
             on_macos do
-              on_arm do
-                url "${BASE_URL}/${MAC_ARM_FILE}"
-                sha256 "${MAC_ARM_SHA}"
-              end
+              depends_on arch: :arm64
+              url "${BASE_URL}/${MAC_ARM_FILE}"
+              sha256 "${MAC_ARM_SHA}"
             end
 
             on_linux do
@@ -286,7 +287,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -294,12 +295,20 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" \
-            --repo "$REPO" \
-            --title "agent-graph $TAG" \
-            --generate-notes \
-            dist/agent-graph-*.tar.gz \
-            dist/agent-graph-*.zip \
-            dist/SHA256SUMS.txt \
-            dist/agent-graph.rb \
+          shopt -s nullglob
+          ASSETS=(
+            dist/agent-graph-*.tar.gz
+            dist/agent-graph-*.zip
+            dist/SHA256SUMS.txt
+            dist/agent-graph.rb
             dist/agent-graph.json
+          )
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --title "agent-graph $TAG" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi
