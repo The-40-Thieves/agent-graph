@@ -2590,6 +2590,7 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
             session_id: args.session_id,
             session_ids: chained_ids,
             file_path: args.file,
+            file_paths: None,
             include_inferred: args.include_inferred,
             failed_tools_only: args.failed_tools_only,
             case_sensitive: args.case_sensitive,

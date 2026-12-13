@@ -69,6 +69,8 @@ pub struct SearchQuery {
     #[serde(default)]
     pub file_path: Option<String>,
     #[serde(default)]
+    pub file_paths: Option<Vec<String>>,
+    #[serde(default)]
     pub include_inferred: bool,
     #[serde(default)]
     pub failed_tools_only: bool,
@@ -1898,21 +1900,39 @@ fn build_filter_clauses(
             clauses.push(format!("{alias}.session_id IN ({})", phs.join(",")));
         }
     }
-    if let Some(ref fpath) = query.file_path {
-        let fkey = canonical_file_key(fpath);
-        if fkey.is_empty() {
+    if query.file_path.is_some() || query.file_paths.is_some() {
+        let mut fkeys = Vec::new();
+        for fpath in query.file_path.iter().chain(query.file_paths.iter().flatten()) {
+            let fkey = canonical_file_key(fpath);
+            if !fkey.is_empty() && !fkeys.contains(&fkey) {
+                fkeys.push(fkey);
+            }
+        }
+        if fkeys.is_empty() {
             clauses.push("1 = 0".to_string());
         } else {
-            params_out.push(SqlValue::Text(fkey));
-            let p = params_out.len();
             let obs_guard = if query.include_inferred {
                 ""
             } else {
                 " AND sf.observed = 1"
             };
-            clauses.push(format!(
-                "EXISTS (SELECT 1 FROM session_files_idx sf WHERE sf.session_id = {alias}.session_id AND sf.path_key = ?{p}{obs_guard})"
-            ));
+            if fkeys.len() == 1 {
+                params_out.push(SqlValue::Text(fkeys.remove(0)));
+                let p = params_out.len();
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM session_files_idx sf WHERE sf.session_id = {alias}.session_id AND sf.path_key = ?{p}{obs_guard})"
+                ));
+            } else {
+                let mut phs = Vec::with_capacity(fkeys.len());
+                for fkey in fkeys {
+                    params_out.push(SqlValue::Text(fkey));
+                    phs.push(format!("?{}", params_out.len()));
+                }
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM session_files_idx sf WHERE sf.session_id = {alias}.session_id AND sf.path_key IN ({}){obs_guard})",
+                    phs.join(",")
+                ));
+            }
         }
     }
     if let Some(ref c) = query.content {

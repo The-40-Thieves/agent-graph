@@ -19,6 +19,12 @@ fn dyn_bearer(tag: &str) -> String {
     ["Bearer", &format!("webui_{tag}_0123456789abcdef")].join(" ")
 }
 
+fn canonical_temp_root(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    let canon = std::fs::canonicalize(tmp.path()).unwrap();
+    let s = canon.to_string_lossy();
+    std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+}
+
 fn git(repo: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -75,8 +81,9 @@ fn bind_ip_guard_allows_only_loopback_and_tailnet() {
 #[tokio::test]
 async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_redaction() {
     let tmp = tempdir().unwrap();
-    let out_dir = tmp.path().join("out");
-    let repo_dir = tmp.path().join("repo");
+    let root = canonical_temp_root(&tmp);
+    let out_dir = root.join("out");
+    let repo_dir = root.join("repo");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(repo_dir.join("src")).unwrap();
 
@@ -411,8 +418,9 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
 #[tokio::test]
 async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_tags() {
     let tmp = tempdir().unwrap();
-    let out_dir = tmp.path().join("out");
-    let repo_dir = tmp.path().join("repo");
+    let root = canonical_temp_root(&tmp);
+    let out_dir = root.join("out");
+    let repo_dir = root.join("repo");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(repo_dir.join("src/a")).unwrap();
     std::fs::create_dir_all(repo_dir.join("src/b")).unwrap();
@@ -656,7 +664,8 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
 #[tokio::test]
 async fn web_ui_deeplink_around_seq_and_live_sse() {
     let tmp = tempdir().unwrap();
-    let out_dir = tmp.path().join("out");
+    let root = canonical_temp_root(&tmp);
+    let out_dir = root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let sess_ts = DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")

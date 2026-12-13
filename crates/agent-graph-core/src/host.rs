@@ -286,6 +286,72 @@ pub fn path_within_root(root: &Path, candidate: &Path) -> Option<String> {
     contains_path(root, candidate)
 }
 
+/// Compute the validated root-alias path equivalent for `resolved` when the registered root path
+/// differs from its canonical path (for example macOS `/var` -> `/private/var` symlinks or Windows
+/// 8.3 short paths).
+#[must_use]
+pub(crate) fn alias_path_for_resolved(
+    raw_root_path: &str,
+    resolved: &ResolvedRootPath,
+) -> Option<String> {
+    let raw_root_norm = normalize_path(Some(raw_root_path))?;
+    if path_key(&raw_root_norm) == path_key(&resolved.root_path) {
+        return None;
+    }
+    let joined = if resolved.relative_path.is_empty() || resolved.relative_path == "." {
+        raw_root_norm
+    } else {
+        format!(
+            "{}/{}",
+            raw_root_norm.trim_end_matches('/'),
+            resolved.relative_path.trim_start_matches('/')
+        )
+    };
+    let alias_norm = normalize_path(Some(&joined))?;
+    if path_key(&alias_norm) == path_key(&resolved.canonical_path) {
+        None
+    } else {
+        Some(alias_norm)
+    }
+}
+
+/// Merge primary (canonical) and extra (root-alias) file-history touches, deduplicating and sorting
+/// newest-first (`None` timestamps last) up to `limit`.
+#[must_use]
+pub(crate) fn merge_file_history_touches(
+    mut primary: Vec<FileTouchRecord>,
+    extra: Vec<FileTouchRecord>,
+    limit: usize,
+) -> Vec<FileTouchRecord> {
+    if extra.is_empty() {
+        primary.truncate(limit);
+        return primary;
+    }
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    for t in primary.into_iter().chain(extra) {
+        let key = (
+            t.session_id.clone(),
+            t.step_id.clone(),
+            t.call_id.clone(),
+            t.path_key.clone(),
+            t.op.clone(),
+            t.ts.clone(),
+        );
+        if seen.insert(key) {
+            merged.push(t);
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.ts.cmp(&a.ts)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.step_id.cmp(&b.step_id))
+            .then_with(|| a.call_id.cmp(&b.call_id))
+    });
+    merged.truncate(limit);
+    merged
+}
+
 impl RootRegistryAcl for ConfigRootRegistry {
     fn list_roots(&self, caller: &CallerIdentity) -> anyhow::Result<Vec<RegisteredRoot>> {
         Ok(self
@@ -2053,6 +2119,19 @@ pub fn build_signed_pack_for_source(
         source_id: source_id.map(ToString::to_string),
         limit: req.max_touches,
     })?;
+    let roots = ctx.roots.list_roots(&caller)?;
+    let matched_root = roots.iter().find(|r| r.id == resolved.root_id);
+    if let Some(alias_path) = matched_root.and_then(|r| alias_path_for_resolved(&r.path, &resolved))
+    {
+        let alias_touches = ctx.store.file_history(&FileHistoryQuery {
+            path_key: path_key(&alias_path),
+            observed_only: req.observed_only,
+            agent: None,
+            source_id: source_id.map(ToString::to_string),
+            limit: req.max_touches,
+        })?;
+        touches = merge_file_history_touches(touches, alias_touches, req.max_touches);
+    }
 
     let mut seen_sessions = BTreeSet::new();
     let mut steps = Vec::new();
@@ -2156,5 +2235,65 @@ mod tests {
             contains_path_with_case(root, sibling, true).as_deref(),
             Some("private.txt")
         );
+    }
+
+    fn touch_fixture(session_id: &str, step_id: &str, path: &str, ts: Option<&str>) -> FileTouchRecord {
+        FileTouchRecord {
+            call_id: Some(format!("c-{step_id}")),
+            step_id: Some(step_id.to_string()),
+            session_id: session_id.to_string(),
+            agent: "claude_code".to_string(),
+            source_id: None,
+            path: path.to_string(),
+            path_key: path_key(path),
+            op: "edit".to_string(),
+            collection_method: "tool_arg".to_string(),
+            fidelity: "observed".to_string(),
+            ts: ts.map(ToString::to_string),
+            raw_tool: Some("Edit".to_string()),
+            tool_class: Some("edit".to_string()),
+            ok: Some(true),
+        }
+    }
+
+    #[test]
+    fn alias_path_for_resolved_handles_canonical_and_alias_roots() {
+        let resolved_file = ResolvedRootPath {
+            root_id: "r1".to_string(),
+            root_path: "/private/var/folders/repo".to_string(),
+            canonical_path: "/private/var/folders/repo/src/lib.rs".to_string(),
+            relative_path: "src/lib.rs".to_string(),
+        };
+        assert_eq!(
+            alias_path_for_resolved("/private/var/folders/repo", &resolved_file),
+            None
+        );
+        assert_eq!(
+            alias_path_for_resolved("/var/folders/repo", &resolved_file).as_deref(),
+            Some("/var/folders/repo/src/lib.rs")
+        );
+
+        let resolved_dot = ResolvedRootPath {
+            root_id: "r1".to_string(),
+            root_path: "/private/var/folders/repo".to_string(),
+            canonical_path: "/private/var/folders/repo".to_string(),
+            relative_path: ".".to_string(),
+        };
+        assert_eq!(
+            alias_path_for_resolved("/var/folders/repo", &resolved_dot).as_deref(),
+            Some("/var/folders/repo")
+        );
+    }
+
+    #[test]
+    fn merge_file_history_touches_dedups_and_sorts_descending() {
+        let t_old = touch_fixture("s1", "st1", "/var/repo/a.rs", Some("2026-12-01T10:00:00Z"));
+        let t_new = touch_fixture("s2", "st2", "/private/var/repo/a.rs", Some("2026-12-03T10:00:00Z"));
+        let t_dup = touch_fixture("s2", "st2", "/private/var/repo/a.rs", Some("2026-12-03T10:00:00Z"));
+        let t_none = touch_fixture("s3", "st3", "/var/repo/a.rs", None);
+
+        let merged = merge_file_history_touches(vec![t_old, t_none], vec![t_new, t_dup], 3);
+        let ids: Vec<&str> = merged.iter().map(|t| t.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s1", "s3"]);
     }
 }
