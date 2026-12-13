@@ -448,10 +448,15 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
 #[test]
 fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
     let tmp = TempDir::new().unwrap();
+    let canon_tmp = std::fs::canonicalize(tmp.path()).unwrap();
+    let tmp_root_str = canon_tmp.to_string_lossy();
+    let tmp_root = std::path::PathBuf::from(
+        tmp_root_str.strip_prefix(r"\\?\").unwrap_or(&tmp_root_str),
+    );
 
     // 1. Live `.git` file worktree on disk pointing to main_repo/.git/worktrees/feat-a
-    let main_repo = tmp.path().join("main-repo");
-    let wt_live = tmp.path().join("wt-live");
+    let main_repo = tmp_root.join("main-repo");
+    let wt_live = tmp_root.join("wt-live");
     std::fs::create_dir_all(main_repo.join(".git/worktrees/feat-a")).unwrap();
     std::fs::create_dir_all(wt_live.join("src")).unwrap();
     let gitdir_target = main_repo
@@ -461,8 +466,8 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
     std::fs::write(wt_live.join(".git"), format!("gitdir: {gitdir_target}\n")).unwrap();
 
     // 2. Explicit mapping worktree
-    let explicit_repo = tmp.path().join("explicit-repo");
-    let explicit_wt = tmp.path().join("custom-wt");
+    let explicit_repo = tmp_root.join("explicit-repo");
+    let explicit_wt = tmp_root.join("custom-wt");
 
     let cfg = ProvenanceConfig {
         local_source_id: Some("pc-desktop".to_string()),
