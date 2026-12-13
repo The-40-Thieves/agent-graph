@@ -439,6 +439,13 @@ agent-graph search-eval --live                                    # before/after
 ## Freshness, Operations & Privacy
 
 ### Freshness automation & low-priority scheduling
+- **One-command hook & scheduler setup**:
+  ```powershell
+  agent-graph hooks install --nightly-verify        # wire Claude Code SessionStart/PreCompact/SessionEnd + OS scheduler (systemd --user / launchd / Task Scheduler)
+  agent-graph hooks install --interval-minutes 10 --dry-run
+  agent-graph hooks status                          # inspect installed hooks and scheduler state
+  agent-graph hooks uninstall                       # remove only agent-graph hooks, scripts, and scheduler entries
+  ```
 - **`agent-graph refresh`**: Runs incremental extraction + raw mirror capture + SQLite FTS5 search index refresh in one pass.
 - **`SessionEnd` hooks** ([`hooks/session-end.ps1`](hooks/session-end.ps1) and [`hooks/session-end.sh`](hooks/session-end.sh)): Trigger detached, below-normal-priority background refreshes guarded by `~/.agent-graph/refresh.lock` (`60s` cooldown) and fail open (`exit 0`) so Claude Code exit never blocks.
 - **Scheduled low-priority indexing & nightly verify**:

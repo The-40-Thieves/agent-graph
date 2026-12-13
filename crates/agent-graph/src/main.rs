@@ -14,6 +14,10 @@ use agent_graph_core::git_hooks::{
     NoteSignatureStatus, VerifyPrOptions, blame_file, handle_post_commit, handle_post_rewrite,
     install_git_hooks, load_or_create_signing_key, uninstall_git_hooks, verify_pr_range,
 };
+use agent_graph_core::hooks_install::{
+    HooksEnv, HooksInstallOptions, HooksUninstallOptions, hooks_status, install_hooks,
+    uninstall_hooks,
+};
 use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Embedder, FileHistoryQuery, HostContext,
     LocalDuckDbStore, LocalHttpEmbedder, NoopEmbedder, NoopRedactionPolicy, RegisteredRoot,
@@ -143,6 +147,8 @@ enum Commands {
     Commits(CommitsCliArgs),
     /// Install/remove live Git hooks (`post-commit`, `post-rewrite`), run hook handlers, or inspect Ed25519 signing keys.
     GitHooks(GitHooksCliArgs),
+    /// One-command installer for Claude Code session hooks and OS refresh schedulers (`systemd --user`, `launchd`, Task Scheduler).
+    Hooks(HooksCliArgs),
     /// Line-level AI + human blame backed by `git blame` and signed provenance git notes.
     Blame(BlameCliArgs),
     /// Verify Ed25519 commit provenance signatures and protected-path policies across a PR range.
@@ -820,6 +826,68 @@ enum GitHookCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct HooksCliArgs {
+    #[command(subcommand)]
+    cmd: HookCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommands {
+    /// Install Claude Code session hooks (`SessionStart`, `PreCompact`, `SessionEnd`) and/or the OS refresh scheduler.
+    Install(HooksInstallCliArgs),
+    /// Inspect installed Claude Code hooks and OS scheduler status.
+    Status(HooksStatusCliArgs),
+    /// Remove only agent-graph-managed Claude Code hooks, scripts, and scheduler entries.
+    Uninstall(HooksUninstallCliArgs),
+}
+
+#[derive(Debug, Args)]
+struct HooksInstallCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    claude_settings: Option<PathBuf>,
+    #[arg(long)]
+    no_claude: bool,
+    #[arg(long)]
+    no_scheduler: bool,
+    #[arg(long, default_value = "15")]
+    interval_minutes: u32,
+    #[arg(long)]
+    nightly_verify: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HooksStatusCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    claude_settings: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HooksUninstallCliArgs {
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    claude_settings: Option<PathBuf>,
+    #[arg(long)]
+    no_claude: bool,
+    #[arg(long)]
+    no_scheduler: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -3622,6 +3690,128 @@ fn sig_status_tag(status: NoteSignatureStatus) -> &'static str {
     }
 }
 
+fn run_hooks_cmd(args: HooksCliArgs) -> anyhow::Result<ExitCode> {
+    match args.cmd {
+        HookCommands::Install(a) => {
+            let env = HooksEnv::for_cli(a.out, a.claude_settings, a.dry_run)?;
+            let opts = HooksInstallOptions {
+                install_claude: !a.no_claude,
+                install_scheduler: !a.no_scheduler,
+                interval_minutes: a.interval_minutes,
+                nightly_verify: a.nightly_verify,
+                dry_run: a.dry_run,
+            };
+            let report = install_hooks(&env, &opts)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                println!(
+                    "{prefix}Hooks install complete (os={}, out_dir={}, claude_settings={}, updated={})",
+                    report.os,
+                    report.out_dir,
+                    report.claude_settings_path,
+                    report.claude_settings_updated
+                );
+                if let Some(ref bak) = report.claude_backup_path {
+                    println!("  backup:    {bak}");
+                }
+                for h in &report.claude_hooks {
+                    println!(
+                        "  hook {:<12} installed={} script={} (exists={})",
+                        h.event, h.installed, h.script_path, h.script_exists
+                    );
+                }
+                if let Some(ref sched) = report.scheduler {
+                    println!(
+                        "  scheduler  backend={} installed={} nightly_verify={} active={:?}",
+                        sched.backend, sched.installed, sched.nightly_verify_installed, sched.active
+                    );
+                    for f in &sched.files {
+                        println!("    file:    {f}");
+                    }
+                    for w in &sched.warnings {
+                        println!("    warning: {w}");
+                    }
+                }
+                for w in &report.warnings {
+                    println!("  warning:   {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        HookCommands::Status(a) => {
+            let env = HooksEnv::for_cli(a.out, a.claude_settings, false)?;
+            let report = hooks_status(&env)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Hooks status (os={}, out_dir={}, claude_settings={} exists={})",
+                    report.os,
+                    report.out_dir,
+                    report.claude_settings_path,
+                    report.claude_settings_exists
+                );
+                for h in &report.claude_hooks {
+                    println!(
+                        "  hook {:<12} installed={} script={} (exists={})",
+                        h.event, h.installed, h.script_path, h.script_exists
+                    );
+                }
+                println!(
+                    "  scheduler  backend={} installed={} nightly_verify={} active={:?}",
+                    report.scheduler.backend,
+                    report.scheduler.installed,
+                    report.scheduler.nightly_verify_installed,
+                    report.scheduler.active
+                );
+                for f in &report.scheduler.files {
+                    println!("    file:    {f}");
+                }
+                for w in &report.scheduler.warnings {
+                    println!("    warning: {w}");
+                }
+                for w in &report.warnings {
+                    println!("  warning:   {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        HookCommands::Uninstall(a) => {
+            let env = HooksEnv::for_cli(a.out, a.claude_settings, a.dry_run)?;
+            let opts = HooksUninstallOptions {
+                uninstall_claude: !a.no_claude,
+                uninstall_scheduler: !a.no_scheduler,
+                dry_run: a.dry_run,
+            };
+            let report = uninstall_hooks(&env, &opts)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                println!(
+                    "{prefix}Hooks uninstall complete (os={}, claude_updated={}, scheduler_removed={}, files_removed={})",
+                    report.os,
+                    report.claude_settings_updated,
+                    report.scheduler_removed,
+                    report.files_removed.len()
+                );
+                if let Some(ref bak) = report.claude_backup_path {
+                    println!("  backup:    {bak}");
+                }
+                for f in &report.files_removed {
+                    println!("  removed:   {f}");
+                }
+                for w in &report.warnings {
+                    println!("  warning:   {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn run_git_hooks_cmd(args: GitHooksCliArgs) -> anyhow::Result<ExitCode> {
     match args.cmd {
         GitHookCommands::Install {
@@ -3981,6 +4171,7 @@ fn main() -> ExitCode {
         Commands::Anchor(args) => run_anchor_cmd(args),
         Commands::Commits(args) => run_commits_cmd(args),
         Commands::GitHooks(args) => run_git_hooks_cmd(args),
+        Commands::Hooks(args) => run_hooks_cmd(args),
         Commands::Blame(args) => run_blame_cmd(args),
         Commands::VerifyPr(args) => run_verify_pr_cmd(args),
         Commands::Resume(args) => run_resume_cmd(args),
