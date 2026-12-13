@@ -369,3 +369,81 @@ fn discover_cli_reports_override_and_json_shape() {
         serde_json::json!("explicit_override")
     );
 }
+
+#[test]
+fn hooks_cli_install_status_uninstall_roundtrip() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("ag_out");
+    let claude_settings = tmp.path().join("claude_cfg").join("settings.json");
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let inst = Command::new(bin)
+        .args([
+            "hooks",
+            "install",
+            "--out",
+            &out_dir.display().to_string(),
+            "--claude-settings",
+            &claude_settings.display().to_string(),
+            "--no-scheduler",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "hooks install failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let inst_json: serde_json::Value = serde_json::from_slice(&inst.stdout).unwrap();
+    assert_eq!(inst_json["claude_settings_updated"], serde_json::json!(true));
+    assert_eq!(inst_json["scripts_written"].as_array().unwrap().len(), 3);
+
+    let st = Command::new(bin)
+        .args([
+            "hooks",
+            "status",
+            "--out",
+            &out_dir.display().to_string(),
+            "--claude-settings",
+            &claude_settings.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "hooks status failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_json["claude_settings_exists"], serde_json::json!(true));
+    assert_eq!(st_json["claude_hooks"].as_array().unwrap().len(), 3);
+    assert!(st_json["claude_hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["installed"] == serde_json::json!(true)));
+
+    let un = Command::new(bin)
+        .args([
+            "hooks",
+            "uninstall",
+            "--out",
+            &out_dir.display().to_string(),
+            "--claude-settings",
+            &claude_settings.display().to_string(),
+            "--no-scheduler",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        un.status.success(),
+        "hooks uninstall failed: {}",
+        String::from_utf8_lossy(&un.stderr)
+    );
+    let un_json: serde_json::Value = serde_json::from_slice(&un.stdout).unwrap();
+    assert_eq!(un_json["claude_settings_updated"], serde_json::json!(true));
+    assert_eq!(un_json["files_removed"].as_array().unwrap().len(), 3);
+}
