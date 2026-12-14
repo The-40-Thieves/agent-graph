@@ -6,11 +6,135 @@ use super::{
 };
 use crate::model::{Emit, SessionRow, StepRow, TextMode, ToolCallRow, take_chars};
 use crate::paths::{class_op, classify_tool, mine_paths, path_key};
-use crate::redact::{apply_text_policy, digest};
+use crate::redact::{apply_text_policy, digest, redact};
 use crate::timestamp::{parse_ts, parse_ts_str};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[derive(Debug, Default)]
+struct AgThreadHints {
+    explicit_thread_id: Option<String>,
+    resumed_or_forked_from: Option<String>,
+    parent_session_id: Option<String>,
+    checkpoint_ref: Option<String>,
+    is_subagent: bool,
+    model: Option<String>,
+    title: Option<String>,
+}
+
+fn first_non_empty_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn apply_ag_hints(
+    obj: &serde_json::Map<String, Value>,
+    session_id: &str,
+    hints: &mut AgThreadHints,
+) {
+    if hints.explicit_thread_id.is_none() {
+        hints.explicit_thread_id = first_non_empty_str(
+            obj,
+            &[
+                "thread_id",
+                "threadId",
+                "root_conversation_id",
+                "rootConversationId",
+                "root_session_id",
+                "rootSessionId",
+            ],
+        );
+    }
+    if hints.resumed_or_forked_from.is_none() {
+        hints.resumed_or_forked_from = first_non_empty_str(
+            obj,
+            &[
+                "resumed_from",
+                "resumedFrom",
+                "forked_from",
+                "forkedFrom",
+                "previous_conversation_id",
+                "previousConversationId",
+            ],
+        )
+        .filter(|id| id != session_id);
+    }
+    if hints.parent_session_id.is_none() {
+        hints.parent_session_id = first_non_empty_str(
+            obj,
+            &[
+                "parent_conversation_id",
+                "parentConversationId",
+                "parent_session_id",
+                "parentSessionId",
+            ],
+        )
+        .filter(|id| id != session_id);
+    }
+    if !hints.is_subagent {
+        hints.is_subagent = obj
+            .get("is_subagent")
+            .or_else(|| obj.get("isSubagent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    if hints.model.is_none() {
+        hints.model = first_non_empty_str(obj, &["model", "model_name", "modelName"]);
+    }
+    if hints.title.is_none() {
+        hints.title =
+            first_non_empty_str(obj, &["title", "conversation_title", "conversationTitle"]);
+    }
+}
+
+fn extract_conversation_uri_ref(content: &str, session_id: &str) -> Option<String> {
+    static RE_CONV_URI: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CONV_URI.get_or_init(|| {
+        Regex::new(r"conversation://([A-Za-z0-9][A-Za-z0-9._-]{2,126}[A-Za-z0-9])")
+            .expect("valid conversation URI regex")
+    });
+    for caps in re.captures_iter(content) {
+        if let Some(m) = caps.get(1) {
+            let candidate = m.as_str();
+            if candidate != session_id {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_sibling_ag_metadata(session_dir: &Path, session_id: &str, hints: &mut AgThreadHints) {
+    let candidates = [
+        session_dir.join("metadata.json"),
+        session_dir.join(".system_generated").join("metadata.json"),
+    ];
+    for meta_path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        apply_ag_hints(obj, session_id, hints);
+        if let Some(nested) = obj.get("metadata").and_then(Value::as_object) {
+            apply_ag_hints(nested, session_id, hints);
+        }
+    }
+}
 
 fn is_ag_tool(kind: &str) -> bool {
     matches!(
@@ -127,12 +251,15 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
 
     // .../antigravity*/brain/<session-uuid>/.system_generated/logs/transcript.jsonl
     let parents: Vec<&Path> = path.ancestors().skip(1).collect();
-    let session_id = parents
-        .get(2)
+    let session_dir = parents.get(2).copied();
+    let session_id = session_dir
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let thread_id = Some(session_id.clone());
+    let mut hints = AgThreadHints::default();
+    if let Some(sdir) = session_dir {
+        read_sibling_ag_metadata(sdir, &session_id, &mut hints);
+    }
     let variant = parents
         .get(4)
         .and_then(|p| p.file_name())
@@ -168,6 +295,19 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        apply_ag_hints(rec, &session_id, &mut hints);
+        if let Some(nested) = rec.get("metadata").and_then(Value::as_object) {
+            apply_ag_hints(nested, &session_id, &mut hints);
+        }
+        if hints.checkpoint_ref.is_none()
+            && matches!(
+                kind.as_str(),
+                "CHECKPOINT" | "CONVERSATION_HISTORY" | "CONTEXT_SUMMARY" | "TASK_BOUNDARY"
+            )
+            && !content.is_empty()
+        {
+            hints.checkpoint_ref = extract_conversation_uri_ref(&content, &session_id);
+        }
         let headers = if content.is_empty() {
             HashMap::new()
         } else {
@@ -363,21 +503,40 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     resolve_relative(&mut emit, project.as_deref());
     let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
+    let parent_session_id = hints.parent_session_id.filter(|id| id != &session_id);
+    let is_subagent = parent_session_id.is_some() || hints.is_subagent;
+    let thread_id = hints
+        .explicit_thread_id
+        .or(hints.resumed_or_forked_from)
+        .or_else(|| parent_session_id.clone())
+        .or(hints.checkpoint_ref)
+        .or_else(|| Some(session_id.clone()));
+    let title = hints
+        .title
+        .map(|t| {
+            let safe = if text_mode == TextMode::Raw {
+                t
+            } else {
+                redact(&t).0
+            };
+            take_chars(safe.trim(), 200).to_string()
+        })
+        .filter(|s| !s.is_empty());
 
     emit.sessions.push(SessionRow {
         session_id,
         thread_id,
         agent: agent.to_string(),
         source_path: path.to_string_lossy().into_owned(),
-        title: None,
+        title,
         started_at: first_ts,
         ended_at: last_ts,
         project,
         project_key,
         git_branch: None,
-        model: None,
-        parent_session_id: None,
-        is_subagent: false,
+        model: hints.model,
+        parent_session_id,
+        is_subagent,
         n_steps: seq,
         n_tool_calls: n_tools,
         cli_version: variant,
@@ -425,5 +584,84 @@ mod tests {
         let compat = parse_antigravity(&transcript, TextMode::CompatPreview).unwrap();
         let compat_text = compat.steps[0].text.as_deref().unwrap();
         assert!(compat_text.chars().count() <= 2000);
+    }
+
+    #[test]
+    fn thread_id_groups_via_sibling_metadata_and_parent_subagent() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("child-uuid-2222");
+        let logs = session_dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            session_dir.join(".system_generated/metadata.json"),
+            serde_json::json!({
+                "root_conversation_id": "root-thread-0001",
+                "parent_conversation_id": "parent-uuid-1111",
+                "title": "Subagent verification pass"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let rec = serde_json::json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-3-pro",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": "Verified tests."
+        });
+        std::fs::write(&transcript, format!("{rec}\n")).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        assert_eq!(emit.sessions.len(), 1);
+        let sess = &emit.sessions[0];
+        assert_eq!(sess.session_id, "child-uuid-2222");
+        assert_eq!(sess.thread_id.as_deref(), Some("root-thread-0001"));
+        assert_eq!(sess.parent_session_id.as_deref(), Some("parent-uuid-1111"));
+        assert!(sess.is_subagent);
+        assert_eq!(sess.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(sess.title.as_deref(), Some("Subagent verification pass"));
+    }
+
+    #[test]
+    fn thread_id_links_resumed_session_from_checkpoint_conversation_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sess-resumed-2222");
+        let logs = session_dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let checkpoint = serde_json::json!({
+            "step_index": 0,
+            "type": "CHECKPOINT",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": "Ignore self conversation://sess-resumed-2222; resumed from conversation://sess-origin-1111."
+        });
+        std::fs::write(&transcript, format!("{checkpoint}\n")).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        let sess = &emit.sessions[0];
+        assert_eq!(sess.thread_id.as_deref(), Some("sess-origin-1111"));
+        assert!(!sess.is_subagent);
+        assert!(sess.parent_session_id.is_none());
+    }
+
+    #[test]
+    fn standalone_session_defaults_thread_id_to_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("sess-solo-3333/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let rec = serde_json::json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": "hello"
+        });
+        std::fs::write(&transcript, format!("{rec}\n")).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        let sess = &emit.sessions[0];
+        assert_eq!(sess.thread_id.as_deref(), Some("sess-solo-3333"));
+        assert!(!sess.is_subagent);
     }
 }

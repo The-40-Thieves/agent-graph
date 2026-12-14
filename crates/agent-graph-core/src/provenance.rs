@@ -6,15 +6,20 @@ use crate::model::{Emit, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCall
 use crate::paths::{normalize_path, path_key};
 use crate::store::{
     con_has_provenance, has_provenance_columns, load_full, load_incremental, migrate_in_place,
+    open_duckdb_readonly_resilient,
 };
 use anyhow::{Context, bail};
 use chrono::NaiveDateTime;
 use duckdb::{AccessMode, Config, Connection, types::Value as DuckValue};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMappingRule {
@@ -42,6 +47,18 @@ pub struct RemoteMachineSpec {
     pub remote_bin: Option<String>,
 }
 
+/// Optional DuckLake shared-catalog configuration loaded from `machines.json`,
+/// environment variables (`AGENT_GRAPH_DUCKLAKE_*`), or CLI flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuckLakeConfig {
+    pub catalog_uri: String,
+    pub data_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +69,8 @@ pub struct ProvenanceConfig {
     pub worktree_mappings: Vec<WorktreeMappingRule>,
     #[serde(default)]
     pub remotes: Vec<RemoteMachineSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ducklake: Option<DuckLakeConfig>,
 }
 
 impl ProvenanceConfig {
@@ -457,6 +476,8 @@ pub struct SyncPullReport {
     pub steps_added: usize,
     pub file_touches_added: usize,
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 fn parse_duck_naive_ts(val: &DuckValue) -> Option<NaiveDateTime> {
@@ -778,7 +799,316 @@ pub fn sync_pull_additive(
         steps_added,
         file_touches_added,
         dry_run,
+        transport: None,
     })
+}
+
+/// Transport strategy for pulling a remote host's `agentgraph.duckdb` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncPullTransport {
+    /// Use `local-copy` for local/UNC remotes, else `rsync` with automatic OpenSSH `scp` fallback when `rsync` is missing.
+    #[default]
+    Auto,
+    /// Require `rsync` over SSH.
+    Rsync,
+    /// Require OpenSSH `scp` (built into Windows 10/11, macOS, and Linux).
+    Scp,
+    /// Copy directly from a local filesystem path, SMB/UNC share, or mounted SSHFS/NFS drive.
+    LocalCopy,
+}
+
+impl SyncPullTransport {
+    /// Canonical lowercase CLI/JSON identifier.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rsync => "rsync",
+            Self::Scp => "scp",
+            Self::LocalCopy => "local-copy",
+        }
+    }
+
+    /// Parse a CLI or config transport selector.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rsync" => Ok(Self::Rsync),
+            "scp" => Ok(Self::Scp),
+            "local-copy" | "local_copy" | "local" | "copy" => Ok(Self::LocalCopy),
+            other => bail!(
+                "unknown sync-pull transport '{other}' (expected auto, rsync, scp, or local-copy)"
+            ),
+        }
+    }
+}
+
+/// Result of fetching a remote snapshot DB into staging storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledRemoteDb {
+    pub local_copy: PathBuf,
+    pub transport_used: SyncPullTransport,
+}
+
+/// Validate that `source_id` is safe as a file stem and provenance identifier.
+pub fn validate_source_id(source_id: &str) -> anyhow::Result<()> {
+    let trimmed = source_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("invalid source_id '{source_id}'");
+    }
+    Ok(())
+}
+
+fn validate_local_out_dir(dir: &str) -> anyhow::Result<()> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        bail!("invalid remote_out_dir '{dir}'");
+    }
+    Ok(())
+}
+
+fn validate_remote_out_dir_for_ssh(dir: &str) -> anyhow::Result<()> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| {
+            c == '\0'
+                || c.is_control()
+                || matches!(c, '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>')
+        })
+    {
+        bail!("invalid remote_out_dir for SSH transport '{dir}'");
+    }
+    Ok(())
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let limit = Duration::from_secs(timeout_secs.max(1));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("{label} timed out after {}s", limit.as_secs()),
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn pull_via_local_copy(
+    remote: &RemoteMachineSpec,
+    local_copy: &Path,
+) -> anyhow::Result<PulledRemoteDb> {
+    validate_local_out_dir(&remote.remote_out_dir)?;
+    let raw_out = Path::new(remote.remote_out_dir.trim());
+    let src_db = if raw_out.is_file()
+        && raw_out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("duckdb"))
+    {
+        raw_out.to_path_buf()
+    } else {
+        raw_out.join("agentgraph.duckdb")
+    };
+    if !src_db.is_file() {
+        bail!(
+            "local-copy pull from '{}' failed: database file not found at {}",
+            remote.source_id,
+            src_db.display()
+        );
+    }
+    std::fs::copy(&src_db, local_copy)
+        .with_context(|| format!("copying {} to {}", src_db.display(), local_copy.display()))?;
+    Ok(PulledRemoteDb {
+        local_copy: local_copy.to_path_buf(),
+        transport_used: SyncPullTransport::LocalCopy,
+    })
+}
+
+fn remote_ssh_db_spec(remote: &RemoteMachineSpec) -> anyhow::Result<String> {
+    validate_ssh_target(&remote.ssh_target)?;
+    validate_remote_out_dir_for_ssh(&remote.remote_out_dir)?;
+    let trimmed_dir = remote.remote_out_dir.trim().trim_end_matches(['/', '\\']);
+    let src_path = if trimmed_dir.ends_with(".duckdb") {
+        trimmed_dir.to_string()
+    } else {
+        format!("{trimmed_dir}/agentgraph.duckdb")
+    };
+    Ok(format!("{}:{}", remote.ssh_target.trim(), src_path))
+}
+
+enum RsyncOutcome {
+    Ok(PulledRemoteDb),
+    NotFound,
+}
+
+fn try_pull_via_rsync(
+    remote: &RemoteMachineSpec,
+    local_copy: &Path,
+    timeout_secs: u64,
+) -> anyhow::Result<RsyncOutcome> {
+    let remote_src = remote_ssh_db_spec(remote)?;
+    let mut cmd = Command::new("rsync");
+    cmd.args([
+        "-az",
+        "--timeout",
+        &timeout_secs.max(1).to_string(),
+        "--",
+        &remote_src,
+        &local_copy.to_string_lossy(),
+    ]);
+    match run_command_with_timeout(&mut cmd, timeout_secs, "rsync") {
+        Ok(output) => {
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "rsync pull from '{}' failed (exit {:?}): {}",
+                    remote.source_id,
+                    output.status.code(),
+                    stderr.trim()
+                );
+            }
+            Ok(RsyncOutcome::Ok(PulledRemoteDb {
+                local_copy: local_copy.to_path_buf(),
+                transport_used: SyncPullTransport::Rsync,
+            }))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RsyncOutcome::NotFound),
+        Err(err) => Err(anyhow::Error::new(err)).context(
+            "invoking rsync (ensure rsync is installed and SSH/Tailscale key auth is configured)",
+        ),
+    }
+}
+
+fn pull_via_scp(
+    remote: &RemoteMachineSpec,
+    local_copy: &Path,
+    timeout_secs: u64,
+) -> anyhow::Result<PulledRemoteDb> {
+    let remote_src = remote_ssh_db_spec(remote)?;
+    let connect_timeout = timeout_secs.clamp(1, 30);
+    let mut cmd = Command::new("scp");
+    cmd.args([
+        "-q",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &format!("ConnectTimeout={connect_timeout}"),
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        &remote_src,
+        &local_copy.to_string_lossy(),
+    ]);
+    let output = run_command_with_timeout(&mut cmd, timeout_secs, "scp").context(
+        "invoking scp (ensure OpenSSH scp is installed and SSH/Tailscale key auth is configured)",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "scp pull from '{}' failed (exit {:?}): {}",
+            remote.source_id,
+            output.status.code(),
+            stderr.trim()
+        );
+    }
+    Ok(PulledRemoteDb {
+        local_copy: local_copy.to_path_buf(),
+        transport_used: SyncPullTransport::Scp,
+    })
+}
+
+/// Pull a remote host's `agentgraph.duckdb` snapshot into `staging_dir` using the chosen transport.
+///
+/// With `SyncPullTransport::Auto`:
+/// - `ssh_target` empty or `"local"` selects direct `LocalCopy` (including UNC/mounted paths).
+/// - Otherwise tries `rsync` first and falls back to OpenSSH `scp` when `rsync` is absent
+///   (e.g. stock Windows systems). Real SSH/rsync transfer errors are propagated immediately.
+pub fn pull_remote_db(
+    remote: &RemoteMachineSpec,
+    staging_dir: &Path,
+    timeout_secs: u64,
+    transport: SyncPullTransport,
+) -> anyhow::Result<PulledRemoteDb> {
+    validate_source_id(&remote.source_id)?;
+    std::fs::create_dir_all(staging_dir)?;
+    let local_copy = staging_dir.join(format!("{}.duckdb", remote.source_id.trim()));
+    let is_local_target = remote.ssh_target.trim().is_empty()
+        || remote.ssh_target.trim().eq_ignore_ascii_case("local");
+
+    match transport {
+        SyncPullTransport::LocalCopy => pull_via_local_copy(remote, &local_copy),
+        SyncPullTransport::Rsync => match try_pull_via_rsync(remote, &local_copy, timeout_secs)? {
+            RsyncOutcome::Ok(pulled) => Ok(pulled),
+            RsyncOutcome::NotFound => bail!(
+                "rsync executable not found (install rsync or pass --transport scp / --transport auto / --transport local-copy)"
+            ),
+        },
+        SyncPullTransport::Scp => pull_via_scp(remote, &local_copy, timeout_secs),
+        SyncPullTransport::Auto => {
+            if is_local_target {
+                pull_via_local_copy(remote, &local_copy)
+            } else {
+                match try_pull_via_rsync(remote, &local_copy, timeout_secs)? {
+                    RsyncOutcome::Ok(pulled) => Ok(pulled),
+                    RsyncOutcome::NotFound => pull_via_scp(remote, &local_copy, timeout_secs),
+                }
+            }
+        }
+    }
 }
 
 fn validate_ssh_target(target: &str) -> anyhow::Result<()> {
@@ -813,35 +1143,567 @@ pub fn pull_remote_db_via_rsync(
     staging_dir: &Path,
     timeout_secs: u64,
 ) -> anyhow::Result<PathBuf> {
-    validate_ssh_target(&remote.ssh_target)?;
-    std::fs::create_dir_all(staging_dir)?;
-    let local_copy = staging_dir.join(format!("{}.duckdb", remote.source_id));
-    let remote_src = format!(
-        "{}:{}/agentgraph.duckdb",
-        remote.ssh_target.trim(),
-        remote.remote_out_dir.trim_end_matches('/')
-    );
-    let output = Command::new("rsync")
-        .args([
-            "-az",
-            "--timeout",
-            &timeout_secs.to_string(),
-            "--",
-            &remote_src,
-            &local_copy.to_string_lossy(),
-        ])
-        .output()
-        .context("invoking rsync (ensure rsync is installed and SSH/Tailscale key auth is configured)")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "rsync pull from '{}' failed (exit {:?}): {}",
-            remote.source_id,
-            output.status.code(),
-            stderr.trim()
-        );
+    Ok(pull_remote_db(remote, staging_dir, timeout_secs, SyncPullTransport::Rsync)?.local_copy)
+}
+
+// ---------------------------------------------------------------------------
+// Config-Driven DuckLake Shared Catalog Sync
+// ---------------------------------------------------------------------------
+
+/// Sync direction for `ducklake-sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DuckLakeSyncDirection {
+    Push,
+    Pull,
+}
+
+impl DuckLakeSyncDirection {
+    /// Canonical lowercase CLI/JSON identifier.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Pull => "pull",
+        }
     }
-    Ok(local_copy)
+
+    /// Parse a CLI or config sync direction.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "push" => Ok(Self::Push),
+            "pull" => Ok(Self::Pull),
+            other => bail!("unknown ducklake-sync direction '{other}' (expected push or pull)"),
+        }
+    }
+}
+
+/// Summary report emitted by `sync_ducklake_push` and `sync_ducklake_pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuckLakeSyncReport {
+    pub direction: String,
+    pub catalog_uri_redacted: String,
+    pub data_path_redacted: String,
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    pub sessions_synced: usize,
+    pub steps_synced: usize,
+    pub tool_calls_synced: usize,
+    pub file_touches_synced: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_report: Option<SyncPullReport>,
+    pub dry_run: bool,
+}
+
+/// Redact credentials (`://user:pass@`, `password=...`, bearer tokens) from a DuckLake URI or error message.
+#[must_use]
+pub fn redact_ducklake_uri(raw: &str) -> String {
+    static RE_USER_PASS: OnceLock<Regex> = OnceLock::new();
+    static RE_KV_PASS: OnceLock<Regex> = OnceLock::new();
+
+    let (base, _) = crate::redact::redact(raw);
+    let user_pass = RE_USER_PASS.get_or_init(|| {
+        Regex::new(r"(://[^:/\s@]+:)([^@/\s]+)(@)")
+            .expect("valid user:pass uri redaction regex")
+    });
+    let after_up = user_pass.replace_all(&base, "${1}<REDACTED>${3}");
+    let kv_pass = RE_KV_PASS.get_or_init(|| {
+        Regex::new(r"(?i)(password|passwd|pwd|secret|token)(\s*=\s*)([^\s;']+)")
+            .expect("valid key=secret redaction regex")
+    });
+    kv_pass
+        .replace_all(&after_up, "${1}${2}<REDACTED>")
+        .into_owned()
+}
+
+fn sql_quote_literal(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+fn validate_sql_identifier(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        bail!("ducklake schema name cannot be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("invalid ducklake SQL schema identifier '{trimmed}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_ducklake_config(cfg: &DuckLakeConfig) -> anyhow::Result<(String, String, String)> {
+    let raw_uri = cfg.catalog_uri.trim();
+    if raw_uri.is_empty() || raw_uri.chars().any(|c| c == '\0' || c.is_control()) {
+        bail!("ducklake catalog_uri is missing or contains control characters");
+    }
+    let attach_uri = if raw_uri.starts_with("ducklake:") {
+        raw_uri.to_string()
+    } else {
+        format!("ducklake:{raw_uri}")
+    };
+
+    let data_path = cfg.data_path.trim();
+    if data_path.is_empty() || data_path.chars().any(|c| c == '\0' || c.is_control()) {
+        bail!("ducklake data_path is missing or contains control characters");
+    }
+
+    let schema = match cfg.schema.as_deref() {
+        Some(s) if !s.trim().is_empty() => validate_sql_identifier(s)?,
+        _ => "main".to_string(),
+    };
+    Ok((attach_uri, data_path.to_string(), schema))
+}
+
+/// Resolve DuckLake configuration with precedence: CLI flags -> environment -> `machines.json`.
+pub fn resolve_ducklake_config(
+    prov: &ProvenanceConfig,
+    cli_catalog: Option<&str>,
+    cli_data_path: Option<&str>,
+    cli_schema: Option<&str>,
+    read_only: bool,
+) -> anyhow::Result<DuckLakeConfig> {
+    let env_catalog = std::env::var("AGENT_GRAPH_DUCKLAKE_CATALOG_URI")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_data_path = std::env::var("AGENT_GRAPH_DUCKLAKE_DATA_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_schema = std::env::var("AGENT_GRAPH_DUCKLAKE_SCHEMA")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let catalog_uri = cli_catalog
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(env_catalog)
+        .or_else(|| prov.ducklake.as_ref().map(|d| d.catalog_uri.clone()))
+        .context("missing DuckLake catalog URI (--catalog, AGENT_GRAPH_DUCKLAKE_CATALOG_URI, or machines.json ducklake.catalog_uri)")?;
+
+    let data_path = cli_data_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(env_data_path)
+        .or_else(|| prov.ducklake.as_ref().map(|d| d.data_path.clone()))
+        .context("missing DuckLake data path (--data-path, AGENT_GRAPH_DUCKLAKE_DATA_PATH, or machines.json ducklake.data_path)")?;
+
+    let schema = cli_schema
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(env_schema)
+        .or_else(|| prov.ducklake.as_ref().and_then(|d| d.schema.clone()));
+
+    let ro = read_only || prov.ducklake.as_ref().is_some_and(|d| d.read_only);
+    Ok(DuckLakeConfig {
+        catalog_uri,
+        data_path,
+        schema,
+        read_only: ro,
+    })
+}
+
+fn attach_ducklake(
+    con: &Connection,
+    attach_uri: &str,
+    data_path: &str,
+    read_only: bool,
+) -> anyhow::Result<()> {
+    let ro_opt = if read_only { ", READ_ONLY" } else { "" };
+    let sql = format!(
+        "INSTALL ducklake; LOAD ducklake; ATTACH {} AS lake (DATA_PATH {}{});",
+        sql_quote_literal(attach_uri),
+        sql_quote_literal(data_path),
+        ro_opt
+    );
+    con.execute_batch(&sql).map_err(|e| {
+        anyhow::anyhow!(
+            "attaching DuckLake catalog: {}",
+            redact_ducklake_uri(&e.to_string())
+        )
+    })
+}
+
+fn ensure_ducklake_tables(con: &Connection, schema: &str) -> anyhow::Result<()> {
+    let ddl = format!(
+        "CREATE SCHEMA IF NOT EXISTS lake.{schema};
+        CREATE TABLE IF NOT EXISTS lake.{schema}.sessions (
+            session_id VARCHAR,
+            thread_id VARCHAR,
+            agent VARCHAR,
+            source_path VARCHAR,
+            title VARCHAR,
+            started_at TIMESTAMP,
+            ended_at TIMESTAMP,
+            project VARCHAR,
+            project_key VARCHAR,
+            git_branch VARCHAR,
+            model VARCHAR,
+            parent_session_id VARCHAR,
+            is_subagent BOOLEAN,
+            n_steps BIGINT,
+            n_tool_calls BIGINT,
+            cli_version VARCHAR,
+            source_pruned BOOLEAN,
+            source_id VARCHAR,
+            source_kind VARCHAR,
+            workspace_original VARCHAR
+        );
+        CREATE TABLE IF NOT EXISTS lake.{schema}.steps (
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            seq BIGINT,
+            prev_step_id VARCHAR,
+            native_id VARCHAR,
+            replay BOOLEAN,
+            role VARCHAR,
+            kind VARCHAR,
+            ts TIMESTAMP,
+            text_len BIGINT,
+            text VARCHAR,
+            input_tokens BIGINT,
+            output_tokens BIGINT,
+            cache_write_tokens BIGINT,
+            cache_read_tokens BIGINT,
+            cost_usd DOUBLE,
+            cost_source VARCHAR
+        );
+        CREATE TABLE IF NOT EXISTS lake.{schema}.tool_calls (
+            call_id VARCHAR,
+            native_call_id VARCHAR,
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            tool_class VARCHAR,
+            raw_tool VARCHAR,
+            ts TIMESTAMP,
+            ok BOOLEAN,
+            nested BOOLEAN,
+            arg_digest VARCHAR,
+            arg_preview VARCHAR
+        );
+        CREATE TABLE IF NOT EXISTS lake.{schema}.file_touches (
+            call_id VARCHAR,
+            step_id VARCHAR,
+            session_id VARCHAR,
+            agent VARCHAR,
+            path VARCHAR,
+            path_key VARCHAR,
+            op VARCHAR,
+            collection_method VARCHAR,
+            fidelity VARCHAR,
+            ts TIMESTAMP
+        );"
+    );
+    con.execute_batch(&ddl).map_err(|e| {
+        anyhow::anyhow!(
+            "ensuring DuckLake schema tables: {}",
+            redact_ducklake_uri(&e.to_string())
+        )
+    })
+}
+
+fn count_local_push_scope(
+    con: &Connection,
+    source_id_filter: Option<&str>,
+) -> anyhow::Result<(usize, usize, usize, usize)> {
+    let has_prov = con_has_provenance(con)?;
+    let where_sessions = if has_prov && source_id_filter.is_some() {
+        "WHERE coalesce(source_id, 'local') = ?"
+    } else {
+        ""
+    };
+    let sessions_sql = format!("SELECT count(*)::BIGINT FROM sessions {where_sessions}");
+    let sessions_count: i64 = if !where_sessions.is_empty() {
+        con.query_row(&sessions_sql, [source_id_filter.unwrap_or("")], |r| r.get(0))?
+    } else {
+        if let Some(filter) = source_id_filter
+            && filter != "local"
+        {
+            return Ok((0, 0, 0, 0));
+        }
+        con.query_row(&sessions_sql, [], |r| r.get(0))?
+    };
+
+    let count_child = |table: &str| -> anyhow::Result<usize> {
+        let sql = if !where_sessions.is_empty() {
+            format!(
+                "SELECT count(*)::BIGINT FROM {table} WHERE session_id IN (SELECT session_id FROM sessions WHERE coalesce(source_id, 'local') = ?)"
+            )
+        } else {
+            format!("SELECT count(*)::BIGINT FROM {table}")
+        };
+        let n: i64 = if !where_sessions.is_empty() {
+            con.query_row(&sql, [source_id_filter.unwrap_or("")], |r| r.get(0))?
+        } else {
+            con.query_row(&sql, [], |r| r.get(0))?
+        };
+        Ok(usize::try_from(n.max(0)).unwrap_or(0))
+    };
+
+    Ok((
+        usize::try_from(sessions_count.max(0)).unwrap_or(0),
+        count_child("steps")?,
+        count_child("tool_calls")?,
+        count_child("file_touches")?,
+    ))
+}
+
+/// Additively push local sessions/steps/calls/touches into a configured DuckLake catalog.
+///
+/// Existing sessions from other machines (`source_id`) in DuckLake are never deleted;
+/// sessions are inserted when absent or replaced only when local `n_steps` / `n_tool_calls` grew.
+pub fn sync_ducklake_push(
+    local_db: &Path,
+    dl_cfg: &DuckLakeConfig,
+    source_id_filter: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<DuckLakeSyncReport> {
+    if dl_cfg.read_only {
+        bail!("ducklake configuration is marked read_only; push is disabled");
+    }
+    let (attach_uri, data_path, schema) = validate_ducklake_config(dl_cfg)?;
+    if let Some(src) = source_id_filter {
+        validate_source_id(src)?;
+    }
+    if !local_db.exists() {
+        bail!("local database not found: {}", local_db.display());
+    }
+
+    let ro_con = open_duckdb_readonly_resilient(local_db)?;
+    let has_prov = con_has_provenance(&ro_con)?;
+    let (sessions_synced, steps_synced, tool_calls_synced, file_touches_synced) =
+        count_local_push_scope(&ro_con, source_id_filter)?;
+    let step_cols = column_set(&ro_con, "steps")?;
+    drop(ro_con);
+
+    let catalog_uri_redacted = redact_ducklake_uri(&attach_uri);
+    let data_path_redacted = redact_ducklake_uri(&data_path);
+
+    if dry_run || sessions_synced == 0 {
+        return Ok(DuckLakeSyncReport {
+            direction: DuckLakeSyncDirection::Push.as_str().to_string(),
+            catalog_uri_redacted,
+            data_path_redacted,
+            schema,
+            source_id: source_id_filter.map(ToString::to_string),
+            sessions_synced,
+            steps_synced,
+            tool_calls_synced,
+            file_touches_synced,
+            pull_report: None,
+            dry_run,
+        });
+    }
+
+    let con = Connection::open_in_memory()?;
+    let local_str = local_db.to_string_lossy().into_owned();
+    con.execute_batch(&format!(
+        "ATTACH {} AS local_src (READ_ONLY);",
+        sql_quote_literal(&local_str)
+    ))?;
+    attach_ducklake(&con, &attach_uri, &data_path, false)?;
+    ensure_ducklake_tables(&con, &schema)?;
+
+    let src_id_expr = if has_prov {
+        "coalesce(s.source_id, 'local')"
+    } else {
+        "'local'"
+    };
+    let src_kind_expr = if has_prov {
+        "coalesce(s.source_kind, 'local')"
+    } else {
+        "'local'"
+    };
+    let ws_orig_expr = if has_prov {
+        "coalesce(s.workspace_original, s.project)"
+    } else {
+        "s.project"
+    };
+    let pruned_expr = if has_prov {
+        "coalesce(s.source_pruned, FALSE)"
+    } else {
+        "FALSE"
+    };
+
+    let step_extra = if step_cols.contains("input_tokens") {
+        let cost = if step_cols.contains("cost_usd") && step_cols.contains("cost_source") {
+            "st.cost_usd, st.cost_source"
+        } else {
+            "NULL::DOUBLE, NULL::VARCHAR"
+        };
+        format!(
+            "st.input_tokens, st.output_tokens, st.cache_write_tokens, st.cache_read_tokens, {cost}"
+        )
+    } else {
+        "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::DOUBLE, NULL::VARCHAR"
+            .to_string()
+    };
+
+    let candidate_where = match source_id_filter {
+        Some(sid) if has_prov => format!(
+            "WHERE coalesce(s.source_id, 'local') = {}
+               AND (
+                   r.session_id IS NULL
+                   OR coalesce(s.n_steps, 0) > coalesce(r.n_steps, 0)
+                   OR (coalesce(s.n_steps, 0) = coalesce(r.n_steps, 0) AND coalesce(s.n_tool_calls, 0) > coalesce(r.n_tool_calls, 0))
+               )",
+            sql_quote_literal(sid)
+        ),
+        _ => "WHERE (
+                   r.session_id IS NULL
+                   OR coalesce(s.n_steps, 0) > coalesce(r.n_steps, 0)
+                   OR (coalesce(s.n_steps, 0) = coalesce(r.n_steps, 0) AND coalesce(s.n_tool_calls, 0) > coalesce(r.n_tool_calls, 0))
+               )".to_string(),
+    };
+
+    let merge_sql = format!(
+        "CREATE TEMP TABLE _push_candidates AS
+         SELECT s.session_id
+         FROM local_src.sessions s
+         LEFT JOIN lake.{schema}.sessions r ON r.session_id = s.session_id
+         {candidate_where};
+         DELETE FROM lake.{schema}.file_touches WHERE session_id IN (SELECT session_id FROM _push_candidates);
+         DELETE FROM lake.{schema}.tool_calls WHERE session_id IN (SELECT session_id FROM _push_candidates);
+         DELETE FROM lake.{schema}.steps WHERE session_id IN (SELECT session_id FROM _push_candidates);
+         DELETE FROM lake.{schema}.sessions WHERE session_id IN (SELECT session_id FROM _push_candidates);
+         INSERT INTO lake.{schema}.sessions
+         SELECT s.session_id, s.thread_id, s.agent, s.source_path, s.title, s.started_at, s.ended_at,
+                s.project, s.project_key, s.git_branch, s.model, s.parent_session_id,
+                coalesce(s.is_subagent, FALSE), coalesce(s.n_steps, 0), coalesce(s.n_tool_calls, 0),
+                s.cli_version, {pruned_expr}, {src_id_expr}, {src_kind_expr}, {ws_orig_expr}
+         FROM local_src.sessions s
+         WHERE s.session_id IN (SELECT session_id FROM _push_candidates);
+         INSERT INTO lake.{schema}.steps
+         SELECT st.step_id, st.session_id, st.agent, st.seq, st.prev_step_id, st.native_id,
+                coalesce(st.replay, FALSE), st.role, st.kind, st.ts, coalesce(st.text_len, 0), st.text,
+                {step_extra}
+         FROM local_src.steps st
+         WHERE st.session_id IN (SELECT session_id FROM _push_candidates);
+         INSERT INTO lake.{schema}.tool_calls
+         SELECT tc.call_id, tc.native_call_id, tc.step_id, tc.session_id, tc.agent,
+                tc.tool_class, tc.raw_tool, tc.ts, tc.ok, coalesce(tc.nested, FALSE),
+                tc.arg_digest, tc.arg_preview
+         FROM local_src.tool_calls tc
+         WHERE tc.session_id IN (SELECT session_id FROM _push_candidates);
+         INSERT INTO lake.{schema}.file_touches
+         SELECT ft.call_id, ft.step_id, ft.session_id, ft.agent, ft.path, ft.path_key,
+                ft.op, ft.collection_method, ft.fidelity, ft.ts
+         FROM local_src.file_touches ft
+         WHERE ft.session_id IN (SELECT session_id FROM _push_candidates);"
+    );
+    con.execute_batch(&merge_sql).map_err(|e| {
+        anyhow::anyhow!(
+            "pushing to DuckLake catalog: {}",
+            redact_ducklake_uri(&e.to_string())
+        )
+    })?;
+
+    Ok(DuckLakeSyncReport {
+        direction: DuckLakeSyncDirection::Push.as_str().to_string(),
+        catalog_uri_redacted,
+        data_path_redacted,
+        schema,
+        source_id: source_id_filter.map(ToString::to_string),
+        sessions_synced,
+        steps_synced,
+        tool_calls_synced,
+        file_touches_synced,
+        pull_report: None,
+        dry_run: false,
+    })
+}
+
+/// Additively pull remote sessions from a configured DuckLake catalog into `local_db`.
+///
+/// Reuses `sync_pull_additive` after staging from DuckLake so local sessions absent from
+/// DuckLake are never deleted and path/worktree provenance mapping applies identically.
+pub fn sync_ducklake_pull(
+    local_db: &Path,
+    dl_cfg: &DuckLakeConfig,
+    prov_cfg: &ProvenanceConfig,
+    source_id_filter: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<DuckLakeSyncReport> {
+    let (attach_uri, data_path, schema) = validate_ducklake_config(dl_cfg)?;
+    if let Some(src) = source_id_filter {
+        validate_source_id(src)?;
+    }
+
+    let catalog_uri_redacted = redact_ducklake_uri(&attach_uri);
+    let data_path_redacted = redact_ducklake_uri(&data_path);
+    if dry_run {
+        return Ok(DuckLakeSyncReport {
+            direction: DuckLakeSyncDirection::Pull.as_str().to_string(),
+            catalog_uri_redacted,
+            data_path_redacted,
+            schema,
+            source_id: source_id_filter.map(ToString::to_string),
+            sessions_synced: 0,
+            steps_synced: 0,
+            tool_calls_synced: 0,
+            file_touches_synced: 0,
+            pull_report: None,
+            dry_run: true,
+        });
+    }
+
+    let staging = tempfile::tempdir()?;
+    let staging_db = staging.path().join("ducklake_stage.duckdb");
+    {
+        let con = Connection::open(&staging_db)?;
+        attach_ducklake(&con, &attach_uri, &data_path, true)?;
+        let filter_sql = match source_id_filter {
+            Some(sid) => format!(
+                " WHERE coalesce(source_id, 'local') = {}",
+                sql_quote_literal(sid)
+            ),
+            None => String::new(),
+        };
+        let copy_sql = format!(
+            "CREATE TABLE sessions AS SELECT * FROM lake.{schema}.sessions{filter_sql};
+             CREATE TABLE steps AS SELECT * FROM lake.{schema}.steps
+               WHERE session_id IN (SELECT session_id FROM sessions);
+             CREATE TABLE tool_calls AS SELECT * FROM lake.{schema}.tool_calls
+               WHERE session_id IN (SELECT session_id FROM sessions);
+             CREATE TABLE file_touches AS SELECT * FROM lake.{schema}.file_touches
+               WHERE session_id IN (SELECT session_id FROM sessions);
+             DETACH lake;"
+        );
+        con.execute_batch(&copy_sql).map_err(|e| {
+            anyhow::anyhow!(
+                "pulling from DuckLake catalog: {}",
+                redact_ducklake_uri(&e.to_string())
+            )
+        })?;
+    }
+
+    let pull_source = source_id_filter.unwrap_or("ducklake");
+    let mut report = sync_pull_additive(local_db, &staging_db, prov_cfg, pull_source, false)?;
+    report.transport = Some("ducklake".to_string());
+    let sessions_synced = report.sessions_added + report.sessions_updated;
+    let steps_synced = report.steps_added;
+    let file_touches_synced = report.file_touches_added;
+
+    Ok(DuckLakeSyncReport {
+        direction: DuckLakeSyncDirection::Pull.as_str().to_string(),
+        catalog_uri_redacted,
+        data_path_redacted,
+        schema,
+        source_id: source_id_filter.map(ToString::to_string),
+        sessions_synced,
+        steps_synced,
+        tool_calls_synced: 0,
+        file_touches_synced,
+        pull_report: Some(report),
+        dry_run: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
