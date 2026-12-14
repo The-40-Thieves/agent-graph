@@ -442,6 +442,26 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         dotdot_child.display(),
         claude_root.display()
     );
+    // Drive-relative Windows `..` must never be dropped against `Prefix`.
+    assert!(
+        !path_is_within(
+            Path::new(r"C:..\foo"),
+            Path::new(r"C:\foo"),
+            HostPlatform::Windows
+        ),
+        "drive-relative C:..\\foo must not match C:\\foo"
+    );
+    #[cfg(unix)]
+    {
+        let store_sub = tmp.path().join("store").join("sub");
+        let link_base = tmp.path().join("link_base");
+        std::fs::create_dir_all(&store_sub).unwrap();
+        std::fs::create_dir_all(&link_base).unwrap();
+        std::os::unix::fs::symlink(&store_sub, link_base.join("link")).unwrap();
+        let sym_cand = link_base.join("link").join("..").join("offline").join("a.jsonl");
+        assert!(path_is_within(&sym_cand, &tmp.path().join("store"), HostPlatform::Linux));
+        assert!(!path_is_within(&sym_cand, &link_base, HostPlatform::Linux));
+    }
 
     // 2. Missing explicit configured root must be treated as unavailable (not pruned).
     let out_dir = tmp.path().join("out");
