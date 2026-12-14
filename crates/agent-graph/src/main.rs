@@ -1375,6 +1375,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             &planned,
             scoped_rebuild_partition
                 .as_ref()
+                .filter(|p| p.remote_preserved_count > 0)
                 .map(|_| local_source_id.as_str()),
         )?;
         if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
@@ -1609,7 +1610,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         if full_loader.is_some() {
             let mut present = staged_paths.clone();
             present.extend(excluded_archived_paths);
-            let at_risk = history_at_risk_for_source(&db_path, &present, Some(&local_source_id))?;
+            let at_risk = history_at_risk(&db_path, &present)?;
             if refuse_rebuild(&at_risk, &plan.reason, "readable") {
                 drop(full_loader);
                 return Ok(ExitCode::from(3));
@@ -1630,7 +1631,8 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let counts = loader.finish()?;
         (counts, parsed_files)
     } else if preserve_scoped_sessions {
-        let loader = inc_loader.expect("incremental loader initialized");
+        let mut loader = inc_loader.expect("incremental loader initialized");
+        loader.set_rotate_generation(true);
         let counts = loader.finish(&[], &[])?;
         let mut combined = BTreeMap::new();
         for (k, entry) in &prior_files {

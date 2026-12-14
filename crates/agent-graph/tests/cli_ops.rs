@@ -2,7 +2,7 @@ use agent_graph_core::adapters::{AGENT_CHAT_EXPORT, AGENT_GEMINI_CLI};
 use agent_graph_core::host::{LocalDuckDbStore, SearchStepsQuery, SessionFilter, Store};
 use agent_graph_core::model::{Emit, SessionRow};
 use agent_graph_core::paths::path_key;
-use agent_graph_core::store::{load_full, read_counts};
+use agent_graph_core::store::{load_full, read_counts, read_store_meta};
 use chrono::NaiveDate;
 use std::process::Command;
 use tempfile::tempdir;
@@ -735,13 +735,15 @@ fn local_full_rebuild_preserves_remote_source_sessions_even_with_allow_history_l
     }
 
     let bin = env!("CARGO_BIN_EXE_agent-graph");
+    // Seed initial rows under legacy default `local` source_id to verify
+    // scoped rebuilds reclassify legacy local rows under `host-a` instead of duplicating them.
     let initial = Command::new(bin)
         .args([
             "extract",
             "--out",
             &out_dir.display().to_string(),
             "--source-id",
-            "host-a",
+            "local",
             "--agents",
             "claude_code",
             "--root",
@@ -805,6 +807,13 @@ fn local_full_rebuild_preserves_remote_source_sessions_even_with_allow_history_l
         String::from_utf8_lossy(&pull.stderr)
     );
 
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let gen_before = read_store_meta(&db_path)
+        .unwrap()
+        .get("db_generation")
+        .cloned()
+        .expect("initial db_generation set");
+
     let full_no_loss = Command::new(bin)
         .args([
             "extract",
@@ -826,14 +835,25 @@ fn local_full_rebuild_preserves_remote_source_sessions_even_with_allow_history_l
         String::from_utf8_lossy(&full_no_loss.stderr)
     );
 
-    let db_path = out_dir.join("agentgraph.duckdb");
     assert_eq!(read_counts(&db_path).unwrap().sessions, 3);
-    assert!(
-        LocalDuckDbStore::new(db_path.clone())
-            .get_session("remote-cave-1")
-            .unwrap()
-            .is_some()
+    let gen_after = read_store_meta(&db_path)
+        .unwrap()
+        .get("db_generation")
+        .cloned()
+        .expect("scoped rebuild db_generation set");
+    assert_ne!(
+        gen_before, gen_after,
+        "scoped full rebuild must rotate db_generation for live UI snapshots"
     );
+    let store_mid = LocalDuckDbStore::new(db_path.clone());
+    assert_eq!(
+        store_mid
+            .get_session("s_keep")
+            .unwrap()
+            .and_then(|s| s.source_id),
+        Some("host-a".to_string())
+    );
+    assert!(store_mid.get_session("remote-cave-1").unwrap().is_some());
 
     std::fs::remove_file(&drop_file).unwrap();
     let blocked = Command::new(bin)

@@ -1012,6 +1012,7 @@ pub struct IncrementalStreamLoader {
     has_provenance: bool,
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
+    rotate_generation: bool,
     finished: bool,
     _writer_lock: Option<DbWriterLockGuard>,
 }
@@ -1104,9 +1105,15 @@ impl IncrementalStreamLoader {
             has_provenance,
             pricing_catalog,
             extra_models,
+            rotate_generation: false,
             finished: false,
             _writer_lock: Some(writer_lock),
         })
+    }
+
+    /// Rotate `agent_graph_meta.db_generation` on commit (used for scoped full rebuilds).
+    pub fn set_rotate_generation(&mut self, rotate: bool) {
+        self.rotate_generation = rotate;
     }
 
     /// Delete `stale_sessions` and append the replacement batch inside the open transaction.
@@ -1163,6 +1170,16 @@ impl IncrementalStreamLoader {
             apply_pruned_updates(&con, newly_pruned_sessions, restored_sessions)?;
         }
         assert_unique_keys(&con)?;
+        if self.rotate_generation {
+            con.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
+            )?;
+            let db_gen = generate_db_generation();
+            con.execute(
+                "INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES ('db_generation', ?)",
+                [db_gen.as_str()],
+            )?;
+        }
         con.execute_batch("COMMIT")?;
         let counts = query_counts(&con)?;
         drop(con);
@@ -1269,19 +1286,24 @@ pub fn partition_sessions_for_local_rebuild(
         return Ok(out);
     }
     if columns.contains("source_id") {
-        let mut stmt = con.prepare(
-            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local') FROM sessions",
-        )?;
+        let query_sql = if columns.contains("source_kind") {
+            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local'), coalesce(source_kind, 'local') FROM sessions"
+        } else {
+            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local'), 'local' FROM sessions"
+        };
+        let mut stmt = con.prepare(query_sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (sid, agent, src) = row?;
-            if src != local_source_id {
+            let (sid, agent, src, kind) = row?;
+            let is_remote = src != local_source_id && (src != "local" || kind == "remote");
+            if is_remote {
                 out.remote_preserved_count += 1;
             } else if excluded_agents.contains(&agent) {
                 out.excluded_preserved_count += 1;
@@ -1425,13 +1447,24 @@ pub fn history_at_risk_sources_for_source(
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    let scoped_sid = source_id.filter(|_| columns.contains("source_id"));
+    let has_source_id = columns.contains("source_id");
+    let has_source_kind = columns.contains("source_kind");
+    if let Some(sid) = source_id
+        && !has_source_id
+        && sid != "local"
+    {
+        return Ok(Vec::new());
+    }
+    let scoped_sid = source_id.filter(|_| has_source_id);
     if !columns.contains("source_path") {
         return match scoped_sid {
             Some(sid) => {
-                let mut s = con.prepare(
-                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ?",
-                )?;
+                let sql = if has_source_kind {
+                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ? OR (coalesce(source_id, 'local') = 'local' AND coalesce(source_kind, 'local') != 'remote')"
+                } else {
+                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ? OR coalesce(source_id, 'local') = 'local'"
+                };
+                let mut s = con.prepare(sql)?;
                 let rows = s
                     .query_map([sid], |r| Ok((r.get::<_, String>(0)?, None)))?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1448,9 +1481,12 @@ pub fn history_at_risk_sources_for_source(
     }
     match scoped_sid {
         Some(sid) => {
-            let mut s = con.prepare(
-                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND coalesce(source_id, 'local') = ?",
-            )?;
+            let sql = if has_source_kind {
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND (coalesce(source_id, 'local') = ? OR (coalesce(source_id, 'local') = 'local' AND coalesce(source_kind, 'local') != 'remote'))"
+            } else {
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND (coalesce(source_id, 'local') = ? OR coalesce(source_id, 'local') = 'local')"
+            };
+            let mut s = con.prepare(sql)?;
             let rows = s
                 .query_map([sid], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1602,5 +1638,61 @@ fn format_duck_val(v: &DuckValue) -> String {
                 .map_or_else(|| val.to_string(), |dt| dt.naive_utc().to_string())
         }
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SessionRow;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn history_at_risk_sources_for_source_respects_missing_source_id_column() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v1_db = tmp.path().join("v1.duckdb");
+        let ts = NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let emit = Emit {
+            sessions: vec![SessionRow {
+                session_id: "v1-s1".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: "/tmp/s1.jsonl".to_string(),
+                title: None,
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: None,
+                project_key: None,
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            }],
+            ..Default::default()
+        };
+        load_full(&v1_db, &[emit], true).unwrap();
+
+        assert!(
+            history_at_risk_sources_for_source(&v1_db, Some("cave-oci"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            history_at_risk_sources_for_source(&v1_db, Some("local"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(history_at_risk_sources(&v1_db).unwrap().len(), 1);
     }
 }
