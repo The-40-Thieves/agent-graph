@@ -47,7 +47,8 @@ use agent_graph_core::ops::{
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::provenance::{
-    ProvenanceConfig, apply_provenance, pull_remote_db_via_rsync, read_source_stats,
+    DuckLakeSyncDirection, ProvenanceConfig, SyncPullTransport, apply_provenance, pull_remote_db,
+    read_source_stats, resolve_ducklake_config, sync_ducklake_pull, sync_ducklake_push,
     sync_pull_additive,
 };
 use agent_graph_core::redact::{
@@ -119,6 +120,8 @@ enum Commands {
     Stats(StatsArgs),
     /// Additively pull sessions from another machine's DuckDB store (never deletes local rows).
     SyncPull(SyncPullArgs),
+    /// Additively push or pull sessions through a configured DuckLake catalog.
+    DucklakeSync(DucklakeSyncArgs),
     /// Build or refresh the SQLite FTS5 + embedding search sidecar index.
     Index(IndexArgs),
     /// Ranked search across sessions, failed tool outputs, skills, and file graph.
@@ -434,10 +437,45 @@ struct SyncPullArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     machines_config: Option<PathBuf>,
+    /// Transfer transport: `auto` (local-copy / rsync / scp fallback), `rsync`, `scp`, or `local-copy`.
+    #[arg(long, default_value = "auto")]
+    transport: String,
     #[arg(long)]
     dry_run: bool,
     #[arg(long, default_value = "30")]
     timeout_secs: u64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DucklakeSyncArgs {
+    /// Sync direction: `push` (local -> DuckLake) or `pull` (DuckLake -> local).
+    #[arg(long)]
+    direction: String,
+    /// DuckLake catalog URI (overrides `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` and `machines.json`;
+    /// prefer `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` or `machines.json` when the URI contains credentials
+    /// so secrets are not recorded in shell history or process listings).
+    #[arg(long)]
+    catalog: Option<String>,
+    /// Shared DuckLake Parquet/blob data path (overrides `AGENT_GRAPH_DUCKLAKE_DATA_PATH` and `machines.json`).
+    #[arg(long)]
+    data_path: Option<String>,
+    /// Target DuckLake schema name (default `main`).
+    #[arg(long)]
+    schema: Option<String>,
+    /// Optional `source_id` filter for push/pull scoping.
+    #[arg(long)]
+    source_id: Option<String>,
+    /// Treat DuckLake attach as read-only (blocks `push`).
+    #[arg(long)]
+    read_only: bool,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    machines_config: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
     #[arg(long)]
     json: bool,
 }
@@ -2500,34 +2538,104 @@ fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
         args.machines_config.as_deref(),
         None,
     )?;
+    let transport = SyncPullTransport::parse(&args.transport)?;
 
     let staging = tempfile::tempdir()?;
-    let remote_db = match (&args.from_db, &args.remote) {
-        (Some(p), None) => p.clone(),
+    let (remote_db, transport_used) = match (&args.from_db, &args.remote) {
+        (Some(p), None) => {
+            if transport != SyncPullTransport::Auto {
+                bail!("--transport applies only to --remote; omit it when using --from-db");
+            }
+            (p.clone(), Some("from-db".to_string()))
+        }
         (None, Some(remote_id)) => {
             let spec = cfg
                 .remotes
                 .iter()
                 .find(|r| r.source_id == *remote_id)
                 .with_context(|| format!("unknown remote '{remote_id}' in machines.json"))?;
-            pull_remote_db_via_rsync(spec, staging.path(), args.timeout_secs)?
+            let pulled = pull_remote_db(spec, staging.path(), args.timeout_secs, transport)?;
+            (pulled.local_copy, Some(pulled.transport_used.as_str().to_string()))
         }
         _ => bail!("specify exactly one of --from-db <PATH> or --remote <SOURCE_ID>"),
     };
 
-    let report = sync_pull_additive(&local_db, &remote_db, &cfg, &args.source_id, args.dry_run)?;
+    let mut report = sync_pull_additive(&local_db, &remote_db, &cfg, &args.source_id, args.dry_run)?;
+    report.transport = transport_used;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "{} source='{}': added={}, updated={}, kept_local_only={}, steps_added={}, touches_added={}",
+            "{} source='{}' (transport={}): added={}, updated={}, kept_local_only={}, steps_added={}, touches_added={}",
             if report.dry_run { "DRY-RUN" } else { "SYNCED" },
             report.source_id,
+            report.transport.as_deref().unwrap_or("from-db"),
             report.sessions_added,
             report.sessions_updated,
             report.sessions_kept_local_only,
             report.steps_added,
             report.file_touches_added
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_ducklake_sync(args: DucklakeSyncArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let local_db = out_dir.join("agentgraph.duckdb");
+    let (prov_cfg, _) = load_provenance_and_source(
+        &out_dir,
+        args.machines_config.as_deref(),
+        None,
+    )?;
+    let direction = DuckLakeSyncDirection::parse(&args.direction)?;
+    let dl_cfg = resolve_ducklake_config(
+        &prov_cfg,
+        args.catalog.as_deref(),
+        args.data_path.as_deref(),
+        args.schema.as_deref(),
+        args.read_only,
+    )?;
+
+    let report = match direction {
+        DuckLakeSyncDirection::Push => sync_ducklake_push(
+            &local_db,
+            &dl_cfg,
+            args.source_id.as_deref(),
+            args.dry_run,
+        )?,
+        DuckLakeSyncDirection::Pull => sync_ducklake_pull(
+            &local_db,
+            &dl_cfg,
+            &prov_cfg,
+            args.source_id.as_deref(),
+            args.dry_run,
+        )?,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.dry_run && direction == DuckLakeSyncDirection::Pull {
+        println!(
+            "DRY-RUN ducklake pull schema='{}' (counts unavailable offline; omit --dry-run to query catalog)",
+            report.schema
+        );
+    } else if report.dry_run {
+        println!(
+            "DRY-RUN ducklake push schema='{}' local_sessions={} local_steps={} local_touches={} (catalog diff skipped offline)",
+            report.schema,
+            report.sessions_synced,
+            report.steps_synced,
+            report.file_touches_synced
+        );
+    } else {
+        println!(
+            "SYNCED ducklake {} schema='{}' sessions={} steps={} touches={}",
+            report.direction,
+            report.schema,
+            report.sessions_synced,
+            report.steps_synced,
+            report.file_touches_synced
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -4159,6 +4267,7 @@ fn main() -> ExitCode {
         Commands::SessionSlice(args) => run_session_slice(args),
         Commands::Stats(args) => run_stats(args),
         Commands::SyncPull(args) => run_sync_pull(args),
+        Commands::DucklakeSync(args) => run_ducklake_sync(args),
         Commands::Index(args) => run_index(args),
         Commands::Search(args) => run_cli_search(args),
         Commands::Related(args) => run_related(args),

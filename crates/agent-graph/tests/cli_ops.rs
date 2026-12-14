@@ -560,3 +560,140 @@ fn resume_cli_dry_run_json_and_non_resumable_exit_code() {
     assert_eq!(non_json["resumable"], serde_json::json!(false));
     assert!(!non_json["fallback_hint"].as_str().unwrap_or("").is_empty());
 }
+
+#[test]
+fn sync_pull_local_copy_and_ducklake_sync_dry_run_cli() {
+    let tmp = tempdir().unwrap();
+    let local_out = tmp.path().join("local_out");
+    let remote_out = tmp.path().join("remote_out");
+    std::fs::create_dir_all(&local_out).unwrap();
+    std::fs::create_dir_all(&remote_out).unwrap();
+
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let remote_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "remote-cli-1".to_string(),
+            thread_id: None,
+            agent: "codex".to_string(),
+            source_path: "/remote/cli1.jsonl".to_string(),
+            title: Some("Remote CLI Session".to_string()),
+            started_at: Some(ts),
+            ended_at: Some(ts),
+            project: Some("/remote/repo".to_string()),
+            project_key: Some("/remote/repo".to_string()),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("remote-win".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: Some("/remote/repo".to_string()),
+        }],
+        ..Default::default()
+    };
+    load_full(&remote_out.join("agentgraph.duckdb"), &[remote_emit], false).unwrap();
+
+    let machines_path = tmp.path().join("machines.json");
+    std::fs::write(
+        &machines_path,
+        serde_json::json!({
+            "local_source_id": "local-box",
+            "remotes": [{
+                "source_id": "remote-win",
+                "ssh_target": "local",
+                "remote_out_dir": remote_out.display().to_string()
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let pull_out = Command::new(bin)
+        .args([
+            "sync-pull",
+            "--remote",
+            "remote-win",
+            "--source-id",
+            "remote-win",
+            "--transport",
+            "local-copy",
+            "--machines-config",
+            &machines_path.display().to_string(),
+            "--out",
+            &local_out.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull_out.status.success(),
+        "sync-pull failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    let pull_json: serde_json::Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(pull_json["sessions_added"], serde_json::json!(1));
+    assert_eq!(pull_json["transport"], serde_json::json!("local-copy"));
+
+    let local_db = local_out.join("agentgraph.duckdb");
+    assert_eq!(read_counts(&local_db).unwrap().sessions, 1);
+    let pulled_sess = LocalDuckDbStore::new(local_db)
+        .get_session("remote-cli-1")
+        .unwrap()
+        .expect("remote-cli-1 persisted into local DuckDB");
+    assert_eq!(pulled_sess.source_id.as_deref(), Some("remote-win"));
+
+    let bad_from_db = Command::new(bin)
+        .args([
+            "sync-pull",
+            "--from-db",
+            &remote_out.join("agentgraph.duckdb").display().to_string(),
+            "--source-id",
+            "remote-win",
+            "--transport",
+            "rsync",
+            "--out",
+            &local_out.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_from_db.status.success());
+    assert!(String::from_utf8_lossy(&bad_from_db.stderr).contains("--transport applies only to --remote"));
+
+    let dl_out = Command::new(bin)
+        .args([
+            "ducklake-sync",
+            "--direction",
+            "push",
+            "--catalog",
+            "ducklake:postgres:postgresql://u:topsecret@example.invalid/lake",
+            "--data-path",
+            "/tmp/lake",
+            "--out",
+            &local_out.display().to_string(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dl_out.status.success(),
+        "ducklake-sync failed: {}",
+        String::from_utf8_lossy(&dl_out.stderr)
+    );
+    let stdout_s = String::from_utf8_lossy(&dl_out.stdout);
+    let stderr_s = String::from_utf8_lossy(&dl_out.stderr);
+    assert!(!stdout_s.contains("topsecret"));
+    assert!(!stderr_s.contains("topsecret"));
+    let dl_json: serde_json::Value = serde_json::from_slice(&dl_out.stdout).unwrap();
+    assert_eq!(dl_json["direction"], serde_json::json!("push"));
+    assert_eq!(dl_json["sessions_synced"], serde_json::json!(1));
+    assert_eq!(dl_json["dry_run"], serde_json::json!(true));
+}

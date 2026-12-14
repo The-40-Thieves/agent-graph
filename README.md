@@ -16,7 +16,7 @@ Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA25
 Cargo workspace with three crates:
 
 - `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 15 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
-- `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `session-slice`)
+- `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `ducklake-sync`, `session-slice`)
 - `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`16` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
 
 ```powershell
@@ -233,8 +233,7 @@ Two further inferences worth knowing about:
   `collection_method` is untouched, which is the one case where the two columns
   disagree on purpose: the agent did name this path, and we then rebuilt it
   around a cwd we are only assuming.
-- **Antigravity's `project` is itself inferred**, by majority vote over the
-  absolute paths the session touched, because its transcripts carry no cwd.
+- **Antigravity thread linking & `project` inference**: Antigravity `project` is inferred by majority vote over the absolute paths touched; `thread_id` groups resumed, forked, and subagent sessions via sibling `metadata.json` (`root_conversation_id` / `parent_conversation_id`), JSONL metadata fields, or `conversation://<id>` checkpoint references before falling back to the brain session directory UUID.
 
 ### How good is `inferred`?
 
@@ -543,12 +542,21 @@ agent-graph ui --bind 127.0.0.1 --port 8787
 - **Strict local/tailnet bind guard**: accepts only loopback (`127.0.0.1`, `::1`) or Tailscale tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses, runs strictly read-only (`GET` routes + DuckDB `AccessMode::ReadOnly` + `Content-Security-Policy: default-src 'self'`), and redacts credentials by default.
 - **Eight integrated views**: Project/Session Browser (agent, source, commit, and tag badges), Threaded Session Reader (collapsible thinking/tool calls, syntax-highlighted diffs, nested subagents, per-message token/cost chips, anchored commits with Ed25519 signature badges, auto-expanding Find-in-session, and `#session=<ID>&seq=<SEQ>` deep-link anchoring via `around_seq`), Analytics views, **File-History Provenance Graph** (with Ed25519 commit signature badges, step jump links, and Blame links), **AI + Human Git Blame** (`/api/blame`, line attribution and Ed25519 verification strictly scoped to indexed repos), **Experiential Lessons Lifecycle** (`/api/lessons`), **Skills Inventory** (`/api/skills`, symlink/plugin/model-pin/missing views), and **Live Tail** (`GET /api/live` SSE feed of newly ingested steps).
 
+## Multi-Host Sync & DuckLake
+
+```powershell
+agent-graph sync-pull --remote <SOURCE_ID> --source-id <SOURCE_ID> --transport auto
+agent-graph ducklake-sync --direction push --catalog "ducklake:sqlite:..." --data-path "/path/to/lake" --dry-run
+agent-graph ducklake-sync --direction pull --source-id <SOURCE_ID>
+```
+
+- **Cross-OS `sync-pull` transport fallback (`auto|rsync|scp|local-copy`)**: selects `local-copy` directly for local/UNC/mounted paths, or tries `rsync` first and falls back automatically to built-in OpenSSH `scp` whenever `rsync` is not installed (common on stock Windows), without masking SSH auth or network errors.
+- **Config-driven DuckLake catalog sync (`ducklake-sync`)**: reads optional `ducklake` settings from `machines.json`, `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` / `AGENT_GRAPH_DUCKLAKE_DATA_PATH`, or CLI flags (never hardcoded credentials), additively pushes or pulls `sessions`/`steps`/`tool_calls`/`file_touches` scoped by optional `--source-id`, and redacts credentials in all reports and errors.
+
 ## Remaining roadmap notes
 
-- **Multi-host sync**: additive remote Linux / workstation corpus sync with remote DuckLake / Hermes sync.
 - **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
-- Antigravity has no `thread_id` grouping beyond one transcript per brain
-  session, so resumed Antigravity work is not linked the way Codex threads are.
+- **Additional IDE/CLI harness adapters**: VS Code Copilot Chat workspace sessions, Cline / Roo Code tasks, Windsurf Cascade logs, Aider histories, and Zed threads.
 
 ## License
 

@@ -9,9 +9,10 @@ use agent_graph_core::mcp_service::{
 use agent_graph_core::model::{FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow};
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::provenance::{
-    PathMappingRule, ProvenanceConfig, RemoteMachineSpec, RemoteQueryClient, WorktreeMappingRule,
-    apply_provenance, federated_file_history, federated_list_sessions, read_source_stats,
-    sync_pull_additive,
+    DuckLakeConfig, PathMappingRule, ProvenanceConfig, RemoteMachineSpec, RemoteQueryClient,
+    SyncPullTransport, WorktreeMappingRule, apply_provenance, federated_file_history,
+    federated_list_sessions, pull_remote_db, read_source_stats, redact_ducklake_uri,
+    resolve_ducklake_config, sync_ducklake_pull, sync_ducklake_push, sync_pull_additive,
 };
 use agent_graph_core::store::{
     delete_sessions, has_provenance_columns, load_full, migrate_in_place, read_counts,
@@ -129,6 +130,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         }],
         worktree_mappings: Vec::new(),
         remotes: Vec::new(),
+        ducklake: None,
     };
 
     let mut pc_emit = Emit {
@@ -477,6 +479,7 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
             repo_root: explicit_repo.to_string_lossy().into_owned(),
         }],
         remotes: Vec::new(),
+        ducklake: None,
     };
 
     let main_repo_norm = main_repo.to_string_lossy().replace('\\', "/");
@@ -675,6 +678,7 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
                 remote_bin: None,
             },
         ],
+        ducklake: None,
     };
 
     let local_emit = Emit {
@@ -872,6 +876,7 @@ fn test_multi_hop_pull_preserves_original_canonical_source_id() {
         ],
         worktree_mappings: Vec::new(),
         remotes: Vec::new(),
+        ducklake: None,
     };
 
     let rep = sync_pull_additive(&db_a, &db_b, &cfg, "hub-b", false).unwrap();
@@ -1004,6 +1009,7 @@ fn test_federated_list_sessions_enforces_project_prefix_post_mapping() {
             remote_out_dir: "/home/ubuntu/.agent-graph".to_string(),
             remote_bin: None,
         }],
+        ducklake: None,
     };
     let store = LocalDuckDbStore::new(db_path);
     let res = federated_list_sessions(
@@ -1123,4 +1129,246 @@ fn test_incremental_plan_invalidates_when_provenance_settings_change() {
     );
     assert!(invalidated_plan.full);
     assert_eq!(invalidated_plan.reason, "provenance settings changed");
+}
+
+#[test]
+fn test_pull_remote_db_local_copy_and_auto_local_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let remote_out = tmp.path().join("remote-share");
+    let local_db = tmp.path().join("local.duckdb");
+    let staging = tmp.path().join("staging");
+    std::fs::create_dir_all(&remote_out).unwrap();
+
+    let remote_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "rem-share-1".to_string(),
+            thread_id: None,
+            agent: "codex".to_string(),
+            source_path: "/remote/cx.jsonl".to_string(),
+            title: Some("Remote share session".to_string()),
+            started_at: Some(ts(2026, 12, 8, 10)),
+            ended_at: Some(ts(2026, 12, 8, 11)),
+            project: Some("/home/dev/app".to_string()),
+            project_key: Some("/home/dev/app".to_string()),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("workstation-b".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&remote_out.join("agentgraph.duckdb"), &[remote_emit], false).unwrap();
+
+    // Auto with "local" ssh_target resolves directly to LocalCopy (cross-OS Windows/UNC safe).
+    let remote_auto = RemoteMachineSpec {
+        source_id: "workstation-b".to_string(),
+        ssh_target: "local".to_string(),
+        remote_out_dir: remote_out.to_string_lossy().into_owned(),
+        remote_bin: None,
+    };
+    let pulled = pull_remote_db(&remote_auto, &staging, 10, SyncPullTransport::Auto).unwrap();
+    assert_eq!(pulled.transport_used, SyncPullTransport::LocalCopy);
+    assert!(pulled.local_copy.is_file());
+
+    // Explicit LocalCopy even with non-empty ssh_target works cleanly for mounted/UNC shares.
+    let remote_explicit = RemoteMachineSpec {
+        source_id: "workstation-b".to_string(),
+        ssh_target: "user@remote-host".to_string(),
+        remote_out_dir: remote_out.to_string_lossy().into_owned(),
+        remote_bin: None,
+    };
+    let pulled_explicit =
+        pull_remote_db(&remote_explicit, &staging, 10, SyncPullTransport::LocalCopy).unwrap();
+    assert_eq!(pulled_explicit.transport_used, SyncPullTransport::LocalCopy);
+
+    let cfg = ProvenanceConfig {
+        local_source_id: Some("desktop-a".to_string()),
+        ..Default::default()
+    };
+    let report = sync_pull_additive(
+        &local_db,
+        &pulled_explicit.local_copy,
+        &cfg,
+        "workstation-b",
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.sessions_added, 1);
+}
+
+#[test]
+fn test_pull_remote_db_rejects_unsafe_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let bad_source = RemoteMachineSpec {
+        source_id: "../escape".to_string(),
+        ssh_target: "local".to_string(),
+        remote_out_dir: tmp.path().to_string_lossy().into_owned(),
+        remote_bin: None,
+    };
+    let err = pull_remote_db(&bad_source, tmp.path(), 5, SyncPullTransport::Auto).unwrap_err();
+    assert!(err.to_string().contains("invalid source_id"));
+
+    let bad_ssh = RemoteMachineSpec {
+        source_id: "node-1".to_string(),
+        ssh_target: "-oProxyCommand=id".to_string(),
+        remote_out_dir: "/tmp/out".to_string(),
+        remote_bin: None,
+    };
+    let err = pull_remote_db(&bad_ssh, tmp.path(), 5, SyncPullTransport::Scp).unwrap_err();
+    assert!(err.to_string().contains("invalid ssh_target"));
+
+    let bad_dir = RemoteMachineSpec {
+        source_id: "node-1".to_string(),
+        ssh_target: "user@example.invalid".to_string(),
+        remote_out_dir: "/tmp/out;id".to_string(),
+        remote_bin: None,
+    };
+    let err = pull_remote_db(&bad_dir, tmp.path(), 5, SyncPullTransport::Scp).unwrap_err();
+    assert!(err.to_string().contains("invalid remote_out_dir for SSH transport"));
+}
+
+#[test]
+fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
+    let redacted = redact_ducklake_uri(
+        "ducklake:postgres:postgresql://svc_user:sup3rS3cret!@db.example.invalid:5432/lake?password=inline_pw_val",
+    );
+    assert!(!redacted.contains("sup3rS3cret!"));
+    assert!(!redacted.contains("inline_pw_val"));
+    assert!(redacted.contains("REDACTED"));
+    assert!(redacted.contains("password=<REDACTED>"));
+
+    let libpq_single = redact_ducklake_uri(
+        "ducklake:postgres:host=db.example.invalid dbname=lake user=svc password='short secret' sslmode=require",
+    );
+    assert!(!libpq_single.contains("short secret"));
+    assert!(libpq_single.contains("password=<REDACTED>"));
+    assert!(libpq_single.contains("sslmode=require"));
+
+    let libpq_double = redact_ducklake_uri(
+        r#"ducklake:postgres:host=db.example.invalid user=svc password="dbl \"secret\" tail" sslmode=require"#,
+    );
+    assert!(!libpq_double.contains("secret"));
+    assert!(!libpq_double.contains("tail"));
+    assert!(libpq_double.contains("password=<REDACTED>"));
+    assert!(libpq_double.contains("sslmode=require"));
+
+    let prov = ProvenanceConfig {
+        local_source_id: Some("node-a".to_string()),
+        ducklake: Some(DuckLakeConfig {
+            catalog_uri: "postgres:postgresql://u:secret99@db.example.invalid/lake".to_string(),
+            data_path: "s3://example-bucket/lake-data".to_string(),
+            schema: Some("team_lake".to_string()),
+            read_only: false,
+        }),
+        ..Default::default()
+    };
+    let resolved = resolve_ducklake_config(&prov, None, None, None, false).unwrap();
+    assert_eq!(resolved.schema.as_deref(), Some("team_lake"));
+
+    let tmp = TempDir::new().unwrap();
+    let local_db = tmp.path().join("local.duckdb");
+    let emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "dl-s1".to_string(),
+                thread_id: None,
+                agent: "claude_code".to_string(),
+                source_path: "dl1.jsonl".to_string(),
+                title: Some("Local session".to_string()),
+                started_at: Some(ts(2026, 12, 8, 9)),
+                ended_at: Some(ts(2026, 12, 8, 9)),
+                project: Some("/workspace/repo".to_string()),
+                project_key: Some("/workspace/repo".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("node-a".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: Some("/workspace/repo".to_string()),
+            },
+            SessionRow {
+                session_id: "dl-s2".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: "dl2.jsonl".to_string(),
+                title: Some("Other node session".to_string()),
+                started_at: Some(ts(2026, 12, 8, 10)),
+                ended_at: Some(ts(2026, 12, 8, 10)),
+                project: Some("/workspace/repo".to_string()),
+                project_key: Some("/workspace/repo".to_string()),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("node-b".to_string()),
+                source_kind: Some("remote".to_string()),
+                workspace_original: Some("/workspace/repo".to_string()),
+            },
+        ],
+        steps: vec![StepRow {
+            step_id: "dl-s1:0".to_string(),
+            session_id: "dl-s1".to_string(),
+            agent: "claude_code".to_string(),
+            seq: 0,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "user".to_string(),
+            kind: "user".to_string(),
+            ts: Some(ts(2026, 12, 8, 9)),
+            text_len: 4,
+            text: Some("ping".to_string()),
+            usage: None,
+        }],
+        ..Default::default()
+    };
+    load_full(&local_db, &[emit], false).unwrap();
+
+    // Dry-run push scopes cleanly by source_id and redacts secrets.
+    let push_rep = sync_ducklake_push(&local_db, &resolved, Some("node-a"), true).unwrap();
+    assert!(push_rep.dry_run);
+    assert_eq!(push_rep.direction, "push");
+    assert_eq!(push_rep.sessions_synced, 1);
+    assert_eq!(push_rep.steps_synced, 1);
+    assert_eq!(push_rep.dry_run_scope.as_deref(), Some("local_inventory"));
+    assert!(!push_rep.catalog_uri_redacted.contains("secret99"));
+    assert_eq!(push_rep.schema, "team_lake");
+
+    // Dry-run pull works offline and redacts credentials.
+    let pull_rep = sync_ducklake_pull(&local_db, &resolved, &prov, None, true).unwrap();
+    assert!(pull_rep.dry_run);
+    assert_eq!(pull_rep.direction, "pull");
+    assert_eq!(pull_rep.dry_run_scope.as_deref(), Some("offline_skipped"));
+    assert!(!pull_rep.catalog_uri_redacted.contains("secret99"));
+
+    // Read-only DuckLake config rejects push; invalid schema identifier is rejected.
+    let ro_cfg = DuckLakeConfig {
+        read_only: true,
+        ..resolved.clone()
+    };
+    let ro_err = sync_ducklake_push(&local_db, &ro_cfg, None, true).unwrap_err();
+    assert!(ro_err.to_string().contains("read_only"));
+
+    let bad_schema = DuckLakeConfig {
+        schema: Some("main; DROP TABLE sessions".to_string()),
+        ..resolved
+    };
+    let schema_err = sync_ducklake_pull(&local_db, &bad_schema, &prov, None, true).unwrap_err();
+    assert!(schema_err.to_string().contains("invalid ducklake SQL schema identifier"));
 }
