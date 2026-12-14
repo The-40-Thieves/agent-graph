@@ -6,7 +6,7 @@ use crate::discovery::{
     iter_agent_files_with_env,
 };
 use crate::model::py_json_dumps;
-use crate::store::history_at_risk_sources;
+use crate::store::history_at_risk_sources_for_source;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -554,13 +554,15 @@ pub fn merge_files(
     files
 }
 
-/// Sessions a full rebuild would erase because their source is absent from `present`.
-pub fn history_at_risk(
+/// Sessions a full rebuild would erase because their source is absent from `present`,
+/// optionally scoped to a single `source_id`.
+pub fn history_at_risk_for_source(
     db_path: &Path,
     present: &[PathBuf],
+    source_id: Option<&str>,
 ) -> anyhow::Result<Vec<(String, Option<String>)>> {
     let keep: HashSet<String> = present.iter().map(|p| os_path_key(p)).collect();
-    let rows = history_at_risk_sources(db_path)?;
+    let rows = history_at_risk_sources_for_source(db_path, source_id)?;
     Ok(rows
         .into_iter()
         .filter(|(_, src)| match src {
@@ -568,6 +570,14 @@ pub fn history_at_risk(
             Some(s) => !keep.contains(&os_path_key(Path::new(s))),
         })
         .collect())
+}
+
+/// Sessions a full rebuild would erase because their source is absent from `present`.
+pub fn history_at_risk(
+    db_path: &Path,
+    present: &[PathBuf],
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    history_at_risk_for_source(db_path, present, None)
 }
 
 /// Helper returning all valid agent names.

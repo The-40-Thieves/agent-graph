@@ -1012,6 +1012,7 @@ pub struct IncrementalStreamLoader {
     has_provenance: bool,
     pricing_catalog: PricingCatalog,
     extra_models: HashMap<String, String>,
+    rotate_generation: bool,
     finished: bool,
     _writer_lock: Option<DbWriterLockGuard>,
 }
@@ -1104,9 +1105,15 @@ impl IncrementalStreamLoader {
             has_provenance,
             pricing_catalog,
             extra_models,
+            rotate_generation: false,
             finished: false,
             _writer_lock: Some(writer_lock),
         })
+    }
+
+    /// Rotate `agent_graph_meta.db_generation` on commit (used for scoped full rebuilds).
+    pub fn set_rotate_generation(&mut self, rotate: bool) {
+        self.rotate_generation = rotate;
     }
 
     /// Delete `stale_sessions` and append the replacement batch inside the open transaction.
@@ -1163,6 +1170,16 @@ impl IncrementalStreamLoader {
             apply_pruned_updates(&con, newly_pruned_sessions, restored_sessions)?;
         }
         assert_unique_keys(&con)?;
+        if self.rotate_generation {
+            con.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
+            )?;
+            let db_gen = generate_db_generation();
+            con.execute(
+                "INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES ('db_generation', ?)",
+                [db_gen.as_str()],
+            )?;
+        }
         con.execute_batch("COMMIT")?;
         let counts = query_counts(&con)?;
         drop(con);
@@ -1234,6 +1251,79 @@ pub fn partition_sessions_by_agents(
         }
     }
     Ok((active, excluded_count))
+}
+
+/// Partition of existing sessions before a local rebuild scoped to `local_source_id`.
+#[derive(Debug, Clone, Default)]
+pub struct LocalRebuildPartition {
+    /// Session IDs belonging to `local_source_id` (and not excluded) that a local rebuild replaces.
+    pub active_local_sessions: Vec<String>,
+    /// Count of local sessions preserved because their agent is excluded.
+    pub excluded_preserved_count: usize,
+    /// Count of remote sessions preserved because their `source_id != local_source_id`.
+    pub remote_preserved_count: usize,
+}
+
+/// Partition stored `sessions` for a local rebuild scoped to `local_source_id`.
+pub fn partition_sessions_for_local_rebuild(
+    db_path: &Path,
+    local_source_id: &str,
+    excluded_agents: &BTreeSet<String>,
+) -> anyhow::Result<LocalRebuildPartition> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let mut col_stmt = con.prepare(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'sessions'",
+    )?;
+    let columns: BTreeSet<String> = col_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut out = LocalRebuildPartition::default();
+    if columns.is_empty() {
+        return Ok(out);
+    }
+    if columns.contains("source_id") {
+        let query_sql = if columns.contains("source_kind") {
+            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local'), coalesce(source_kind, 'local') FROM sessions"
+        } else {
+            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local'), 'local' FROM sessions"
+        };
+        let mut stmt = con.prepare(query_sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (sid, agent, src, kind) = row?;
+            let is_remote = src != local_source_id && (src != "local" || kind == "remote");
+            if is_remote {
+                out.remote_preserved_count += 1;
+            } else if excluded_agents.contains(&agent) {
+                out.excluded_preserved_count += 1;
+            } else {
+                out.active_local_sessions.push(sid);
+            }
+        }
+    } else {
+        let mut stmt = con.prepare("SELECT session_id, coalesce(agent, '') FROM sessions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (sid, agent) = row?;
+            if excluded_agents.contains(&agent) {
+                out.excluded_preserved_count += 1;
+            } else {
+                out.active_local_sessions.push(sid);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Delete specific sessions and their dependent rows from an existing DuckDB database.
@@ -1338,8 +1428,11 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
     Ok(after)
 }
 
-/// Return `(agent, source_path)` pairs currently stored in `db_path`.
-pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
+/// Return `(agent, source_path)` pairs currently stored in `db_path`, optionally filtered to one `source_id`.
+pub fn history_at_risk_sources_for_source(
+    db_path: &Path,
+    source_id: Option<&str>,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
     let con = Connection::open_with_flags(
         db_path,
         Config::default().access_mode(AccessMode::ReadOnly)?,
@@ -1354,20 +1447,66 @@ pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Op
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    if !columns.contains("source_path") {
-        let mut s = con.prepare("SELECT agent FROM sessions")?;
-        let rows = s
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, None)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(rows);
+    let has_source_id = columns.contains("source_id");
+    let has_source_kind = columns.contains("source_kind");
+    if let Some(sid) = source_id
+        && !has_source_id
+        && sid != "local"
+    {
+        return Ok(Vec::new());
     }
-    let mut s = con.prepare(
-        "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
-    )?;
-    let rows = s
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let scoped_sid = source_id.filter(|_| has_source_id);
+    if !columns.contains("source_path") {
+        return match scoped_sid {
+            Some(sid) => {
+                let sql = if has_source_kind {
+                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ? OR (coalesce(source_id, 'local') = 'local' AND coalesce(source_kind, 'local') != 'remote')"
+                } else {
+                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ? OR coalesce(source_id, 'local') = 'local'"
+                };
+                let mut s = con.prepare(sql)?;
+                let rows = s
+                    .query_map([sid], |r| Ok((r.get::<_, String>(0)?, None)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            None => {
+                let mut s = con.prepare("SELECT agent FROM sessions")?;
+                let rows = s
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, None)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+        };
+    }
+    match scoped_sid {
+        Some(sid) => {
+            let sql = if has_source_kind {
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND (coalesce(source_id, 'local') = ? OR (coalesce(source_id, 'local') = 'local' AND coalesce(source_kind, 'local') != 'remote'))"
+            } else {
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND (coalesce(source_id, 'local') = ? OR coalesce(source_id, 'local') = 'local')"
+            };
+            let mut s = con.prepare(sql)?;
+            let rows = s
+                .query_map([sid], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+        None => {
+            let mut s = con.prepare(
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
+            )?;
+            let rows = s
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+}
+
+/// Return `(agent, source_path)` pairs currently stored in `db_path`.
+pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    history_at_risk_sources_for_source(db_path, None)
 }
 
 /// Check whether `db_path` has the `v2` columns (`sessions.source_pruned`).
@@ -1499,5 +1638,61 @@ fn format_duck_val(v: &DuckValue) -> String {
                 .map_or_else(|| val.to_string(), |dt| dt.naive_utc().to_string())
         }
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SessionRow;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn history_at_risk_sources_for_source_respects_missing_source_id_column() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v1_db = tmp.path().join("v1.duckdb");
+        let ts = NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        let emit = Emit {
+            sessions: vec![SessionRow {
+                session_id: "v1-s1".to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: "/tmp/s1.jsonl".to_string(),
+                title: None,
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: None,
+                project_key: None,
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            }],
+            ..Default::default()
+        };
+        load_full(&v1_db, &[emit], true).unwrap();
+
+        assert!(
+            history_at_risk_sources_for_source(&v1_db, Some("cave-oci"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            history_at_risk_sources_for_source(&v1_db, Some("local"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(history_at_risk_sources(&v1_db).unwrap().len(), 1);
     }
 }
