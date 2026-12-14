@@ -474,6 +474,8 @@ pub struct SyncPullReport {
     pub sessions_updated: usize,
     pub sessions_kept_local_only: usize,
     pub steps_added: usize,
+    #[serde(default)]
+    pub tool_calls_added: usize,
     pub file_touches_added: usize,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -777,6 +779,7 @@ pub fn sync_pull_additive(
     apply_provenance_for_pull(&mut remote_emit, cfg, source_id);
 
     let steps_added = remote_emit.steps.len();
+    let tool_calls_added = remote_emit.tool_calls.len();
     let file_touches_added = remote_emit.file_touches.len();
 
     if !dry_run && !remote_emit.sessions.is_empty() {
@@ -797,6 +800,7 @@ pub fn sync_pull_additive(
         sessions_updated,
         sessions_kept_local_only,
         steps_added,
+        tool_calls_added,
         file_touches_added,
         dry_run,
         transport: None,
@@ -1563,47 +1567,78 @@ pub fn sync_ducklake_push(
                )".to_string(),
     };
 
-    let merge_sql = format!(
+    let prep_sql = format!(
         "CREATE TEMP TABLE _push_candidates AS
          SELECT s.session_id
          FROM local_src.sessions s
          LEFT JOIN lake.{schema}.sessions r ON r.session_id = s.session_id
-         {candidate_where};
-         DELETE FROM lake.{schema}.file_touches WHERE session_id IN (SELECT session_id FROM _push_candidates);
-         DELETE FROM lake.{schema}.tool_calls WHERE session_id IN (SELECT session_id FROM _push_candidates);
-         DELETE FROM lake.{schema}.steps WHERE session_id IN (SELECT session_id FROM _push_candidates);
-         DELETE FROM lake.{schema}.sessions WHERE session_id IN (SELECT session_id FROM _push_candidates);
-         INSERT INTO lake.{schema}.sessions
-         SELECT s.session_id, s.thread_id, s.agent, s.source_path, s.title, s.started_at, s.ended_at,
-                s.project, s.project_key, s.git_branch, s.model, s.parent_session_id,
-                coalesce(s.is_subagent, FALSE), coalesce(s.n_steps, 0), coalesce(s.n_tool_calls, 0),
-                s.cli_version, {pruned_expr}, {src_id_expr}, {src_kind_expr}, {ws_orig_expr}
-         FROM local_src.sessions s
-         WHERE s.session_id IN (SELECT session_id FROM _push_candidates);
-         INSERT INTO lake.{schema}.steps
-         SELECT st.step_id, st.session_id, st.agent, st.seq, st.prev_step_id, st.native_id,
-                coalesce(st.replay, FALSE), st.role, st.kind, st.ts, coalesce(st.text_len, 0), st.text,
-                {step_extra}
-         FROM local_src.steps st
-         WHERE st.session_id IN (SELECT session_id FROM _push_candidates);
-         INSERT INTO lake.{schema}.tool_calls
-         SELECT tc.call_id, tc.native_call_id, tc.step_id, tc.session_id, tc.agent,
-                tc.tool_class, tc.raw_tool, tc.ts, tc.ok, coalesce(tc.nested, FALSE),
-                tc.arg_digest, tc.arg_preview
-         FROM local_src.tool_calls tc
-         WHERE tc.session_id IN (SELECT session_id FROM _push_candidates);
-         INSERT INTO lake.{schema}.file_touches
-         SELECT ft.call_id, ft.step_id, ft.session_id, ft.agent, ft.path, ft.path_key,
-                ft.op, ft.collection_method, ft.fidelity, ft.ts
-         FROM local_src.file_touches ft
-         WHERE ft.session_id IN (SELECT session_id FROM _push_candidates);"
+         {candidate_where};"
     );
-    con.execute_batch(&merge_sql).map_err(|e| {
+    con.execute_batch(&prep_sql).map_err(|e| {
         anyhow::anyhow!(
-            "pushing to DuckLake catalog: {}",
+            "computing DuckLake push candidates: {}",
             redact_ducklake_uri(&e.to_string())
         )
     })?;
+
+    let cand_count = |table: &str| -> anyhow::Result<usize> {
+        let sql = format!(
+            "SELECT count(*)::BIGINT FROM local_src.{table} WHERE session_id IN (SELECT session_id FROM _push_candidates)"
+        );
+        let n: i64 = con.query_row(&sql, [], |r| r.get(0)).map_err(|e| {
+            anyhow::anyhow!(
+                "counting DuckLake push scope: {}",
+                redact_ducklake_uri(&e.to_string())
+            )
+        })?;
+        Ok(usize::try_from(n.max(0)).unwrap_or(0))
+    };
+
+    let pushed_sessions = cand_count("sessions")?;
+    let pushed_steps = cand_count("steps")?;
+    let pushed_calls = cand_count("tool_calls")?;
+    let pushed_touches = cand_count("file_touches")?;
+
+    if pushed_sessions > 0 {
+        let merge_sql = format!(
+            "BEGIN TRANSACTION;
+             DELETE FROM lake.{schema}.file_touches WHERE session_id IN (SELECT session_id FROM _push_candidates);
+             DELETE FROM lake.{schema}.tool_calls WHERE session_id IN (SELECT session_id FROM _push_candidates);
+             DELETE FROM lake.{schema}.steps WHERE session_id IN (SELECT session_id FROM _push_candidates);
+             DELETE FROM lake.{schema}.sessions WHERE session_id IN (SELECT session_id FROM _push_candidates);
+             INSERT INTO lake.{schema}.sessions
+             SELECT s.session_id, s.thread_id, s.agent, s.source_path, s.title, s.started_at, s.ended_at,
+                    s.project, s.project_key, s.git_branch, s.model, s.parent_session_id,
+                    coalesce(s.is_subagent, FALSE), coalesce(s.n_steps, 0), coalesce(s.n_tool_calls, 0),
+                    s.cli_version, {pruned_expr}, {src_id_expr}, {src_kind_expr}, {ws_orig_expr}
+             FROM local_src.sessions s
+             WHERE s.session_id IN (SELECT session_id FROM _push_candidates);
+             INSERT INTO lake.{schema}.steps
+             SELECT st.step_id, st.session_id, st.agent, st.seq, st.prev_step_id, st.native_id,
+                    coalesce(st.replay, FALSE), st.role, st.kind, st.ts, coalesce(st.text_len, 0), st.text,
+                    {step_extra}
+             FROM local_src.steps st
+             WHERE st.session_id IN (SELECT session_id FROM _push_candidates);
+             INSERT INTO lake.{schema}.tool_calls
+             SELECT tc.call_id, tc.native_call_id, tc.step_id, tc.session_id, tc.agent,
+                    tc.tool_class, tc.raw_tool, tc.ts, tc.ok, coalesce(tc.nested, FALSE),
+                    tc.arg_digest, tc.arg_preview
+             FROM local_src.tool_calls tc
+             WHERE tc.session_id IN (SELECT session_id FROM _push_candidates);
+             INSERT INTO lake.{schema}.file_touches
+             SELECT ft.call_id, ft.step_id, ft.session_id, ft.agent, ft.path, ft.path_key,
+                    ft.op, ft.collection_method, ft.fidelity, ft.ts
+             FROM local_src.file_touches ft
+             WHERE ft.session_id IN (SELECT session_id FROM _push_candidates);
+             COMMIT;"
+        );
+        con.execute_batch(&merge_sql).map_err(|e| {
+            anyhow::anyhow!(
+                "pushing to DuckLake catalog: {}",
+                redact_ducklake_uri(&e.to_string())
+            )
+        })?;
+    }
 
     Ok(DuckLakeSyncReport {
         direction: DuckLakeSyncDirection::Push.as_str().to_string(),
@@ -1611,10 +1646,10 @@ pub fn sync_ducklake_push(
         data_path_redacted,
         schema,
         source_id: source_id_filter.map(ToString::to_string),
-        sessions_synced,
-        steps_synced,
-        tool_calls_synced,
-        file_touches_synced,
+        sessions_synced: pushed_sessions,
+        steps_synced: pushed_steps,
+        tool_calls_synced: pushed_calls,
+        file_touches_synced: pushed_touches,
         pull_report: None,
         dry_run: false,
     })
@@ -1689,6 +1724,7 @@ pub fn sync_ducklake_pull(
     report.transport = Some("ducklake".to_string());
     let sessions_synced = report.sessions_added + report.sessions_updated;
     let steps_synced = report.steps_added;
+    let tool_calls_synced = report.tool_calls_added;
     let file_touches_synced = report.file_touches_added;
 
     Ok(DuckLakeSyncReport {
@@ -1699,7 +1735,7 @@ pub fn sync_ducklake_pull(
         source_id: source_id_filter.map(ToString::to_string),
         sessions_synced,
         steps_synced,
-        tool_calls_synced: 0,
+        tool_calls_synced,
         file_touches_synced,
         pull_report: Some(report),
         dry_run: false,
