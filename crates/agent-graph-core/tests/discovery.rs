@@ -462,6 +462,19 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         assert!(path_is_within(&sym_cand, &tmp.path().join("store"), HostPlatform::Linux));
         assert!(!path_is_within(&sym_cand, &link_base, HostPlatform::Linux));
     }
+    let cwd_abs_child = std::env::current_dir()
+        .unwrap()
+        .join("nonexistent_rel_root")
+        .join("sub")
+        .join("a.jsonl");
+    assert!(
+        path_is_within(
+            &cwd_abs_child,
+            Path::new("nonexistent_rel_root"),
+            HostEnv::from_system().platform,
+        ),
+        "plain relative missing root should anchor to current_dir()"
+    );
 
     // 2. Missing explicit configured root must be treated as unavailable (not pruned).
     let out_dir = tmp.path().join("out");

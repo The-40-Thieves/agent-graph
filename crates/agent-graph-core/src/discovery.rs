@@ -291,8 +291,19 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
-    let mut prefix = PathBuf::new();
-    let mut rooted = false;
+    let is_plain_relative = !path.is_absolute()
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+        );
+    let (mut prefix, mut rooted) = if is_plain_relative {
+        match std::env::current_dir() {
+            Ok(cwd) => (std::fs::canonicalize(&cwd).unwrap_or(cwd), true),
+            Err(_) => (PathBuf::new(), false),
+        }
+    } else {
+        (PathBuf::new(), false)
+    };
     let mut tail: Vec<std::path::Component<'_>> = Vec::new();
     for comp in path.components() {
         match comp {
