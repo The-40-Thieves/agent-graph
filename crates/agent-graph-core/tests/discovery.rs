@@ -6,7 +6,7 @@ use agent_graph_core::adapters::{
 use agent_graph_core::discovery::{
     HostEnv, HostPlatform, RootSource, candidate_roots, containing_candidate_root,
     discover_all_vendors, discover_vendor, has_any_existing_root, iter_agent_files_with_env,
-    resolve_default_root,
+    path_is_within, resolve_default_root,
 };
 use agent_graph_core::manifest::{
     FileEntry, MANIFEST_VERSION, Manifest, build_plan_with_env, manifest_key,
@@ -425,4 +425,85 @@ fn offline_auto_detected_root_reports_source_unavailable_without_pruning_across_
         .expect("xdg_deleted gap");
     assert_eq!(home_gap.state, GapState::SourceUnavailable);
     assert_eq!(xdg_del_gap.state, GapState::SourcePruned);
+}
+
+#[test]
+fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_gaps() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("workspace");
+    let claude_root = base.join(".claude");
+    std::fs::create_dir_all(&claude_root).unwrap();
+
+    // 1. Non-existent intermediate dir followed by `..` must still match `claude_root`.
+    let dotdot_child = base.join("missing_sub").join("..").join(".claude").join("projects").join("a.jsonl");
+    assert!(
+        path_is_within(&dotdot_child, &claude_root, HostPlatform::Linux),
+        "expected {} to be within {}",
+        dotdot_child.display(),
+        claude_root.display()
+    );
+
+    // 2. Missing explicit configured root must be treated as unavailable (not pruned).
+    let out_dir = tmp.path().join("out");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let env = HostEnv::synthetic(HostPlatform::Linux, &home, BTreeMap::new());
+
+    let missing_cfg_root = tmp.path().join("unmounted_cfg_root");
+    let missing_cfg_sess = missing_cfg_root.join("projects/repo/cfg.jsonl");
+    let outside_live = tmp.path().join("external/outside.jsonl");
+    touch_file(&outside_live, "{}\n");
+
+    let mut files = BTreeMap::new();
+    for (p, sid) in [(&missing_cfg_sess, "s-cfg"), (&outside_live, "s-out")] {
+        files.insert(
+            manifest_key(p),
+            FileEntry {
+                agent: AGENT_CLAUDE.to_string(),
+                size: 3,
+                mtime_ns: 1,
+                sessions: vec![sid.to_string()],
+                pruned: None,
+                pruned_at: None,
+            },
+        );
+    }
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        text_mode: "tiered-redacted".to_string(),
+        redaction_mode: "full".to_string(),
+        schema_fingerprint: "fp".to_string(),
+        derivation_version: 1,
+        provenance_fingerprint: None,
+        built_at: "2026-12-11T00:00:00Z".to_string(),
+        files,
+    };
+
+    let mut explicit_roots = BTreeMap::new();
+    explicit_roots.insert(AGENT_CLAUDE.to_string(), missing_cfg_root);
+    let cfg_plan = build_plan_with_env(
+        &[AGENT_CLAUDE.to_string()],
+        &explicit_roots,
+        true,
+        true,
+        Some(&manifest),
+        "tiered-redacted",
+        "fp",
+        1,
+        None,
+        &env,
+    );
+    assert!(
+        !cfg_plan.pruned_paths.contains(&manifest_key(&missing_cfg_sess)),
+        "missing configured root must retain its entries instead of pruning them"
+    );
+
+    // 3. Outside-root transcript must not bypass missing-root availability checks.
+    let gaps = compute_gaps_with_env(&out_dir, &BTreeMap::new(), Some(&manifest), &env).unwrap();
+    let out_gap = gaps
+        .items
+        .iter()
+        .find(|g| g.source_key == manifest_key(&outside_live))
+        .expect("outside_live gap");
+    assert_eq!(out_gap.state, GapState::SourceUnavailable);
 }

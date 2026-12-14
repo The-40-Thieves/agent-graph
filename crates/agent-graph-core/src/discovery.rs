@@ -287,12 +287,38 @@ pub struct DiscoveryReport {
     pub vendors: Vec<VendorDiscovery>,
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut stack: Vec<std::path::Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match stack.last() {
+                Some(std::path::Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        PathBuf::from(".")
+    } else {
+        stack.iter().collect()
+    }
+}
+
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
+    let normalized = lexical_normalize(path);
+    if let Ok(c) = std::fs::canonicalize(&normalized) {
+        return c;
+    }
     let mut missing = Vec::new();
-    let mut cur = Some(path);
+    let mut cur = Some(normalized.as_path());
     while let Some(p) = cur {
         if p.exists()
             && let Ok(canon) = std::fs::canonicalize(p)
@@ -310,7 +336,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
         }
         cur = p.parent();
     }
-    path.to_path_buf()
+    normalized
 }
 
 fn path_dedup_key(path: &Path, platform: HostPlatform) -> String {
