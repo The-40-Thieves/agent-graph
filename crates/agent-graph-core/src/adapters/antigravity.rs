@@ -179,11 +179,18 @@ fn resolve_root_thread_id(
         if ancestor_hints.explicit_thread_id.is_none()
             && ancestor_hints.resumed_or_forked_from.is_none()
             && ancestor_hints.parent_session_id.is_none()
-            && transcript.is_file()
+            && let Ok(file) = std::fs::File::open(&transcript)
         {
-            let mut scratch = Emit::default();
-            let _ = read_jsonl_records(&transcript, &mut scratch, |_, rec| {
-                apply_ag_hints(rec, &cursor, &mut ancestor_hints);
+            use std::io::BufRead as _;
+            let reader = std::io::BufReader::new(file);
+            for line in reader.lines().take(128).flatten() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                apply_ag_hints(&rec, &cursor, &mut ancestor_hints);
                 if let Some(nested) = rec.get("metadata").and_then(Value::as_object) {
                     apply_ag_hints(nested, &cursor, &mut ancestor_hints);
                 }
@@ -197,7 +204,14 @@ fn resolve_root_thread_id(
                 {
                     ancestor_hints.checkpoint_ref = extract_conversation_uri_ref(content, &cursor);
                 }
-            });
+                if ancestor_hints.explicit_thread_id.is_some()
+                    || (ancestor_hints.checkpoint_ref.is_some()
+                        && (ancestor_hints.resumed_or_forked_from.is_some()
+                            || ancestor_hints.parent_session_id.is_some()))
+                {
+                    break;
+                }
+            }
         }
         if let Some(explicit) = ancestor_hints.explicit_thread_id {
             return explicit;
