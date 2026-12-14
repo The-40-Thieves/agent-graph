@@ -89,3 +89,14 @@ test("rejects an incomplete license and a notice without attribution", (t) => {
   assert.match(result.stderr, /LICENSE must/);
   assert.match(result.stderr, /NOTICE must/);
 });
+
+test("rejects an edited license body even when header and end marker remain", (t) => {
+  const { write, check } = workspace(t);
+  write(
+    "LICENSE",
+    "Apache License\nVersion 2.0, January 2004\nTAMPERED BODY\nEND OF TERMS AND CONDITIONS\n",
+  );
+  const result = check();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /LICENSE must/);
+});
