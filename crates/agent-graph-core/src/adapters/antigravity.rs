@@ -6,7 +6,7 @@ use super::{
 };
 use crate::model::{Emit, SessionRow, StepRow, TextMode, ToolCallRow, take_chars};
 use crate::paths::{class_op, classify_tool, mine_paths, path_key};
-use crate::redact::{apply_text_policy, digest, redact};
+use crate::redact::{apply_text_policy, digest, redact_with_findings};
 use crate::timestamp::{parse_ts, parse_ts_str};
 use regex::Regex;
 use serde_json::Value;
@@ -98,10 +98,12 @@ fn apply_ag_hints(
 }
 
 fn extract_conversation_uri_ref(content: &str, session_id: &str) -> Option<String> {
-    static RE_CONV_URI: OnceLock<Regex> = OnceLock::new();
-    let re = RE_CONV_URI.get_or_init(|| {
-        Regex::new(r"conversation://([A-Za-z0-9][A-Za-z0-9._-]{2,126}[A-Za-z0-9])")
-            .expect("valid conversation URI regex")
+    static RE_CONV_RESUME_URI: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CONV_RESUME_URI.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:resum(?:ed|ing)\s+from|forked\s+from|continu(?:ed|ing)\s+from|continuation\s+of|parent(?:\s+conversation)?\s*[:=]|previous\s+conversation\s*[:=])[^\n]*?conversation://([A-Za-z0-9][A-Za-z0-9._-]{2,126}[A-Za-z0-9])",
+        )
+        .expect("valid resume conversation URI regex")
     });
     for caps in re.captures_iter(content) {
         if let Some(m) = caps.get(1) {
@@ -112,6 +114,15 @@ fn extract_conversation_uri_ref(content: &str, session_id: &str) -> Option<Strin
         }
     }
     None
+}
+
+fn is_safe_sibling_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
 }
 
 fn read_sibling_ag_metadata(session_dir: &Path, session_id: &str, hints: &mut AgThreadHints) {
@@ -134,6 +145,77 @@ fn read_sibling_ag_metadata(session_dir: &Path, session_id: &str, hints: &mut Ag
             apply_ag_hints(nested, session_id, hints);
         }
     }
+}
+
+/// Follow up to `MAX_HOPS` predecessor/parent links within the same Antigravity `brain` root
+/// so multi-hop resume or subagent chains (e.g. `C -> B -> A`) share the canonical root `thread_id`.
+fn resolve_root_thread_id(
+    brain_dir: Option<&Path>,
+    current_session_id: &str,
+    initial_link: String,
+) -> String {
+    const MAX_HOPS: usize = 16;
+    let Some(brain) = brain_dir else {
+        return initial_link;
+    };
+    let mut visited = HashSet::new();
+    visited.insert(current_session_id.to_string());
+    let mut cursor = initial_link;
+
+    for _ in 0..MAX_HOPS {
+        if !is_safe_sibling_id(&cursor) || !visited.insert(cursor.clone()) {
+            break;
+        }
+        let ancestor_dir = brain.join(&cursor);
+        if !ancestor_dir.is_dir() {
+            break;
+        }
+        let mut ancestor_hints = AgThreadHints::default();
+        read_sibling_ag_metadata(&ancestor_dir, &cursor, &mut ancestor_hints);
+        let transcript = ancestor_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if ancestor_hints.explicit_thread_id.is_none()
+            && ancestor_hints.resumed_or_forked_from.is_none()
+            && ancestor_hints.parent_session_id.is_none()
+            && transcript.is_file()
+        {
+            let mut scratch = Emit::default();
+            let _ = read_jsonl_records(&transcript, &mut scratch, |_, rec| {
+                apply_ag_hints(rec, &cursor, &mut ancestor_hints);
+                if let Some(nested) = rec.get("metadata").and_then(Value::as_object) {
+                    apply_ag_hints(nested, &cursor, &mut ancestor_hints);
+                }
+                if ancestor_hints.checkpoint_ref.is_none()
+                    && let Some(kind) = rec.get("type").and_then(Value::as_str)
+                    && matches!(
+                        kind,
+                        "CHECKPOINT" | "CONVERSATION_HISTORY" | "CONTEXT_SUMMARY" | "TASK_BOUNDARY"
+                    )
+                    && let Some(content) = rec.get("content").and_then(Value::as_str)
+                {
+                    ancestor_hints.checkpoint_ref = extract_conversation_uri_ref(content, &cursor);
+                }
+            });
+        }
+        if let Some(explicit) = ancestor_hints.explicit_thread_id {
+            return explicit;
+        }
+        let Some(next) = ancestor_hints
+            .resumed_or_forked_from
+            .or(ancestor_hints.parent_session_id)
+            .or(ancestor_hints.checkpoint_ref)
+        else {
+            break;
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+
+    cursor
 }
 
 fn is_ag_tool(kind: &str) -> bool {
@@ -503,21 +585,30 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     resolve_relative(&mut emit, project.as_deref());
     let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
+    let brain_dir = session_dir.and_then(Path::parent);
     let parent_session_id = hints.parent_session_id.filter(|id| id != &session_id);
     let is_subagent = parent_session_id.is_some() || hints.is_subagent;
-    let thread_id = hints
-        .explicit_thread_id
-        .or(hints.resumed_or_forked_from)
+    let thread_id = if let Some(explicit) = hints.explicit_thread_id {
+        Some(explicit)
+    } else if let Some(link) = hints
+        .resumed_or_forked_from
         .or_else(|| parent_session_id.clone())
         .or(hints.checkpoint_ref)
-        .or_else(|| Some(session_id.clone()));
+    {
+        Some(resolve_root_thread_id(brain_dir, &session_id, link))
+    } else {
+        Some(session_id.clone())
+    };
     let title = hints
         .title
         .map(|t| {
             let safe = if text_mode == TextMode::Raw {
                 t
             } else {
-                redact(&t).0
+                let (clean, hits, findings) = redact_with_findings(&t);
+                emit.note_redactions(hits);
+                emit.note_findings(findings);
+                clean
             };
             take_chars(safe.trim(), 200).to_string()
         })
@@ -663,5 +754,87 @@ mod tests {
         let sess = &emit.sessions[0];
         assert_eq!(sess.thread_id.as_deref(), Some("sess-solo-3333"));
         assert!(!sess.is_subagent);
+    }
+
+    #[test]
+    fn thread_id_resolves_multi_hop_resume_chain_to_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path();
+
+        for (sid, prev) in [
+            ("sess-root-a", None),
+            ("sess-mid-b", Some("sess-root-a")),
+            ("sess-leaf-c", Some("sess-mid-b")),
+        ] {
+            let logs = brain.join(sid).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            if let Some(p) = prev {
+                std::fs::write(
+                    brain.join(sid).join("metadata.json"),
+                    serde_json::json!({ "resumed_from": p }).to_string(),
+                )
+                .unwrap();
+            }
+            let rec = serde_json::json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-08T10:00:00Z",
+                "content": sid
+            });
+            std::fs::write(logs.join("transcript.jsonl"), format!("{rec}\n")).unwrap();
+        }
+
+        let leaf_emit = parse_antigravity(
+            &brain.join("sess-leaf-c/.system_generated/logs/transcript.jsonl"),
+            TextMode::TieredRedacted,
+        )
+        .unwrap();
+        assert_eq!(leaf_emit.sessions[0].thread_id.as_deref(), Some("sess-root-a"));
+    }
+
+    #[test]
+    fn thread_id_ignores_casual_conversation_uri_mention_in_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("sess-casual-4444/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let rec = serde_json::json!({
+            "step_index": 0,
+            "type": "CONTEXT_SUMMARY",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": "See unrelated notes in conversation://sess-other-9999 for background."
+        });
+        std::fs::write(&transcript, format!("{rec}\n")).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        assert_eq!(emit.sessions[0].thread_id.as_deref(), Some("sess-casual-4444"));
+    }
+
+    #[test]
+    fn title_secret_is_redacted_and_recorded_in_emit_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("sess-secret-5555/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let bearer_secret = ["Bearer", "ag_title_secret_0123456789abcdef"].join(" ");
+        std::fs::write(
+            dir.path().join("sess-secret-5555/metadata.json"),
+            serde_json::json!({ "title": format!("Check {bearer_secret}") }).to_string(),
+        )
+        .unwrap();
+        let rec = serde_json::json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-08T10:00:00Z",
+            "content": "clean body"
+        });
+        std::fs::write(&transcript, format!("{rec}\n")).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        let title = emit.sessions[0].title.as_deref().unwrap();
+        assert!(!title.contains(&bearer_secret));
+        assert!(title.contains("[REDACTED:bearer]"));
+        assert_eq!(emit.redactions.get("bearer"), Some(&1));
+        assert!(!emit.secret_findings.is_empty());
     }
 }

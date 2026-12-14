@@ -902,23 +902,32 @@ fn run_command_with_timeout(
     timeout_secs: u64,
     label: &str,
 ) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut s) = stdout_pipe {
             let _ = s.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut s) = stderr_pipe {
             let _ = s.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let limit = Duration::from_secs(timeout_secs.max(1));
@@ -927,10 +936,23 @@ fn run_command_with_timeout(
         match child.try_wait()? {
             Some(status) => break status,
             None if start.elapsed() >= limit => {
+                #[cfg(unix)]
+                {
+                    let _ = Command::new("kill")
+                        .args(["-9", &format!("-{pid}")])
+                        .status();
+                }
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &pid.to_string()])
+                        .output();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                // Bounded drain so any orphaned descendant holding a pipe cannot wedge timeout return.
+                let _ = out_rx.recv_timeout(Duration::from_millis(250));
+                let _ = err_rx.recv_timeout(Duration::from_millis(250));
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("{label} timed out after {}s", limit.as_secs()),
@@ -940,8 +962,8 @@ fn run_command_with_timeout(
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let stdout = out_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     Ok(std::process::Output {
         status,
         stdout,
@@ -1198,9 +1220,11 @@ pub struct DuckLakeSyncReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_report: Option<SyncPullReport>,
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_scope: Option<String>,
 }
 
-/// Redact credentials (`://user:pass@`, `password=...`, bearer tokens) from a DuckLake URI or error message.
+/// Redact credentials (`://user:pass@`, quoted/unquoted `password=...`, bearer tokens) from a DuckLake URI or error message.
 #[must_use]
 pub fn redact_ducklake_uri(raw: &str) -> String {
     static RE_USER_PASS: OnceLock<Regex> = OnceLock::new();
@@ -1213,8 +1237,10 @@ pub fn redact_ducklake_uri(raw: &str) -> String {
     });
     let after_up = user_pass.replace_all(&base, "${1}<REDACTED>${3}");
     let kv_pass = RE_KV_PASS.get_or_init(|| {
-        Regex::new(r"(?i)(password|passwd|pwd|secret|token)(\s*=\s*)([^\s;']+)")
-            .expect("valid key=secret redaction regex")
+        Regex::new(
+            r#"(?i)(password|passwd|pwd|secret|token)(\s*=\s*)(?:'(?:\\.|''|[^'])*'|"(?:\\.|[^"])*"|[^\s;'&)]+)"#,
+        )
+        .expect("valid key=secret redaction regex")
     });
     kv_pass
         .replace_all(&after_up, "${1}${2}<REDACTED>")
@@ -1503,6 +1529,11 @@ pub fn sync_ducklake_push(
             file_touches_synced,
             pull_report: None,
             dry_run,
+            dry_run_scope: if dry_run {
+                Some("local_inventory".to_string())
+            } else {
+                None
+            },
         });
     }
 
@@ -1567,16 +1598,72 @@ pub fn sync_ducklake_push(
                )".to_string(),
     };
 
-    let prep_sql = format!(
-        "CREATE TEMP TABLE _push_candidates AS
-         SELECT s.session_id
+    let tx_sql = format!(
+        "BEGIN TRANSACTION;
+         CREATE TEMP TABLE _push_candidates AS
+         SELECT s.session_id, {src_id_expr} AS src_id
          FROM local_src.sessions s
-         LEFT JOIN lake.{schema}.sessions r ON r.session_id = s.session_id
-         {candidate_where};"
+         LEFT JOIN lake.{schema}.sessions r
+           ON r.session_id = s.session_id
+          AND coalesce(r.source_id, 'local') = {src_id_expr}
+         {candidate_where};
+         DELETE FROM lake.{schema}.sessions r
+         WHERE EXISTS (
+             SELECT 1 FROM _push_candidates c
+             WHERE c.session_id = r.session_id
+               AND c.src_id = coalesce(r.source_id, 'local')
+         );
+         DELETE FROM lake.{schema}.file_touches ft
+         WHERE ft.session_id IN (SELECT session_id FROM _push_candidates)
+           AND NOT EXISTS (SELECT 1 FROM lake.{schema}.sessions r WHERE r.session_id = ft.session_id);
+         DELETE FROM lake.{schema}.tool_calls tc
+         WHERE tc.session_id IN (SELECT session_id FROM _push_candidates)
+           AND NOT EXISTS (SELECT 1 FROM lake.{schema}.sessions r WHERE r.session_id = tc.session_id);
+         DELETE FROM lake.{schema}.steps st
+         WHERE st.session_id IN (SELECT session_id FROM _push_candidates)
+           AND NOT EXISTS (SELECT 1 FROM lake.{schema}.sessions r WHERE r.session_id = st.session_id);
+         INSERT INTO lake.{schema}.sessions
+         SELECT s.session_id, s.thread_id, s.agent, s.source_path, s.title, s.started_at, s.ended_at,
+                s.project, s.project_key, s.git_branch, s.model, s.parent_session_id,
+                coalesce(s.is_subagent, FALSE), coalesce(s.n_steps, 0), coalesce(s.n_tool_calls, 0),
+                s.cli_version, {pruned_expr}, {src_id_expr}, {src_kind_expr}, {ws_orig_expr}
+         FROM local_src.sessions s
+         WHERE EXISTS (
+             SELECT 1 FROM _push_candidates c
+             WHERE c.session_id = s.session_id AND c.src_id = {src_id_expr}
+         );
+         INSERT INTO lake.{schema}.steps
+         SELECT st.step_id, st.session_id, st.agent, st.seq, st.prev_step_id, st.native_id,
+                coalesce(st.replay, FALSE), st.role, st.kind, st.ts, coalesce(st.text_len, 0), st.text,
+                {step_extra}
+         FROM local_src.steps st
+         WHERE st.session_id IN (SELECT session_id FROM _push_candidates)
+           AND st.step_id NOT IN (SELECT step_id FROM lake.{schema}.steps);
+         INSERT INTO lake.{schema}.tool_calls
+         SELECT tc.call_id, tc.native_call_id, tc.step_id, tc.session_id, tc.agent,
+                tc.tool_class, tc.raw_tool, tc.ts, tc.ok, coalesce(tc.nested, FALSE),
+                tc.arg_digest, tc.arg_preview
+         FROM local_src.tool_calls tc
+         WHERE tc.session_id IN (SELECT session_id FROM _push_candidates)
+           AND tc.call_id NOT IN (SELECT call_id FROM lake.{schema}.tool_calls);
+         INSERT INTO lake.{schema}.file_touches
+         SELECT ft.call_id, ft.step_id, ft.session_id, ft.agent, ft.path, ft.path_key,
+                ft.op, ft.collection_method, ft.fidelity, ft.ts
+         FROM local_src.file_touches ft
+         WHERE ft.session_id IN (SELECT session_id FROM _push_candidates)
+           AND NOT EXISTS (
+               SELECT 1 FROM lake.{schema}.file_touches ex
+               WHERE ex.session_id = ft.session_id
+                 AND coalesce(ex.call_id, '') = coalesce(ft.call_id, '')
+                 AND coalesce(ex.step_id, '') = coalesce(ft.step_id, '')
+                 AND ex.path_key = ft.path_key
+                 AND ex.op = ft.op
+           );
+         COMMIT;"
     );
-    con.execute_batch(&prep_sql).map_err(|e| {
+    con.execute_batch(&tx_sql).map_err(|e| {
         anyhow::anyhow!(
-            "computing DuckLake push candidates: {}",
+            "pushing to DuckLake catalog: {}",
             redact_ducklake_uri(&e.to_string())
         )
     })?;
@@ -1599,47 +1686,6 @@ pub fn sync_ducklake_push(
     let pushed_calls = cand_count("tool_calls")?;
     let pushed_touches = cand_count("file_touches")?;
 
-    if pushed_sessions > 0 {
-        let merge_sql = format!(
-            "BEGIN TRANSACTION;
-             DELETE FROM lake.{schema}.file_touches WHERE session_id IN (SELECT session_id FROM _push_candidates);
-             DELETE FROM lake.{schema}.tool_calls WHERE session_id IN (SELECT session_id FROM _push_candidates);
-             DELETE FROM lake.{schema}.steps WHERE session_id IN (SELECT session_id FROM _push_candidates);
-             DELETE FROM lake.{schema}.sessions WHERE session_id IN (SELECT session_id FROM _push_candidates);
-             INSERT INTO lake.{schema}.sessions
-             SELECT s.session_id, s.thread_id, s.agent, s.source_path, s.title, s.started_at, s.ended_at,
-                    s.project, s.project_key, s.git_branch, s.model, s.parent_session_id,
-                    coalesce(s.is_subagent, FALSE), coalesce(s.n_steps, 0), coalesce(s.n_tool_calls, 0),
-                    s.cli_version, {pruned_expr}, {src_id_expr}, {src_kind_expr}, {ws_orig_expr}
-             FROM local_src.sessions s
-             WHERE s.session_id IN (SELECT session_id FROM _push_candidates);
-             INSERT INTO lake.{schema}.steps
-             SELECT st.step_id, st.session_id, st.agent, st.seq, st.prev_step_id, st.native_id,
-                    coalesce(st.replay, FALSE), st.role, st.kind, st.ts, coalesce(st.text_len, 0), st.text,
-                    {step_extra}
-             FROM local_src.steps st
-             WHERE st.session_id IN (SELECT session_id FROM _push_candidates);
-             INSERT INTO lake.{schema}.tool_calls
-             SELECT tc.call_id, tc.native_call_id, tc.step_id, tc.session_id, tc.agent,
-                    tc.tool_class, tc.raw_tool, tc.ts, tc.ok, coalesce(tc.nested, FALSE),
-                    tc.arg_digest, tc.arg_preview
-             FROM local_src.tool_calls tc
-             WHERE tc.session_id IN (SELECT session_id FROM _push_candidates);
-             INSERT INTO lake.{schema}.file_touches
-             SELECT ft.call_id, ft.step_id, ft.session_id, ft.agent, ft.path, ft.path_key,
-                    ft.op, ft.collection_method, ft.fidelity, ft.ts
-             FROM local_src.file_touches ft
-             WHERE ft.session_id IN (SELECT session_id FROM _push_candidates);
-             COMMIT;"
-        );
-        con.execute_batch(&merge_sql).map_err(|e| {
-            anyhow::anyhow!(
-                "pushing to DuckLake catalog: {}",
-                redact_ducklake_uri(&e.to_string())
-            )
-        })?;
-    }
-
     Ok(DuckLakeSyncReport {
         direction: DuckLakeSyncDirection::Push.as_str().to_string(),
         catalog_uri_redacted,
@@ -1652,6 +1698,7 @@ pub fn sync_ducklake_push(
         file_touches_synced: pushed_touches,
         pull_report: None,
         dry_run: false,
+        dry_run_scope: None,
     })
 }
 
@@ -1686,6 +1733,7 @@ pub fn sync_ducklake_pull(
             file_touches_synced: 0,
             pull_report: None,
             dry_run: true,
+            dry_run_scope: Some("offline_skipped".to_string()),
         });
     }
 
@@ -1739,6 +1787,7 @@ pub fn sync_ducklake_pull(
         file_touches_synced,
         pull_report: Some(report),
         dry_run: false,
+        dry_run_scope: None,
     })
 }
 

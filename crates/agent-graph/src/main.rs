@@ -453,7 +453,9 @@ struct DucklakeSyncArgs {
     /// Sync direction: `push` (local -> DuckLake) or `pull` (DuckLake -> local).
     #[arg(long)]
     direction: String,
-    /// DuckLake catalog URI (overrides `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` and `machines.json`).
+    /// DuckLake catalog URI (overrides `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` and `machines.json`;
+    /// prefer `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` or `machines.json` when the URI contains credentials
+    /// so secrets are not recorded in shell history or process listings).
     #[arg(long)]
     catalog: Option<String>,
     /// Shared DuckLake Parquet/blob data path (overrides `AGENT_GRAPH_DUCKLAKE_DATA_PATH` and `machines.json`).
@@ -2540,7 +2542,12 @@ fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
 
     let staging = tempfile::tempdir()?;
     let (remote_db, transport_used) = match (&args.from_db, &args.remote) {
-        (Some(p), None) => (p.clone(), Some("from-db".to_string())),
+        (Some(p), None) => {
+            if transport != SyncPullTransport::Auto {
+                bail!("--transport applies only to --remote; omit it when using --from-db");
+            }
+            (p.clone(), Some("from-db".to_string()))
+        }
         (None, Some(remote_id)) => {
             let spec = cfg
                 .remotes
@@ -2608,10 +2615,22 @@ fn run_ducklake_sync(args: DucklakeSyncArgs) -> anyhow::Result<ExitCode> {
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.dry_run && direction == DuckLakeSyncDirection::Pull {
+        println!(
+            "DRY-RUN ducklake pull schema='{}' (counts unavailable offline; omit --dry-run to query catalog)",
+            report.schema
+        );
+    } else if report.dry_run {
+        println!(
+            "DRY-RUN ducklake push schema='{}' local_sessions={} local_steps={} local_touches={} (catalog diff skipped offline)",
+            report.schema,
+            report.sessions_synced,
+            report.steps_synced,
+            report.file_touches_synced
+        );
     } else {
         println!(
-            "{} ducklake {} schema='{}' sessions={} steps={} touches={}",
-            if report.dry_run { "DRY-RUN" } else { "SYNCED" },
+            "SYNCED ducklake {} schema='{}' sessions={} steps={} touches={}",
             report.direction,
             report.schema,
             report.sessions_synced,

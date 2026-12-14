@@ -642,6 +642,31 @@ fn sync_pull_local_copy_and_ducklake_sync_dry_run_cli() {
     assert_eq!(pull_json["sessions_added"], serde_json::json!(1));
     assert_eq!(pull_json["transport"], serde_json::json!("local-copy"));
 
+    let local_db = local_out.join("agentgraph.duckdb");
+    assert_eq!(read_counts(&local_db).unwrap().sessions, 1);
+    let pulled_sess = LocalDuckDbStore::new(local_db)
+        .get_session("remote-cli-1")
+        .unwrap()
+        .expect("remote-cli-1 persisted into local DuckDB");
+    assert_eq!(pulled_sess.source_id.as_deref(), Some("remote-win"));
+
+    let bad_from_db = Command::new(bin)
+        .args([
+            "sync-pull",
+            "--from-db",
+            &remote_out.join("agentgraph.duckdb").display().to_string(),
+            "--source-id",
+            "remote-win",
+            "--transport",
+            "rsync",
+            "--out",
+            &local_out.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_from_db.status.success());
+    assert!(String::from_utf8_lossy(&bad_from_db.stderr).contains("--transport applies only to --remote"));
+
     let dl_out = Command::new(bin)
         .args([
             "ducklake-sync",

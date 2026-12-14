@@ -1212,7 +1212,8 @@ fn test_pull_remote_db_rejects_unsafe_inputs() {
         remote_out_dir: tmp.path().to_string_lossy().into_owned(),
         remote_bin: None,
     };
-    assert!(pull_remote_db(&bad_source, tmp.path(), 5, SyncPullTransport::Auto).is_err());
+    let err = pull_remote_db(&bad_source, tmp.path(), 5, SyncPullTransport::Auto).unwrap_err();
+    assert!(err.to_string().contains("invalid source_id"));
 
     let bad_ssh = RemoteMachineSpec {
         source_id: "node-1".to_string(),
@@ -1220,7 +1221,8 @@ fn test_pull_remote_db_rejects_unsafe_inputs() {
         remote_out_dir: "/tmp/out".to_string(),
         remote_bin: None,
     };
-    assert!(pull_remote_db(&bad_ssh, tmp.path(), 5, SyncPullTransport::Scp).is_err());
+    let err = pull_remote_db(&bad_ssh, tmp.path(), 5, SyncPullTransport::Scp).unwrap_err();
+    assert!(err.to_string().contains("invalid ssh_target"));
 
     let bad_dir = RemoteMachineSpec {
         source_id: "node-1".to_string(),
@@ -1228,7 +1230,8 @@ fn test_pull_remote_db_rejects_unsafe_inputs() {
         remote_out_dir: "/tmp/out;id".to_string(),
         remote_bin: None,
     };
-    assert!(pull_remote_db(&bad_dir, tmp.path(), 5, SyncPullTransport::Scp).is_err());
+    let err = pull_remote_db(&bad_dir, tmp.path(), 5, SyncPullTransport::Scp).unwrap_err();
+    assert!(err.to_string().contains("invalid remote_out_dir for SSH transport"));
 }
 
 #[test]
@@ -1240,6 +1243,21 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
     assert!(!redacted.contains("inline_pw_val"));
     assert!(redacted.contains("REDACTED"));
     assert!(redacted.contains("password=<REDACTED>"));
+
+    let libpq_single = redact_ducklake_uri(
+        "ducklake:postgres:host=db.example.invalid dbname=lake user=svc password='short secret' sslmode=require",
+    );
+    assert!(!libpq_single.contains("short secret"));
+    assert!(libpq_single.contains("password=<REDACTED>"));
+    assert!(libpq_single.contains("sslmode=require"));
+
+    let libpq_double = redact_ducklake_uri(
+        r#"ducklake:postgres:host=db.example.invalid user=svc password="dbl \"secret\" tail" sslmode=require"#,
+    );
+    assert!(!libpq_double.contains("secret"));
+    assert!(!libpq_double.contains("tail"));
+    assert!(libpq_double.contains("password=<REDACTED>"));
+    assert!(libpq_double.contains("sslmode=require"));
 
     let prov = ProvenanceConfig {
         local_source_id: Some("node-a".to_string()),
@@ -1328,6 +1346,7 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
     assert_eq!(push_rep.direction, "push");
     assert_eq!(push_rep.sessions_synced, 1);
     assert_eq!(push_rep.steps_synced, 1);
+    assert_eq!(push_rep.dry_run_scope.as_deref(), Some("local_inventory"));
     assert!(!push_rep.catalog_uri_redacted.contains("secret99"));
     assert_eq!(push_rep.schema, "team_lake");
 
@@ -1335,6 +1354,7 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
     let pull_rep = sync_ducklake_pull(&local_db, &resolved, &prov, None, true).unwrap();
     assert!(pull_rep.dry_run);
     assert_eq!(pull_rep.direction, "pull");
+    assert_eq!(pull_rep.dry_run_scope.as_deref(), Some("offline_skipped"));
     assert!(!pull_rep.catalog_uri_redacted.contains("secret99"));
 
     // Read-only DuckLake config rejects push; invalid schema identifier is rejected.
@@ -1342,11 +1362,13 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
         read_only: true,
         ..resolved.clone()
     };
-    assert!(sync_ducklake_push(&local_db, &ro_cfg, None, true).is_err());
+    let ro_err = sync_ducklake_push(&local_db, &ro_cfg, None, true).unwrap_err();
+    assert!(ro_err.to_string().contains("read_only"));
 
     let bad_schema = DuckLakeConfig {
         schema: Some("main; DROP TABLE sessions".to_string()),
         ..resolved
     };
-    assert!(sync_ducklake_pull(&local_db, &bad_schema, &prov, None, true).is_err());
+    let schema_err = sync_ducklake_pull(&local_db, &bad_schema, &prov, None, true).unwrap_err();
+    assert!(schema_err.to_string().contains("invalid ducklake SQL schema identifier"));
 }
