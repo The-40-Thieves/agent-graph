@@ -138,6 +138,30 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .badge.ok { border-color: var(--ok); color: var(--ok); }
 .badge.warn { border-color: var(--warn); color: var(--warn); }
 .badge.err { border-color: var(--err); color: var(--err); }
+.badge.muted { color: var(--muted); }
+
+.blame-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.blame-table td { vertical-align: middle; }
+.blame-line-num {
+  width: 52px;
+  text-align: right;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  user-select: none;
+}
+.blame-code {
+  margin: 0;
+  padding: 2px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: transparent;
+}
+.blame-agent { background: light-dark(oklch(0.96 0.025 150), oklch(0.22 0.03 150)); }
+.blame-human { background: transparent; }
+.blame-unknown { background: light-dark(oklch(0.97 0.025 75), oklch(0.23 0.025 75)); }
+.lesson-body { margin: 0; font-size: 0.88rem; white-space: pre-wrap; word-break: break-word; }
 
 .notice {
   margin: 8px 0 0;

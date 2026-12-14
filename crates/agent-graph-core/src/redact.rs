@@ -285,6 +285,106 @@ pub fn redact_text_for_mode(text: &str, mode: RedactionMode) -> String {
     }
 }
 
+/// Apply `mode` across an ordered slice of source lines while preserving 1-to-1 line
+/// alignment, ensuring multiline secret blocks (such as PEM private keys) are redacted even
+/// across line boundaries.
+#[must_use]
+pub fn redact_lines_for_mode(lines: &[String], mode: RedactionMode) -> Vec<String> {
+    if mode == RedactionMode::Off || lines.is_empty() {
+        return lines.to_vec();
+    }
+
+    let mut joined = String::new();
+    let mut line_spans: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+        }
+        let start = joined.len();
+        joined.push_str(line);
+        let end = joined.len();
+        line_spans.push((start, end));
+    }
+
+    // Collect any secret match that spans multiple lines (contains '\n').
+    let mut multiline_masks: Vec<(usize, usize, String)> = Vec::new();
+    for rule in secret_rules() {
+        for caps in rule.regex.captures_iter(&joined) {
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            if !whole.as_str().contains('\n') {
+                continue;
+            }
+            if rule.assigned
+                && let Some(val) = caps.get(2)
+            {
+                multiline_masks.push((
+                    val.start(),
+                    val.end(),
+                    format!("[REDACTED:{}]", rule.kind),
+                ));
+            } else {
+                multiline_masks.push((
+                    whole.start(),
+                    whole.end(),
+                    format!("[REDACTED:{}]", rule.kind),
+                ));
+            }
+        }
+    }
+    multiline_masks.sort_by_key(|(s, e, _)| (*s, *e));
+
+    let mut out = Vec::with_capacity(lines.len());
+    let mut mask_idx = 0usize;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let (ls, le) = line_spans[idx];
+        while mask_idx < multiline_masks.len() && multiline_masks[mask_idx].1 <= ls {
+            mask_idx += 1;
+        }
+        let mut masked = String::new();
+        let mut cursor = ls;
+        let mut touched = false;
+        for &(ms, me, ref marker) in &multiline_masks[mask_idx..] {
+            if ms > le || (ms == le && ls < le) {
+                break;
+            }
+            if me <= ls || ms >= le {
+                // Check for empty intermediate lines strictly inside a multiline secret span.
+                if ls == le && ms < ls && ls < me {
+                    masked = marker.clone();
+                    touched = true;
+                    break;
+                }
+                continue;
+            }
+            let ov_start = ms.max(ls);
+            let ov_end = me.min(le);
+            if ov_end < cursor {
+                continue;
+            }
+            if ov_start > cursor {
+                masked.push_str(&joined[cursor..ov_start]);
+            }
+            if ov_end >= cursor {
+                masked.push_str(marker);
+                cursor = ov_end;
+                touched = true;
+            }
+        }
+        let combined = if touched {
+            if cursor < le && ls < le {
+                masked.push_str(&joined[cursor..le]);
+            }
+            masked
+        } else {
+            raw_line.clone()
+        };
+        out.push(redact_text_for_mode(&combined, RedactionMode::Full));
+    }
+    out
+}
+
 /// Enforce `mode` across every persisted text field in `emit` (`sessions.title`, `steps.text`,
 /// `tool_calls.arg_preview`). When `mode == RedactionMode::Off`, existing fields are untouched,
 /// while secret detections are still collected into `emit.secret_findings` for auditing.

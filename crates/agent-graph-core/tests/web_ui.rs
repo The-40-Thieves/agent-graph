@@ -1,12 +1,23 @@
 use agent_graph_core::adapters::AGENT_CLAUDE;
-use agent_graph_core::git_anchor::{AnchorConfig, anchor_repo_commits};
+use agent_graph_core::git_anchor::{
+    AnchorConfig, AttributedLineRange, GIT_NOTES_REF, GitNotePayload, GitNoteSessionEntry,
+    anchor_repo_commits,
+};
+use agent_graph_core::git_hooks::{
+    NoteSignatureStatus, inspect_commit_note_signature, sign_git_note_payload,
+};
+use agent_graph_core::host::Ed25519Signer;
+use agent_graph_core::inventory::{
+    LessonLifecycleState, LessonSourceKind, PlurCandidate, SkillsScanConfig, set_lesson_state,
+};
 use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow};
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::redact::RedactionMode;
 use agent_graph_core::session_ops::{AddBookmarkRequest, add_bookmark, update_session_annotation};
 use agent_graph_core::store::{IncrementalStreamLoader, load_full};
 use agent_graph_core::web_ui::{
-    WebUiConfig, build_web_ui_router, parse_and_validate_bind_ip, prepare_web_ui,
+    SkillsApiParams, UiState, WebUiConfig, build_web_ui_router, parse_and_validate_bind_ip,
+    prepare_web_ui, query_skills_ui_with_config,
 };
 use chrono::DateTime;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1153,6 +1164,548 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     assert_eq!(gen_snap["reset"].as_bool(), Some(true));
     assert_ne!(gen_snap["db_generation"].as_str(), Some(db_gen.as_str()));
     assert_eq!(gen_snap["items"].as_array().unwrap().len(), 5);
+
+    handle.abort();
+}
+
+fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
+    let tmp = tempdir().unwrap();
+    let root = canonical_temp_root(&tmp);
+    let out_dir = root.join("out");
+    let repo_dir = root.join("repo");
+    let outside_dir = root.join("outside_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), "top secret\n").unwrap();
+
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "dev@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Dev"]);
+    git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+
+    let target = repo_dir.join("src/widget.rs");
+    std::fs::write(&target, "pub fn init() {}\n").unwrap();
+    git(&repo_dir, &["add", "src/widget.rs"]);
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["commit", "-m", "base", "--date", "2026-12-01T10:00:00Z"])
+        .env("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
+        .status()
+        .unwrap();
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let secret = dyn_bearer("blm");
+    let sess_ts = DateTime::parse_from_rfc3339("2026-12-08T10:00:00Z")
+        .unwrap()
+        .naive_utc();
+    let added_line = format!("pub fn render_widget() -> &'static str {{ \"{secret}\" }}");
+    std::fs::write(&target, format!("pub fn init() {{}}\n{added_line}\n")).unwrap();
+    git(&repo_dir, &["add", "src/widget.rs"]);
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["commit", "-m", "feat: add signed widget", "--date", "2026-12-08T10:02:00Z"])
+        .env("GIT_COMMITTER_DATE", "2026-12-08T10:02:00Z")
+        .status()
+        .unwrap();
+
+    let head_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let repo_norm = normalize_path(Some(&repo_dir.display().to_string())).unwrap();
+    let file_norm = normalize_path(Some(&target.display().to_string())).unwrap();
+
+    let st1_text = "cargo build failed cleanly check".to_string();
+    let st2_text = "Fixed by invoking /missing-test-skill and adding signed widget cleanly.".to_string();
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "ui-views-sess".to_string(),
+            thread_id: None,
+            agent: AGENT_CLAUDE.to_string(),
+            source_path: "/tmp/views.jsonl".to_string(),
+            title: Some("Views Integration Run".to_string()),
+            started_at: Some(sess_ts),
+            ended_at: Some(sess_ts),
+            project: Some(repo_norm.clone()),
+            project_key: Some(path_key(&repo_norm)),
+            git_branch: Some("main".to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 2,
+            n_tool_calls: 2,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("local".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: None,
+        }],
+        steps: vec![
+            StepRow {
+                step_id: "st-v1".to_string(),
+                session_id: "ui-views-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 0,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "tool".to_string(),
+                kind: "tool_result".to_string(),
+                ts: Some(sess_ts),
+                text_len: st1_text.chars().count() as i64,
+                text: Some(st1_text),
+                usage: None,
+            },
+            StepRow {
+                step_id: "st-v2".to_string(),
+                session_id: "ui-views-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                seq: 1,
+                prev_step_id: Some("st-v1".to_string()),
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                ts: Some(sess_ts),
+                text_len: st2_text.chars().count() as i64,
+                text: Some(st2_text),
+                usage: None,
+            },
+        ],
+        tool_calls: vec![
+            ToolCallRow {
+                call_id: "tc-v-fail".to_string(),
+                native_call_id: None,
+                step_id: "st-v1".to_string(),
+                session_id: "ui-views-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                tool_class: "shell".to_string(),
+                raw_tool: "Bash".to_string(),
+                ts: Some(sess_ts),
+                ok: Some(false),
+                nested: false,
+                arg_digest: None,
+                arg_preview: Some("cargo test".to_string()),
+            },
+            ToolCallRow {
+                call_id: "tc-v-skill".to_string(),
+                native_call_id: None,
+                step_id: "st-v2".to_string(),
+                session_id: "ui-views-sess".to_string(),
+                agent: AGENT_CLAUDE.to_string(),
+                tool_class: "read".to_string(),
+                raw_tool: "Skill".to_string(),
+                ts: Some(sess_ts),
+                ok: Some(true),
+                nested: false,
+                arg_digest: None,
+                arg_preview: Some(serde_json::json!({ "skill": "missing-test-skill" }).to_string()),
+            },
+        ],
+        file_touches: vec![FileTouchRow {
+            call_id: Some("tc-v-skill".to_string()),
+            step_id: Some("st-v2".to_string()),
+            session_id: "ui-views-sess".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            path: file_norm.clone(),
+            path_key: path_key(&file_norm),
+            op: "edit".to_string(),
+            collection_method: "tool_arg".to_string(),
+            fidelity: "observed".to_string(),
+            ts: Some(sess_ts),
+        }],
+        ..Default::default()
+    };
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+    anchor_repo_commits(
+        &db_path,
+        &AnchorConfig {
+            repos: vec![repo_dir.clone()],
+            limit_commits: 20,
+            write_notes: false,
+        },
+    )
+    .unwrap();
+
+    // Attach an Ed25519-signed git note on HEAD for line 2.
+    let signer = Ed25519Signer::from_seed_bytes("ui-key-1", [9u8; 32]);
+    let pubkey = signer.public_key_b64();
+    let mut note = GitNotePayload {
+        schema: "agent-graph.commit-link.v2".to_string(),
+        commit_sha: head_sha.clone(),
+        sessions: vec![GitNoteSessionEntry {
+            session_id: "ui-views-sess".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            confidence: 0.98,
+            agent_lines: 1,
+            human_lines: 0,
+            status: "landed".to_string(),
+            model: Some("claude-sonnet-4-5".to_string()),
+            prompt_preview: Some(format!("Signed edit prompt {secret}")),
+        }],
+        line_ranges: vec![AttributedLineRange {
+            path: "src/widget.rs".to_string(),
+            start_line: 2,
+            end_line: 2,
+            author_kind: "agent".to_string(),
+            session_id: Some("ui-views-sess".to_string()),
+            agent: Some(AGENT_CLAUDE.to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
+        }],
+        rewrite_from: Vec::new(),
+        attestation: None,
+    };
+    sign_git_note_payload(&mut note, &signer).unwrap();
+    let note_path = root.join("signed_note.json");
+    std::fs::write(&note_path, serde_json::to_string_pretty(&note).unwrap()).unwrap();
+    git(
+        &repo_dir,
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-F",
+            &note_path.display().to_string(),
+            &head_sha,
+        ],
+    );
+
+    // Seed a verified lesson containing a dynamic secret to verify UI redaction.
+    set_lesson_state(
+        &out_dir,
+        "lesson-ui-verified-1",
+        LessonLifecycleState::Verified,
+        Some("Always verify signatures"),
+        Some("test"),
+        Some(&PlurCandidate {
+            candidate_id: "lesson-ui-verified-1".to_string(),
+            plane: "experiential".to_string(),
+            status: "verified".to_string(),
+            source_kind: LessonSourceKind::SessionRecovery,
+            title: "Verify Ed25519 UI Notes".to_string(),
+            lesson: format!("Keep provenance verified and strip {secret}"),
+            project: Some(repo_norm),
+            agent: Some(AGENT_CLAUDE.to_string()),
+            session_id: Some("ui-views-sess".to_string()),
+            commit_sha: None,
+            ticket_id: None,
+            files: vec!["src/widget.rs".to_string()],
+            ts: None,
+            lifecycle_state: LessonLifecycleState::Verified,
+            state_note: None,
+            state_updated_at: None,
+        }),
+    )
+    .unwrap();
+
+    let (addr, listener, app) = prepare_web_ui(WebUiConfig {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        redaction: RedactionMode::Full,
+        auth_token: None,
+    })
+    .await
+    .unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. HTML includes new view tabs & CSP header
+    let (st_idx, hdr_idx, body_idx) = http_get(addr, "/").await;
+    assert!(st_idx.contains("200 OK"), "{st_idx}");
+    assert!(hdr_idx.to_ascii_lowercase().contains("content-security-policy:"));
+    assert!(body_idx.contains("Git Blame"));
+    assert!(body_idx.contains("Lessons"));
+    assert!(body_idx.contains("Skills"));
+
+    // 2a. Without a configured trust key, validly signed notes report "untrusted_key".
+    let (st_det_untr, _, body_det_untr) = http_get(addr, "/api/sessions/ui-views-sess").await;
+    assert!(st_det_untr.contains("200 OK"), "{st_det_untr}");
+    let det_untr_json: serde_json::Value = serde_json::from_str(&body_det_untr).unwrap();
+    assert_eq!(det_untr_json["commits"][0]["signature_status"], "untrusted_key");
+
+    let (st_fh_untr, _, body_fh_untr) = http_get(addr, "/api/file-history?path=src/widget.rs").await;
+    assert!(st_fh_untr.contains("200 OK"), "{st_fh_untr}");
+    let fh_untr_json: serde_json::Value = serde_json::from_str(&body_fh_untr).unwrap();
+    assert_eq!(fh_untr_json["touches"][0]["commit_signature_status"], "untrusted_key");
+
+    let (st_blm_nokey, _, body_blm_nokey) = http_get(addr, "/api/blame?path=src/widget.rs").await;
+    assert!(st_blm_nokey.contains("200 OK"), "{st_blm_nokey}");
+    let blm_nokey_json: serde_json::Value = serde_json::from_str(&body_blm_nokey).unwrap();
+    assert_eq!(blm_nokey_json["untrusted_lines"], 1);
+    assert_eq!(blm_nokey_json["verified_lines"], 0);
+
+    // 2b. Once the local signing public key is present in out_dir, endpoints report "verified".
+    std::fs::write(
+        out_dir.join("signing-key.json"),
+        serde_json::json!({
+            "schema": "agent-graph.signing-key.v1",
+            "key_id": "ui-key-1",
+            "seed_b64": "",
+            "public_key_b64": pubkey,
+            "created_at": "2026-12-08T10:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (st_det, _, body_det) = http_get(addr, "/api/sessions/ui-views-sess").await;
+    assert!(st_det.contains("200 OK"), "{st_det}");
+    let det_json: serde_json::Value = serde_json::from_str(&body_det).unwrap();
+    assert_eq!(det_json["commits"][0]["signature_status"], "verified");
+
+    let (st_fh, _, body_fh) = http_get(addr, "/api/file-history?path=src/widget.rs").await;
+    assert!(st_fh.contains("200 OK"), "{st_fh}");
+    let fh_json: serde_json::Value = serde_json::from_str(&body_fh).unwrap();
+    assert_eq!(fh_json["touches"][0]["commit_signature_status"], "verified");
+
+    let (st_blm_local, _, body_blm_local) = http_get(addr, "/api/blame?path=src/widget.rs").await;
+    assert!(st_blm_local.contains("200 OK"), "{st_blm_local}");
+    let blm_local_json: serde_json::Value = serde_json::from_str(&body_blm_local).unwrap();
+    assert_eq!(blm_local_json["verified_lines"], 1);
+
+    // 3. GET /api/lessons + invalid state + read-only POST rejection
+    let (st_lsn, _, body_lsn) = http_get(addr, "/api/lessons?state=verified").await;
+    assert!(st_lsn.contains("200 OK"), "{st_lsn}: {body_lsn}");
+    assert!(!body_lsn.contains(&secret), "secret leaked in lessons: {body_lsn}");
+    assert!(body_lsn.contains("lesson-ui-verified-1"));
+    let (st_lsn_bad, _, _) = http_get(addr, "/api/lessons?state=bogus").await;
+    assert!(st_lsn_bad.contains("400 Bad Request"), "{st_lsn_bad}");
+
+    let mut post_stream = TcpStream::connect(addr).await.unwrap();
+    post_stream
+        .write_all(format!("POST /api/lessons HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut post_buf = Vec::new();
+    post_stream.read_to_end(&mut post_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&post_buf).starts_with("HTTP/1.1 405"));
+
+    // 4. GET /api/skills + invalid filter + direct pinned/redacted config test
+    let (st_sk, _, body_sk) = http_get(addr, "/api/skills?filter=missing").await;
+    assert!(st_sk.contains("200 OK"), "{st_sk}: {body_sk}");
+    assert!(body_sk.contains("missing-test-skill"));
+    let (st_sk_bad, _, _) = http_get(addr, "/api/skills?filter=bogus").await;
+    assert!(st_sk_bad.contains("400 Bad Request"), "{st_sk_bad}");
+
+    let skills_root = root.join("custom_skills");
+    std::fs::create_dir_all(skills_root.join("pin-skill")).unwrap();
+    std::fs::write(
+        skills_root.join("pin-skill/SKILL.md"),
+        format!("---\nname: pin-skill\ndescription: Pin check {secret}\nmodel: claude-opus-4-5\n---\n"),
+    )
+    .unwrap();
+    let custom_ui = UiState {
+        db_path: db_path.clone(),
+        out_dir: out_dir.clone(),
+        redaction: RedactionMode::Full,
+        auth_token: None,
+    };
+    let custom_sk = query_skills_ui_with_config(
+        &custom_ui,
+        SkillsApiParams {
+            filter: Some("pinned".to_string()),
+            ..Default::default()
+        },
+        &SkillsScanConfig {
+            roots: vec![(AGENT_CLAUDE.to_string(), skills_root)],
+            installed_plugins_json: None,
+            gemini_plugins_dir: None,
+            project_roots: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(custom_sk.installed_skills.len(), 1);
+    assert_eq!(custom_sk.model_pinned_skills.len(), 1);
+    assert_eq!(custom_sk.installed_skills[0].pinned_model.as_deref(), Some("claude-opus-4-5"));
+    assert!(
+        !custom_sk.installed_skills[0]
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains(&secret)
+    );
+
+    // 5. GET /api/blame with trusted pubkey vs wrong pubkey, secret redaction, and security guards
+    let (st_blm, _, body_blm) = http_get(
+        addr,
+        &format!("/api/blame?path=src/widget.rs&pubkey={}", pct_encode(&pubkey)),
+    )
+    .await;
+    assert!(st_blm.contains("200 OK"), "{st_blm}: {body_blm}");
+    assert!(!body_blm.contains(&secret), "secret leaked in blame: {body_blm}");
+    let blm_json: serde_json::Value = serde_json::from_str(&body_blm).unwrap();
+    assert_eq!(blm_json["agent_lines"], 1);
+    assert_eq!(blm_json["human_lines"], 1);
+    assert_eq!(blm_json["verified_lines"], 1);
+    assert_eq!(blm_json["lines"][1]["session_id"], "ui-views-sess");
+
+    let (st_blm_untr, _, body_blm_untr) = http_get(
+        addr,
+        "/api/blame?path=src/widget.rs&pubkey=wrongkeybase64",
+    )
+    .await;
+    assert!(st_blm_untr.contains("200 OK"), "{st_blm_untr}");
+    let untr_json: serde_json::Value = serde_json::from_str(&body_blm_untr).unwrap();
+    assert_eq!(untr_json["untrusted_lines"], 1);
+
+    let (st_trav, _, _) = http_get(addr, "/api/blame?path=../outside_dir/secret.txt").await;
+    assert!(st_trav.contains("400 Bad Request"), "{st_trav}");
+    let outside_abs = pct_encode(&outside_dir.join("secret.txt").display().to_string());
+    let (st_out, _, _) = http_get(addr, &format!("/api/blame?path={outside_abs}")).await;
+    assert!(st_out.contains("403 Forbidden"), "{st_out}");
+    let (st_range, _, _) =
+        http_get(addr, "/api/blame?path=src/widget.rs&start_line=5&end_line=2").await;
+    assert!(st_range.contains("400 Bad Request"), "{st_range}");
+
+    // 6. Multiline PEM redaction across partial line slices + end_line/start_line normalization + All projects git lessons
+    let pem_file = repo_dir.join("src/pem_secret.rs");
+    std::fs::write(
+        &pem_file,
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         MIIEFAKEKEYLINE2SECRETVALUE\n\
+         MIIEFAKEKEYLINE3SECRETVALUE\n\
+         -----END RSA PRIVATE KEY-----\n\
+         pub fn safe_after_key() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/pem_secret.rs"]);
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["commit", "-m", "fix: redact multiline private key in blame"])
+        .status()
+        .unwrap();
+
+    let (st_pem, _, body_pem) = http_get(
+        addr,
+        "/api/blame?path=src/pem_secret.rs&start_line=2&end_line=4",
+    )
+    .await;
+    assert!(st_pem.contains("200 OK"), "{st_pem}: {body_pem}");
+    assert!(!body_pem.contains("MIIEFAKEKEYLINE2SECRETVALUE"), "PEM line 2 leaked");
+    assert!(!body_pem.contains("MIIEFAKEKEYLINE3SECRETVALUE"), "PEM line 3 leaked");
+    assert!(body_pem.contains("[REDACTED:private_key]"));
+    let pem_json: serde_json::Value = serde_json::from_str(&body_pem).unwrap();
+    assert_eq!(pem_json["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(pem_json["lines"][0]["line_number"], 2);
+    assert_eq!(pem_json["lines"][2]["line_number"], 4);
+
+    let (st_end_only, _, body_end_only) =
+        http_get(addr, "/api/blame?path=src/pem_secret.rs&end_line=1").await;
+    assert!(st_end_only.contains("200 OK"), "{st_end_only}");
+    let end_only_json: serde_json::Value = serde_json::from_str(&body_end_only).unwrap();
+    assert_eq!(end_only_json["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(end_only_json["lines"][0]["line_number"], 1);
+    assert!(!body_end_only.contains("BEGIN RSA PRIVATE KEY"));
+
+    let (st_start_only, _, body_start_only) =
+        http_get(addr, "/api/blame?path=src/pem_secret.rs&start_line=4").await;
+    assert!(st_start_only.contains("200 OK"), "{st_start_only}");
+    let start_only_json: serde_json::Value = serde_json::from_str(&body_start_only).unwrap();
+    assert_eq!(start_only_json["lines"].as_array().unwrap().len(), 2);
+    assert!(body_start_only.contains("safe_after_key"));
+
+    let (st_all_lsn, _, body_all_lsn) = http_get(addr, "/api/lessons").await;
+    assert!(st_all_lsn.contains("200 OK"), "{st_all_lsn}: {body_all_lsn}");
+    assert!(
+        body_all_lsn.contains("fix: redact multiline private key in blame"),
+        "expected git commit lesson in All projects lessons: {body_all_lsn}"
+    );
+
+    // 7. Nested sub-repository resolution via `repo=` parameter
+    let subpkg = repo_dir.join("subpkg");
+    std::fs::create_dir_all(subpkg.join("src")).unwrap();
+    git(&subpkg, &["init"]);
+    git(&subpkg, &["config", "user.email", "dev@example.com"]);
+    git(&subpkg, &["config", "user.name", "Dev"]);
+    git(&subpkg, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(subpkg.join("src/nested.rs"), "pub fn nested() -> u8 { 1 }\n").unwrap();
+    git(&subpkg, &["add", "src/nested.rs"]);
+    git(&subpkg, &["commit", "-m", "init subpkg"]);
+    let subpkg_enc = pct_encode(&subpkg.display().to_string());
+    let (st_sub, _, body_sub) = http_get(
+        addr,
+        &format!("/api/blame?repo={subpkg_enc}&path=src/nested.rs"),
+    )
+    .await;
+    assert!(st_sub.contains("200 OK"), "{st_sub}: {body_sub}");
+    let sub_json: serde_json::Value = serde_json::from_str(&body_sub).unwrap();
+    assert_eq!(sub_json["file"], "src/nested.rs");
+    assert_eq!(sub_json["lines"].as_array().unwrap().len(), 1);
+
+    // 8. Corrupt git notes report InvalidSignature instead of Unsigned
+    git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "add", "-f", "-m", "{not-valid-json", &base_sha],
+    );
+    assert_eq!(
+        inspect_commit_note_signature(&repo_dir, &base_sha, &[]),
+        NoteSignatureStatus::InvalidSignature
+    );
+    assert_eq!(
+        inspect_commit_note_signature(&repo_dir, &base_sha, std::slice::from_ref(&pubkey)),
+        NoteSignatureStatus::InvalidSignature
+    );
+
+    // 9. Symlink escaping indexed root must be rejected
+    #[cfg(unix)]
+    {
+        let escape_link = repo_dir.join("src/escape.txt");
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &escape_link).unwrap();
+        let escape_abs = pct_encode(&escape_link.display().to_string());
+        let (st_sym_abs, _, _) = http_get(addr, &format!("/api/blame?path={escape_abs}")).await;
+        assert!(st_sym_abs.contains("403 Forbidden"), "{st_sym_abs}");
+        let repo_enc = pct_encode(&repo_dir.display().to_string());
+        let (st_sym_repo, _, _) = http_get(
+            addr,
+            &format!("/api/blame?repo={repo_enc}&path=src/escape.txt"),
+        )
+        .await;
+        assert!(st_sym_repo.contains("403 Forbidden"), "{st_sym_repo}");
+        let (st_sym_rel, _, _) = http_get(addr, "/api/blame?path=src/escape.txt").await;
+        assert!(!st_sym_rel.contains("200 OK"), "{st_sym_rel}");
+    }
 
     handle.abort();
 }

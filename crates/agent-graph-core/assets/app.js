@@ -13,6 +13,9 @@
     readerHasMore: false,
     readerLoadingMore: false,
     readerRequestSeq: 0,
+    blameRequestSeq: 0,
+    lessonsRequestSeq: 0,
+    skillsRequestSeq: 0,
     focusSeq: null,
     findHits: [],
     findCursor: -1,
@@ -36,6 +39,13 @@
 
   function badge(text, tone) {
     return el("span", tone ? `badge ${tone}` : "badge", text);
+  }
+
+  function sigBadge(status) {
+    if (status === "verified") return badge("Ed25519 verified", "ok");
+    if (status === "invalid_signature") return badge("Ed25519 invalid", "err");
+    if (status === "untrusted_key") return badge("Ed25519 untrusted", "warn");
+    return badge("unsigned", "muted");
   }
 
   async function apiGet(url, retried) {
@@ -89,6 +99,15 @@
     if (name === "file-graph" && !$("fg-picker").childElementCount) {
       loadFilePicker();
     }
+    if (name === "blame" && !$("blame-picker").childElementCount) {
+      loadBlamePicker();
+    }
+    if (name === "lessons" && !$("lessons-kpis").childElementCount) {
+      loadLessons();
+    }
+    if (name === "skills" && !$("skills-kpis").childElementCount) {
+      loadSkills();
+    }
     if (name === "live" && !state.liveConnected && !state.liveAbort) {
       startLiveTail();
     }
@@ -118,6 +137,8 @@
       populateSelect($("f-tag"), ov.tags || [], "All tags");
       populateSelect($("a-agent"), ov.agents || [], "All agents");
       populateSelect($("a-source"), ov.sources || [], "All sources");
+      populateSelect($("l-project"), ov.projects || [], "All projects");
+      populateSelect($("sk-agent"), ov.agents || [], "All agents");
       populateSelect($("live-agent"), ov.agents || [], "All agents");
     } catch (err) {
       $("overview-pill").textContent = `Error: ${err.message}`;
@@ -396,6 +417,7 @@
         data.commits.forEach((c) => {
           const row = el("div", "chips");
           row.appendChild(badge(`${c.commit_sha.slice(0, 8)} (${c.status})`, c.status === "reverted" ? "err" : "ok"));
+          row.appendChild(sigBadge(c.signature_status));
           row.appendChild(el("span", "", `${c.subject} · agent:${c.agent_lines} human:${c.human_lines}`));
           cPanel.appendChild(row);
         });
@@ -758,6 +780,7 @@
           commits.push({
             sha: t.commit_sha,
             status: t.commit_status || "landed",
+            signature_status: t.commit_signature_status || "unsigned",
             subject: t.commit_subject || "",
             session_id: t.session_id,
           });
@@ -866,7 +889,14 @@
         tx.setAttribute("y", String(y + 19));
         tx.setAttribute("fill", "currentColor");
         tx.setAttribute("font-size", "12");
-        tx.textContent = `${c.sha.slice(0, 8)} [${c.status}] ${c.subject.slice(0, 26)}`;
+        const sigTag = c.signature_status === "verified"
+          ? "✓"
+          : c.signature_status === "invalid_signature"
+            ? "!"
+            : c.signature_status === "untrusted_key"
+              ? "?"
+              : "";
+        tx.textContent = `${c.sha.slice(0, 8)} [${c.status}${sigTag ? ` ${sigTag}` : ""}] ${c.subject.slice(0, 24)}`;
         svg.append(r, tx);
       });
 
@@ -874,7 +904,13 @@
       svgWrap.hidden = false;
 
       const tPanel = el("section", "panel table-wrap");
-      tPanel.appendChild(el("h3", "", `Touches & Linked Commits (${touches.length})`));
+      const headRow = el("div", "live-item-head");
+      headRow.appendChild(el("h3", "", `Touches & Linked Commits (${touches.length})`));
+      const blameJump = el("button", "btn-ghost", "Blame →");
+      blameJump.type = "button";
+      blameJump.addEventListener("click", () => openBlame(targetPath));
+      headRow.appendChild(blameJump);
+      tPanel.appendChild(headRow);
       const tbl = el("table");
       const th = tbl.createTHead().insertRow();
       ["When", "Agent", "Op / Fidelity", "Session", "Commit & Attribution"].forEach((col) => th.appendChild(el("th", "", col)));
@@ -895,6 +931,8 @@
         const cCell = tr.insertCell();
         if (t.commit_sha) {
           cCell.appendChild(badge(`${t.commit_sha.slice(0, 8)} (${t.commit_status})`, t.commit_status === "reverted" ? "err" : "ok"));
+          cCell.appendChild(document.createTextNode(" "));
+          cCell.appendChild(sigBadge(t.commit_signature_status));
           cCell.appendChild(document.createTextNode(` ${t.commit_subject || ""} [agent:${t.agent_lines ?? 0} human:${t.human_lines ?? 0}]`));
           if (t.diff_preview) {
             const det = el("details");
@@ -910,6 +948,282 @@
       details.appendChild(tPanel);
     } catch (err) {
       setStateBox("fg-state", `Failed loading file history: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- 4b. AI + Human Git Blame View ----------------
+
+  async function loadBlamePicker() {
+    const picker = $("blame-picker");
+    clear(picker);
+    try {
+      const data = await apiGet("/api/files?limit=12");
+      (data.files || []).forEach((f) => {
+        const btn = el("button", "btn-ghost", f.path);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          $("blame-path").value = f.path;
+          loadBlame();
+        });
+        picker.appendChild(btn);
+      });
+    } catch (_) {}
+  }
+
+  function openBlame(path) {
+    $("blame-path").value = path;
+    switchView("blame");
+    loadBlame();
+  }
+
+  async function loadBlame() {
+    const reqSeq = ++state.blameRequestSeq;
+    const targetPath = $("blame-path").value.trim();
+    const kpis = $("blame-kpis");
+    const tableWrap = $("blame-table");
+    clear(kpis);
+    clear(tableWrap);
+    if (!targetPath) {
+      setStateBox("blame-state", "Enter a file path inside an indexed repository to run AI + human git blame.", false);
+      return;
+    }
+    setStateBox("blame-state", `Running git blame on ${targetPath}…`, false);
+
+    const params = new URLSearchParams();
+    params.set("path", targetPath);
+    if ($("blame-start").value.trim()) params.set("start_line", $("blame-start").value.trim());
+    if ($("blame-end").value.trim()) params.set("end_line", $("blame-end").value.trim());
+    if ($("blame-pubkey").value.trim()) params.set("pubkey", $("blame-pubkey").value.trim());
+
+    try {
+      const r = await apiGet(`/api/blame?${params.toString()}`);
+      if (reqSeq !== state.blameRequestSeq) return;
+      clear(kpis);
+      clear(tableWrap);
+      setStateBox("blame-state", r.truncated ? `Showing first ${r.shown_lines} of ${r.total_lines} lines (narrow Start/End line to inspect more).` : null, false);
+
+      [
+        ["Total Lines", String(r.total_lines)],
+        ["Agent Lines", String(r.agent_lines)],
+        ["Human Lines", String(r.human_lines)],
+        ["Ed25519 Verified", String(r.verified_lines)],
+        ["Unsigned Lines", String(r.unsigned_lines)],
+      ].forEach(([label, val]) => {
+        const box = el("div", "kpi");
+        box.appendChild(el("div", "muted", label));
+        box.appendChild(el("div", "val", val));
+        kpis.appendChild(box);
+      });
+
+      const lines = r.lines || [];
+      if (!lines.length) {
+        setStateBox("blame-state", "No blame lines returned for that file/range.", false);
+        return;
+      }
+
+      const panel = el("section", "panel table-wrap");
+      panel.appendChild(el("h3", "", `${r.file} (${r.repo_root})`));
+      const tbl = el("table", "blame-table");
+      const th = tbl.createTHead().insertRow();
+      ["#", "Author", "Attribution", "Signature", "Session", "Code"].forEach((col) => th.appendChild(el("th", "", col)));
+      const tb = tbl.createTBody();
+      lines.forEach((ln) => {
+        const tr = tb.insertRow();
+        tr.className = ln.author_kind === "agent"
+          ? "blame-agent"
+          : ln.author_kind === "unknown"
+            ? "blame-unknown"
+            : "blame-human";
+        tr.insertCell().className = "blame-line-num";
+        tr.cells[0].textContent = String(ln.line_number);
+        tr.insertCell().textContent = `${ln.commit_sha.slice(0, 7)} · ${ln.git_author}`;
+        const attrCell = tr.insertCell();
+        const kindLabel = ln.author_kind === "agent" && ln.agent
+          ? `${ln.agent}${ln.model ? ` (${ln.model})` : ""}`
+          : ln.author_kind;
+        attrCell.appendChild(badge(kindLabel, ln.author_kind === "agent" ? "ok" : ln.author_kind === "unknown" ? "warn" : "muted"));
+        tr.insertCell().appendChild(sigBadge(ln.signature_status));
+        const sessCell = tr.insertCell();
+        if (ln.session_id) {
+          const sBtn = el("button", "btn-ghost", ln.session_id.slice(0, 12));
+          sBtn.type = "button";
+          sBtn.addEventListener("click", () => openSession(ln.session_id));
+          sessCell.appendChild(sBtn);
+          if (ln.prompt_preview) sessCell.title = ln.prompt_preview;
+        } else {
+          sessCell.textContent = "-";
+        }
+        const codeCell = tr.insertCell();
+        codeCell.appendChild(el("pre", "blame-code", ln.text));
+      });
+      panel.appendChild(tbl);
+      tableWrap.appendChild(panel);
+    } catch (err) {
+      if (reqSeq !== state.blameRequestSeq) return;
+      setStateBox("blame-state", `Failed loading blame: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- 4c. Lessons Lifecycle View ----------------
+
+  async function loadLessons() {
+    const reqSeq = ++state.lessonsRequestSeq;
+    const kpis = $("lessons-kpis");
+    const list = $("lessons-list");
+    clear(kpis);
+    clear(list);
+    setStateBox("lessons-state", "Loading experiential lessons…", false);
+
+    const params = new URLSearchParams();
+    if ($("l-q").value.trim()) params.set("q", $("l-q").value.trim());
+    const stVal = $("l-state").value;
+    if (stVal === "all") {
+      params.set("include_deprecated", "true");
+    } else if (stVal) {
+      params.set("state", stVal);
+    }
+    if ($("l-project").value) params.set("project", $("l-project").value);
+    params.set("limit", "100");
+
+    try {
+      const data = await apiGet(`/api/lessons?${params.toString()}`);
+      if (reqSeq !== state.lessonsRequestSeq) return;
+      clear(kpis);
+      clear(list);
+      [
+        ["Total Shown", String(data.total)],
+        ["Verified", String(data.verified)],
+        ["Candidates", String(data.candidate)],
+        ["Deprecated", String(data.deprecated)],
+      ].forEach(([label, val]) => {
+        const box = el("div", "kpi");
+        box.appendChild(el("div", "muted", label));
+        box.appendChild(el("div", "val", val));
+        kpis.appendChild(box);
+      });
+
+      const items = data.candidates || [];
+      if (!items.length) {
+        setStateBox("lessons-state", "No experiential lessons matched those filters.", false);
+        return;
+      }
+      setStateBox("lessons-state", null, false);
+
+      items.forEach((c) => {
+        const card = el("article", "card");
+        card.appendChild(el("div", "card-title", c.title));
+        const badges = el("div", "badges");
+        const stTone = c.lifecycle_state === "verified" ? "ok" : c.lifecycle_state === "deprecated" ? "err" : "warn";
+        badges.appendChild(badge(c.lifecycle_state, stTone));
+        badges.appendChild(badge(c.source_kind));
+        if (c.agent) badges.appendChild(badge(c.agent));
+        if (c.project) badges.appendChild(badge(c.project));
+        card.appendChild(badges);
+        card.appendChild(el("p", "lesson-body", c.lesson));
+        if (c.state_note) card.appendChild(el("div", "muted", `Note: ${c.state_note}`));
+        if ((c.files || []).length) {
+          card.appendChild(el("div", "muted", `Files: ${c.files.slice(0, 6).join(", ")}`));
+        }
+        if (c.session_id) {
+          const sBtn = el("button", "btn-ghost", `Open session ${c.session_id.slice(0, 12)} →`);
+          sBtn.type = "button";
+          sBtn.addEventListener("click", () => openSession(c.session_id));
+          card.appendChild(sBtn);
+        }
+        list.appendChild(card);
+      });
+    } catch (err) {
+      if (reqSeq !== state.lessonsRequestSeq) return;
+      setStateBox("lessons-state", `Failed loading lessons: ${err.message}`, true);
+    }
+  }
+
+  // ---------------- 4d. Skills Inventory View ----------------
+
+  async function loadSkills() {
+    const reqSeq = ++state.skillsRequestSeq;
+    const kpis = $("skills-kpis");
+    const tables = $("skills-tables");
+    clear(kpis);
+    clear(tables);
+    setStateBox("skills-state", "Scanning installed skills & usage…", false);
+
+    const params = new URLSearchParams();
+    if ($("sk-q").value.trim()) params.set("q", $("sk-q").value.trim());
+    if ($("sk-filter").value) params.set("filter", $("sk-filter").value);
+    if ($("sk-agent").value) params.set("agent", $("sk-agent").value);
+
+    try {
+      const data = await apiGet(`/api/skills?${params.toString()}`);
+      if (reqSeq !== state.skillsRequestSeq) return;
+      clear(kpis);
+      clear(tables);
+      const sm = data.summary || {};
+      [
+        ["Installed", String(sm.total_installed ?? 0)],
+        ["Unused", String(sm.total_unused ?? 0)],
+        ["Missing Invoked", String(sm.total_missing ?? 0)],
+        ["Model-Pinned", String(sm.total_model_pinned ?? 0)],
+        ["Symlinks Collapsed", String(sm.total_symlinks_collapsed ?? 0)],
+      ].forEach(([label, val]) => {
+        const box = el("div", "kpi");
+        box.appendChild(el("div", "muted", label));
+        box.appendChild(el("div", "val", val));
+        kpis.appendChild(box);
+      });
+
+      const installed = data.installed_skills || [];
+      const missing = data.missing_skills || [];
+      if (!installed.length && !missing.length) {
+        setStateBox("skills-state", "No skills matched those filters.", false);
+        return;
+      }
+      setStateBox("skills-state", null, false);
+
+      if (installed.length) {
+        const panel = el("section", "panel table-wrap");
+        panel.appendChild(el("h3", "", `Installed Skills (${installed.length})`));
+        const tbl = el("table");
+        const th = tbl.createTHead().insertRow();
+        ["Skill", "Plugin", "Model Pin", "Calls", "Sessions", "Agents", "Last Used"].forEach((col) => th.appendChild(el("th", "", col)));
+        const tb = tbl.createTBody();
+        installed.forEach((sk) => {
+          const tr = tb.insertRow();
+          tr.insertCell().textContent = sk.name;
+          tr.insertCell().textContent = sk.plugin || "-";
+          const pinCell = tr.insertCell();
+          if (sk.pinned_model) pinCell.appendChild(badge(sk.pinned_model, "warn"));
+          else pinCell.textContent = "-";
+          tr.insertCell().textContent = String(sk.invocation_count);
+          tr.insertCell().textContent = String(sk.session_count);
+          tr.insertCell().textContent = (sk.agents_used.length ? sk.agents_used : sk.shared_agents).join(", ") || "-";
+          tr.insertCell().textContent = sk.last_used_at || "-";
+        });
+        panel.appendChild(tbl);
+        tables.appendChild(panel);
+      }
+
+      if (missing.length) {
+        const mPanel = el("section", "panel table-wrap");
+        mPanel.appendChild(el("h3", "", `Missing Skills (Invoked in transcripts, not found on disk: ${missing.length})`));
+        const tbl = el("table");
+        const th = tbl.createTHead().insertRow();
+        ["Skill", "Calls", "Sessions", "Agents", "Last Used"].forEach((col) => th.appendChild(el("th", "", col)));
+        const tb = tbl.createTBody();
+        missing.forEach((sk) => {
+          const tr = tb.insertRow();
+          tr.insertCell().appendChild(badge(sk.name, "err"));
+          tr.insertCell().textContent = String(sk.invocation_count);
+          tr.insertCell().textContent = String(sk.session_count);
+          tr.insertCell().textContent = (sk.agents_used || []).join(", ") || "-";
+          tr.insertCell().textContent = sk.last_used_at || "-";
+        });
+        mPanel.appendChild(tbl);
+        tables.appendChild(mPanel);
+      }
+    } catch (err) {
+      if (reqSeq !== state.skillsRequestSeq) return;
+      setStateBox("skills-state", `Failed loading skills inventory: ${err.message}`, true);
     }
   }
 
@@ -1128,6 +1442,18 @@
   $("btn-fg-search").addEventListener("click", () => loadFileHistoryGraph());
   $("fg-path").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") loadFileHistoryGraph();
+  });
+  $("btn-blame-run").addEventListener("click", loadBlame);
+  $("blame-path").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadBlame();
+  });
+  $("btn-load-lessons").addEventListener("click", loadLessons);
+  $("l-q").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadLessons();
+  });
+  $("btn-load-skills").addEventListener("click", loadSkills);
+  $("sk-q").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") loadSkills();
   });
   $("btn-live-toggle").addEventListener("click", () => {
     if (state.liveConnected || state.liveAbort) stopLiveTail();
