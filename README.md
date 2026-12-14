@@ -521,7 +521,7 @@ agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/
 ## Session Operations
 
 ```powershell
-agent-graph resume --session-id <ID> [--dry-run]                       # claude --resume, codex resume, grok --resume, agy --conversation
+agent-graph resume --session-id <ID> [--dry-run]                       # native CLI resume (claude, codex, grok, agy, gemini, opencode, copilot, cursor-agent, qwen, droid, hermes, muse, junie)
 agent-graph transfer --session-id <ID> --to codex --mode packet --dry-run  # structured handoff v2 Markdown + .packet.json
 agent-graph transfer --session-id <ID> --to codex --mode strict --dry-run
 agent-graph export --session-id <ID> --format html [--password <PWD>]  # redacted Markdown or self-contained HTML (+ optional AES-256-GCM)

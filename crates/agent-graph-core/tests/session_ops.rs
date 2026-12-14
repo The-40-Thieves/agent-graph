@@ -1,4 +1,8 @@
-use agent_graph_core::adapters::{AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_GROK};
+use agent_graph_core::adapters::{
+    AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP, AGENT_CODEX,
+    AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI, AGENT_GROK, AGENT_HERMES,
+    AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN,
+};
 use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use agent_graph_core::paths::path_key;
 use agent_graph_core::session_ops::{
@@ -244,6 +248,136 @@ fn resume_plans_cover_all_four_harnesses_and_reject_pruned_sessions() {
     assert_eq!(p_ag.program, "agy");
     assert_eq!(p_ag.args, vec!["--conversation", "ag-brain-99"]);
     assert!(p_ag.pruned_reason.unwrap().contains("source_pruned=true"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_resume_session(
+    session_id: &str,
+    thread_id: Option<&str>,
+    agent: &str,
+    source_path: &str,
+    project: &str,
+    ts: chrono::NaiveDateTime,
+    source_pruned: bool,
+    source_kind: Option<&str>,
+) -> SessionRow {
+    SessionRow {
+        session_id: session_id.to_string(),
+        thread_id: thread_id.map(ToString::to_string),
+        agent: agent.to_string(),
+        source_path: source_path.to_string(),
+        title: Some(format!("Session {session_id}")),
+        started_at: Some(ts),
+        ended_at: Some(ts),
+        project: Some(project.to_string()),
+        project_key: Some(path_key(project)),
+        git_branch: None,
+        model: None,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: 1,
+        n_tool_calls: 0,
+        cli_version: None,
+        source_pruned,
+        source_id: Some(source_kind.unwrap_or("local").to_string()),
+        source_kind: Some(source_kind.unwrap_or("local").to_string()),
+        workspace_original: Some(project.to_string()),
+    }
+}
+
+#[test]
+fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let live_file = tmp.path().join("live.json");
+    std::fs::write(&live_file, "{}\n").unwrap();
+    let src = live_file.display().to_string();
+    let proj = proj_dir.display().to_string();
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(9, 0, 0)
+        .unwrap();
+
+    let emit = Emit {
+        sessions: vec![
+            mk_resume_session("cl-1", None, AGENT_CLAUDE, &src, &proj, ts, false, None),
+            mk_resume_session("codex-state:cx-1", Some("cx-uuid-1"), AGENT_CODEX, &src, &proj, ts, false, None),
+            mk_resume_session("grok:gr-1", Some("gr-1"), AGENT_GROK, &src, &proj, ts, false, None),
+            mk_resume_session("ag-1", None, AGENT_ANTIGRAVITY, &src, &proj, ts, false, None),
+            mk_resume_session("gemini-cli:stem-1", Some("gem-uuid-1"), AGENT_GEMINI_CLI, &src, &proj, ts, false, None),
+            mk_resume_session("gemini-cli:rem-1", Some("gem-rem-1"), AGENT_GEMINI_CLI, &src, &proj, ts, false, Some("remote")),
+            mk_resume_session("opencode:oc-1", Some("oc-1"), AGENT_OPENCODE, &src, &proj, ts, false, None),
+            mk_resume_session("copilot:cp-1", Some("cp-1"), AGENT_COPILOT, &src, &proj, ts, false, None),
+            mk_resume_session("cursor:cur-1", None, AGENT_CURSOR, &src, &proj, ts, false, None),
+            mk_resume_session("qwen:qw-1", None, AGENT_QWEN, &src, &proj, ts, false, None),
+            mk_resume_session("droid:dr-1", Some("dr-uuid-1"), AGENT_DROID, &src, &proj, ts, false, None),
+            // Hermes `session_id` (`hermes:<hs.id>`) must win over external chat `thread_id`.
+            mk_resume_session("hermes:hm-pk-1", Some("discord-chan-999"), AGENT_HERMES, &src, &proj, ts, false, None),
+            mk_resume_session("muse:ms-1", Some("ms-stream-1"), AGENT_MUSE, &src, &proj, ts, false, None),
+            mk_resume_session("junie:jn-1", None, AGENT_JUNIE, &src, &proj, ts, false, None),
+            mk_resume_session("claude-desktop:cd-cli", Some("cd-cli-uuid"), AGENT_CLAUDE_DESKTOP, &src, &proj, ts, false, None),
+            mk_resume_session("claude-desktop:cd-gui", None, AGENT_CLAUDE_DESKTOP, &src, &proj, ts, false, None),
+            mk_resume_session("chat-export:chatgpt:exp-1", Some("exp-1"), AGENT_CHAT_EXPORT, &src, &proj, ts, false, None),
+            mk_resume_session("gemini-cli:bad-flag", Some("--evil-flag"), AGENT_GEMINI_CLI, &src, &proj, ts, false, None),
+            mk_resume_session("codex:bad-ctrl", Some("bad\nid"), AGENT_CODEX, &src, &proj, ts, false, None),
+            mk_resume_session("mystery-1", None, "mystery_agent", &src, &proj, ts, false, None),
+        ],
+        ..Default::default()
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let opts = ResumeOptions::default();
+    let expected: [(&str, &str, Vec<&str>); 14] = [
+        ("cl-1", "claude", vec!["--resume", "cl-1"]),
+        ("codex-state:cx-1", "codex", vec!["resume", "cx-uuid-1"]),
+        ("grok:gr-1", "grok", vec!["--resume", "gr-1"]),
+        ("ag-1", "agy", vec!["--conversation", "ag-1"]),
+        ("gemini-cli:stem-1", "gemini", vec!["--resume", "gem-uuid-1"]),
+        ("opencode:oc-1", "opencode", vec!["--session", "oc-1"]),
+        ("copilot:cp-1", "copilot", vec!["--resume", "cp-1"]),
+        ("cursor:cur-1", "cursor-agent", vec!["--resume", "cur-1"]),
+        ("qwen:qw-1", "qwen", vec!["--resume", "qw-1"]),
+        ("droid:dr-1", "droid", vec!["--resume", "dr-uuid-1"]),
+        ("hermes:hm-pk-1", "hermes", vec!["--resume", "hm-pk-1"]),
+        ("muse:ms-1", "muse", vec!["resume", "ms-stream-1"]),
+        ("junie:jn-1", "junie", vec!["--session-id", "jn-1"]),
+        ("claude-desktop:cd-cli", "claude", vec!["--resume", "cd-cli-uuid"]),
+    ];
+    for (sid, prog, args) in expected {
+        let plan = build_resume_plan(&db_path, Some(&out_dir), sid, &opts).unwrap();
+        assert!(plan.resumable, "expected {sid} to be resumable: {:?}", plan.pruned_reason);
+        assert_eq!(plan.program, prog, "program mismatch for {sid}");
+        let expected_args: Vec<String> = args.into_iter().map(ToString::to_string).collect();
+        assert_eq!(plan.args, expected_args, "args mismatch for {sid}");
+    }
+
+    // Remote gemini_cli session reports non-resumable cleanly.
+    let p_rem = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:rem-1", &opts).unwrap();
+    assert!(!p_rem.resumable);
+    assert!(p_rem.pruned_reason.as_deref().unwrap_or("").contains("remote"));
+
+    // GUI-only claude_desktop and static chat_export return Ok(resumable=false) with claude_code handoff hint.
+    for (sid, msg_needle) in [
+        ("claude-desktop:cd-gui", "cliSessionId"),
+        ("chat-export:chatgpt:exp-1", "chat_export"),
+    ] {
+        let plan = build_resume_plan(&db_path, Some(&out_dir), sid, &opts).unwrap();
+        assert!(!plan.resumable);
+        assert!(plan.program.is_empty());
+        assert!(plan.args.is_empty());
+        assert!(plan.pruned_reason.as_deref().unwrap_or("").contains(msg_needle));
+        assert!(plan.fallback_hint.as_deref().unwrap_or("").contains("--to claude_code"));
+        assert!(execute_resume(&plan).is_err());
+    }
+
+    // Flag injection, control chars, and unsupported agents return Err.
+    assert!(build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:bad-flag", &opts).is_err());
+    assert!(build_resume_plan(&db_path, Some(&out_dir), "codex:bad-ctrl", &opts).is_err());
+    assert!(build_resume_plan(&db_path, Some(&out_dir), "mystery-1", &opts).is_err());
 }
 
 #[test]

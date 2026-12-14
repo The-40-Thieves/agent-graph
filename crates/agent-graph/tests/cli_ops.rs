@@ -1,5 +1,9 @@
+use agent_graph_core::adapters::{AGENT_CHAT_EXPORT, AGENT_GEMINI_CLI};
 use agent_graph_core::host::{LocalDuckDbStore, SearchStepsQuery, SessionFilter, Store};
-use agent_graph_core::store::read_counts;
+use agent_graph_core::model::{Emit, SessionRow};
+use agent_graph_core::paths::path_key;
+use agent_graph_core::store::{load_full, read_counts};
+use chrono::NaiveDate;
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -446,4 +450,113 @@ fn hooks_cli_install_status_uninstall_roundtrip() {
     let un_json: serde_json::Value = serde_json::from_slice(&un.stdout).unwrap();
     assert_eq!(un_json["claude_settings_updated"], serde_json::json!(true));
     assert_eq!(un_json["files_removed"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn resume_cli_dry_run_json_and_non_resumable_exit_code() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("ag_out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let gem_file = tmp.path().join("session-1.json");
+    let chat_file = tmp.path().join("conversations.json");
+    std::fs::write(&gem_file, "{}\n").unwrap();
+    std::fs::write(&chat_file, "[]\n").unwrap();
+
+    let proj = proj_dir.display().to_string();
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    let emit = Emit {
+        sessions: vec![
+            SessionRow {
+                session_id: "gemini-cli:s1".to_string(),
+                thread_id: Some("gem-uuid-1".to_string()),
+                agent: AGENT_GEMINI_CLI.to_string(),
+                source_path: gem_file.display().to_string(),
+                title: Some("Gemini Run".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: Some(proj.clone()),
+                project_key: Some(path_key(&proj)),
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: Some(proj.clone()),
+            },
+            SessionRow {
+                session_id: "chat-export:chatgpt:c1".to_string(),
+                thread_id: Some("c1".to_string()),
+                agent: AGENT_CHAT_EXPORT.to_string(),
+                source_path: chat_file.display().to_string(),
+                title: Some("Exported Chat".to_string()),
+                started_at: Some(ts),
+                ended_at: Some(ts),
+                project: None,
+                project_key: None,
+                git_branch: None,
+                model: None,
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 1,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: Some("local".to_string()),
+                source_kind: Some("local".to_string()),
+                workspace_original: None,
+            },
+        ],
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[emit], false).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let ok_out = Command::new(bin)
+        .args([
+            "resume",
+            "--session-id",
+            "gemini-cli:s1",
+            "--out",
+            &out_dir.display().to_string(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "resume dry-run failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["resumable"], serde_json::json!(true));
+    assert_eq!(ok_json["program"], serde_json::json!("gemini"));
+    assert_eq!(ok_json["args"], serde_json::json!(["--resume", "gem-uuid-1"]));
+
+    let non_res = Command::new(bin)
+        .args([
+            "resume",
+            "--session-id",
+            "chat-export:chatgpt:c1",
+            "--out",
+            &out_dir.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(non_res.status.code(), Some(2));
+    let non_json: serde_json::Value = serde_json::from_slice(&non_res.stdout).unwrap();
+    assert_eq!(non_json["resumable"], serde_json::json!(false));
+    assert!(!non_json["fallback_hint"].as_str().unwrap_or("").is_empty());
 }
