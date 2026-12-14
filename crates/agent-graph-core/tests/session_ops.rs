@@ -1034,11 +1034,18 @@ fn graphify_regressions_pbkdf2_bounds_annotation_errors_and_metadata_redaction()
 fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
     let tmp = tempdir().unwrap();
     let out_dir = tmp.path().join("out");
-    let proj_dir = tmp.path().join("repo");
+    let proj_dir = tmp.path().join("repo with spaces");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&proj_dir).unwrap();
     let aider_hist = proj_dir.join(".aider.chat.history.md");
     std::fs::write(&aider_hist, "# aider chat started at 2026-12-08 10:00:00\n#### ping\n").unwrap();
+    let aider_multi = tmp.path().join("multi/.aider.chat.history.md");
+    std::fs::create_dir_all(aider_multi.parent().unwrap()).unwrap();
+    std::fs::write(
+        &aider_multi,
+        "# aider chat started at 2026-12-08 09:00:00\n#### a\n# aider chat started at 2026-12-08 10:00:00\n#### b\n",
+    )
+    .unwrap();
     let ts = NaiveDate::from_ymd_opt(2026, 12, 8)
         .unwrap()
         .and_hms_opt(12, 0, 0)
@@ -1051,6 +1058,16 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
                 Some("hash1"),
                 AGENT_AIDER,
                 &aider_hist.display().to_string(),
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "aider:multi:1",
+                Some("multi"),
+                AGENT_AIDER,
+                &aider_multi.display().to_string(),
                 &proj_dir.display().to_string(),
                 ts,
                 false,
@@ -1096,6 +1113,16 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
                 false,
                 None,
             ),
+            mk_resume_session(
+                "chat-export:web-1",
+                Some("web-1"),
+                AGENT_CHAT_EXPORT,
+                "/tmp/chat.json",
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
         ],
         ..Default::default()
     };
@@ -1106,6 +1133,7 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
     let p_aider = build_resume_plan(&db_path, Some(&out_dir), "aider:hash1:0", &opts).unwrap();
     assert!(p_aider.resumable);
     assert_eq!(p_aider.program, "aider");
+    assert!(p_aider.display_command.contains("repo with spaces"));
     assert_eq!(
         p_aider.args,
         vec![
@@ -1114,6 +1142,14 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
             aider_hist.display().to_string(),
         ]
     );
+
+    let p_aider_multi = build_resume_plan(&db_path, Some(&out_dir), "aider:multi:1", &opts).unwrap();
+    assert!(!p_aider_multi.resumable);
+    assert!(p_aider_multi.pruned_reason.as_deref().unwrap_or("").contains("multiple sessions"));
+
+    let p_web = build_resume_plan(&db_path, Some(&out_dir), "chat-export:web-1", &opts).unwrap();
+    assert!(!p_web.resumable);
+    assert!(!p_web.pruned_reason.as_deref().unwrap_or("").contains("IDE"));
 
     for ide_sid in [
         "vscode-copilot:vc-1",

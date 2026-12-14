@@ -1,6 +1,6 @@
 # agent-graph
 
-Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, VS Code Copilot Chat, Cline / Roo Code, Windsurf, Aider, Zed, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
+Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, VS Code Copilot Chat, Cline / Roo Code / Kilo Code, Windsurf, Aider, Zed, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
 
 ## Install
 

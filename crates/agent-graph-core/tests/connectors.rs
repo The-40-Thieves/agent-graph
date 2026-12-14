@@ -745,8 +745,8 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
                 "variableData": { "variables": [{ "value": { "uri": "file:///work/vscode_app/src/lib.rs" } }] },
                 "response": [
                     { "kind": "markdownContent", "value": "Updating src/lib.rs now." },
-                    { "kind": "toolInvocationSerialized", "toolId": "edit_file", "toolCallId": "vt1", "isComplete": true, "invocationMessage": "Edited src/main.rs" },
-                    { "kind": "textEditGroup", "uri": { "path": "/work/vscode_app/src/edit.rs" } }
+                    { "kind": "toolInvocationSerialized", "toolId": "edit_file", "toolCallId": "vt1", "isComplete": true, "isSuccess": true, "invocationMessage": "Edited src/main.rs" },
+                    { "kind": "textEditGroup", "uri": { "path": "/c:/work/vscode_app/src/edit.rs" } }
                 ],
                 "result": { "metadata": { "promptTokens": 42, "outputTokens": 12 } }
             }]
@@ -757,7 +757,7 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     std::fs::write(
         chat_dir.join("s2.jsonl"),
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             serde_json::json!({
                 "kind": 0,
                 "v": { "sessionId": "vs-chat-2", "creationDate": 1795800100000_i64, "requests": [] }
@@ -765,7 +765,12 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
             serde_json::json!({
                 "kind": 2,
                 "k": ["requests"],
-                "v": [{ "message": { "text": "JSONL ping" }, "response": [{ "value": "pong" }] }]
+                "v": [{ "message": { "text": "JSONL ping" }, "response": [] }]
+            }),
+            serde_json::json!({
+                "kind": 2,
+                "k": ["requests", 0, "response"],
+                "v": [{ "kind": "markdownContent", "value": "streamed pong" }]
             })
         ),
     )
@@ -783,6 +788,16 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     assert_eq!(vs1.redactions.get("bearer"), Some(&1));
     assert_eq!(vs1.steps[1].usage.as_ref().unwrap().input_tokens, Some(42));
     assert_eq!(vs1.tool_calls.len(), 1);
+    assert!(
+        vs1.file_touches
+            .iter()
+            .any(|t| t.path == "C:/work/vscode_app/src/edit.rs" && t.op == "edit")
+    );
+    assert!(vs_emits.iter().any(|e| {
+        e.sessions[0].session_id == "vscode-copilot:vs-chat-2"
+            && e.steps.iter().any(|s| s.text.as_deref() == Some("JSONL ping"))
+            && e.steps.iter().any(|s| s.text.as_deref() == Some("streamed pong"))
+    }));
     emits.extend(vs_emits);
 
     // 2. Cline + Roo Code task stores
@@ -802,6 +817,7 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
         cline_task.join("ui_messages.json"),
         serde_json::json!([
             { "ts": 1795800001000_i64, "say": "task", "text": "Fix Roo workspace parser" },
+            { "ts": 1795800001500_i64, "say": "api_req_started", "text": "{}" },
             { "ts": 1795800002000_i64, "say": "api_req_started", "text": "{\"tokensIn\":100,\"tokensOut\":25,\"cost\":0.002}" }
         ])
         .to_string(),
@@ -832,7 +848,13 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     assert_eq!(cl_emits[0].sessions[0].cli_version.as_deref(), Some("roo-code"));
     assert_eq!(cl_emits[0].sessions[0].model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(cl_emits[0].tool_calls[0].ok, Some(true));
-    assert_eq!(cl_emits[0].steps[1].usage.as_ref().unwrap().input_tokens, Some(100));
+    assert_eq!(cl_emits[0].steps[1].usage.as_ref(), None);
+    assert!(
+        cl_emits[0]
+            .steps
+            .iter()
+            .any(|s| s.kind == "tool_result" && s.text.as_deref() == Some("ok"))
+    );
     assert!(
         cl_emits[0]
             .file_touches

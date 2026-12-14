@@ -59,7 +59,9 @@ fn decode_file_uri(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("file:///") {
         let decoded = percent_decode_str(rest).decode_utf8_lossy();
-        let candidate = if decoded.as_bytes().get(1) == Some(&b':') {
+        let candidate = if decoded.as_bytes().get(1) == Some(&b':')
+            && decoded.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        {
             decoded.into_owned()
         } else {
             format!("/{decoded}")
@@ -68,9 +70,94 @@ fn decode_file_uri(raw: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let decoded = percent_decode_str(rest).decode_utf8_lossy();
-        return normalize_path(Some(&decoded));
+        let norm = if decoded.starts_with('/')
+            && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+            && decoded.as_bytes().get(2) == Some(&b':')
+        {
+            &decoded[1..]
+        } else {
+            decoded.as_ref()
+        };
+        return normalize_path(Some(norm));
     }
-    normalize_path(Some(trimmed))
+    let decoded = percent_decode_str(trimmed).decode_utf8_lossy();
+    let candidate = if decoded.starts_with('/')
+        && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded.as_bytes().get(2) == Some(&b':')
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_ref()
+    };
+    normalize_path(Some(candidate))
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let read_n = file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    if read_n > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds {} MiB limit",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn apply_vscode_patch(root: &mut Value, k_path: &[Value], val: &Value) {
+    if k_path.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for seg in &k_path[..k_path.len() - 1] {
+        match (cur, seg) {
+            (Value::Object(map), Value::String(key)) => {
+                cur = map.entry(key.clone()).or_insert_with(|| Value::Object(Default::default()));
+            }
+            (Value::Array(arr), Value::Number(num)) => {
+                let Some(idx) = num.as_u64().and_then(|u| usize::try_from(u).ok()) else {
+                    return;
+                };
+                if idx >= arr.len() {
+                    arr.resize_with(idx + 1, || Value::Object(Default::default()));
+                }
+                cur = &mut arr[idx];
+            }
+            _ => return,
+        }
+    }
+    let last = &k_path[k_path.len() - 1];
+    match (cur, last) {
+        (Value::Object(map), Value::String(key)) => {
+            if key == "requests" || key == "response" {
+                let entry = map.entry(key.clone()).or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = entry.as_array_mut() {
+                    if let Some(items) = val.as_array() {
+                        arr.extend(items.iter().cloned());
+                    } else {
+                        arr.push(val.clone());
+                    }
+                    return;
+                }
+            }
+            map.insert(key.clone(), val.clone());
+        }
+        (Value::Array(arr), Value::Number(num)) => {
+            let Some(idx) = num.as_u64().and_then(|u| usize::try_from(u).ok()) else {
+                return;
+            };
+            if idx >= arr.len() {
+                arr.resize_with(idx + 1, || Value::Null);
+            }
+            arr[idx] = val.clone();
+        }
+        _ => {}
+    }
 }
 
 fn extract_str(val: Option<&Value>) -> Option<String> {
@@ -274,12 +361,11 @@ pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result
         stem.clone()
     };
 
-    let raw_bytes = std::fs::read(path)?;
-    let raw_str = String::from_utf8_lossy(&raw_bytes);
+    let raw_str = read_bounded_utf8_file(path, MAX_ZED_DECOMPRESSED_BYTES)?;
     let mut snapshot: Value = if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-        // VS Code incremental JSONL writes kind=0 initial snapshot + kind=2 append requests.
-        let mut root = serde_json::Map::new();
-        let mut reqs: Vec<Value> = Vec::new();
+        // VS Code incremental JSONL writes kind=0 initial snapshot + kind=1/2 path updates & appends.
+        let mut snap = Value::Object(serde_json::Map::new());
+        let mut fallback_reqs: Vec<Value> = Vec::new();
         for line in raw_str.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -291,40 +377,37 @@ pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result
             let kind = obj.get("kind").and_then(Value::as_u64);
             match kind {
                 Some(0) => {
-                    if let Some(Value::Object(v)) = obj.get("v") {
-                        root = v.clone();
-                        if let Some(Value::Array(existing)) = root.get("requests") {
-                            reqs.extend(existing.iter().cloned());
-                        }
+                    if let Some(v) = obj.get("v")
+                        && v.is_object()
+                    {
+                        snap = v.clone();
                     }
                 }
-                Some(2) => {
-                    let k = obj.get("k").and_then(Value::as_array);
-                    let is_req_append = k
-                        .and_then(|arr| arr.first())
-                        .and_then(Value::as_str)
-                        == Some("requests");
-                    if is_req_append && let Some(v) = obj.get("v") {
-                        if let Some(arr) = v.as_array() {
-                            reqs.extend(arr.iter().cloned());
-                        } else if v.is_object() {
-                            reqs.push(v.clone());
-                        }
+                Some(1) | Some(2) => {
+                    if let (Some(Value::Array(k_path)), Some(v)) = (obj.get("k"), obj.get("v")) {
+                        apply_vscode_patch(&mut snap, k_path, v);
                     }
                 }
                 _ => {
                     if let Some(r) = obj.get("requests").and_then(Value::as_array) {
-                        reqs.extend(r.iter().cloned());
+                        fallback_reqs.extend(r.iter().cloned());
                     } else if obj.contains_key("message") && obj.contains_key("response") {
-                        reqs.push(Value::Object(obj));
+                        fallback_reqs.push(Value::Object(obj));
                     }
                 }
             }
         }
-        if !reqs.is_empty() {
-            root.insert("requests".to_string(), Value::Array(reqs));
+        if !fallback_reqs.is_empty()
+            && let Some(map) = snap.as_object_mut()
+        {
+            let entry = map
+                .entry("requests".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = entry.as_array_mut() {
+                arr.extend(fallback_reqs);
+            }
         }
-        Value::Object(root)
+        snap
     } else {
         serde_json::from_str(&raw_str).unwrap_or_else(|_| {
             emit.bad_lines += 1;
@@ -442,7 +525,17 @@ pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result
                                 .or_else(|| extract_str(part.get("toolName")))
                                 .unwrap_or_else(|| kind.to_string());
                             let native_cid = extract_str(part.get("toolCallId"));
-                            let ok = part.get("isComplete").and_then(Value::as_bool);
+                            // `isComplete` reflects completion state, not outcome; only record `ok`
+                            // when explicit success/error metadata is present.
+                            let ok = if part.get("isError").and_then(Value::as_bool) == Some(true)
+                                || part.get("error").is_some_and(|e| !e.is_null())
+                            {
+                                Some(false)
+                            } else {
+                                part.get("isSuccess")
+                                    .or_else(|| part.get("ok"))
+                                    .and_then(Value::as_bool)
+                            };
                             let args = part
                                 .get("invocationMessage")
                                 .or_else(|| part.get("toolSpecificData"))
@@ -744,34 +837,34 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 let say = msg.get("say").and_then(Value::as_str).unwrap_or("");
                 if say == "task" && title_raw.is_none() {
                     title_raw = extract_str(msg.get("text"));
-                } else if say == "api_req_started"
-                    && let Some(txt) = msg.get("text").and_then(Value::as_str)
-                    && let Ok(req_info) = serde_json::from_str::<Value>(txt)
-                {
-                    let in_t = extract_opt_i64(Some(&req_info), &["tokensIn", "inputTokens"]);
-                    let out_t = extract_opt_i64(Some(&req_info), &["tokensOut", "outputTokens"]);
-                    let cw_t = extract_opt_i64(Some(&req_info), &["cacheWrites"]);
-                    let cr_t = extract_opt_i64(Some(&req_info), &["cacheReads"]);
-                    let cost_usd = extract_opt_f64(Some(&req_info), &["cost"]);
-                    if in_t.is_some() || out_t.is_some() || cost_usd.is_some() {
-                        ui_usage_entries.push((
-                            ts,
-                            TokenUsage {
-                                input_tokens: in_t,
-                                output_tokens: out_t,
-                                cache_write_tokens: cw_t,
-                                cache_read_tokens: cr_t,
-                                cost_usd,
-                                cost_source: None,
-                            },
-                        ));
-                    }
+                } else if say == "api_req_started" {
+                    let parsed_info = msg
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|txt| serde_json::from_str::<Value>(txt).ok());
+                    let in_t = extract_opt_i64(parsed_info.as_ref(), &["tokensIn", "inputTokens"]);
+                    let out_t = extract_opt_i64(parsed_info.as_ref(), &["tokensOut", "outputTokens"]);
+                    let cw_t = extract_opt_i64(parsed_info.as_ref(), &["cacheWrites"]);
+                    let cr_t = extract_opt_i64(parsed_info.as_ref(), &["cacheReads"]);
+                    let cost_usd = extract_opt_f64(parsed_info.as_ref(), &["cost"]);
+                    // Push one slot per `api_req_started` so positional alignment with assistant turns never shifts.
+                    ui_usage_entries.push((
+                        ts,
+                        TokenUsage {
+                            input_tokens: in_t,
+                            output_tokens: out_t,
+                            cache_write_tokens: cw_t,
+                            cache_read_tokens: cr_t,
+                            cost_usd,
+                            cost_source: None,
+                        },
+                    ));
                 }
             }
         }
     }
 
-    let raw_main = std::fs::read_to_string(path)?;
+    let raw_main = read_bounded_utf8_file(path, MAX_ZED_DECOMPRESSED_BYTES)?;
     let parsed_main: Value = serde_json::from_str(&raw_main).unwrap_or_else(|_| {
         emit.bad_lines += 1;
         Value::Null
@@ -873,7 +966,16 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let usage = if role == "assistant" && usage_idx < ui_usage_entries.len() {
                 let u = ui_usage_entries[usage_idx].1;
                 usage_idx += 1;
-                Some(u)
+                if u.input_tokens.is_some()
+                    || u.output_tokens.is_some()
+                    || u.cache_write_tokens.is_some()
+                    || u.cache_read_tokens.is_some()
+                    || u.cost_usd.is_some()
+                {
+                    Some(u)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -923,6 +1025,7 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             }
 
             for (call_ref, res_txt, is_err) in results_in_turn {
+                let computed_ok = !is_err.unwrap_or_else(|| looks_failed_text(Some(&res_txt)));
                 if let Some(ref cid_ref) = call_ref
                     && let Some(tc) = emit
                         .tool_calls
@@ -930,7 +1033,29 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         .rev()
                         .find(|t| t.native_call_id.as_deref() == Some(cid_ref.as_str()))
                 {
-                    tc.ok = Some(!is_err.unwrap_or_else(|| looks_failed_text(Some(&res_txt))));
+                    tc.ok = Some(computed_ok);
+                }
+                if !res_txt.trim().is_empty() {
+                    let res_step_id = format!("{session_id}:{seq}");
+                    let (stored, len) =
+                        apply_text_policy(Some(&res_txt), text_mode, "tool", !computed_ok, &mut emit);
+                    emit.steps.push(StepRow {
+                        step_id: res_step_id.clone(),
+                        session_id: session_id.clone(),
+                        agent: agent.to_string(),
+                        seq,
+                        prev_step_id: prev_step_id.clone(),
+                        native_id: call_ref,
+                        replay: false,
+                        role: "tool".to_string(),
+                        kind: "tool_result".to_string(),
+                        ts: step_ts,
+                        text_len: len,
+                        text: stored,
+                        usage: None,
+                    });
+                    prev_step_id = Some(res_step_id);
+                    seq += 1;
                 }
             }
         }
@@ -1059,7 +1184,7 @@ pub fn parse_windsurf(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             records.push(rec.clone());
         })?;
     } else {
-        let raw_str = std::fs::read_to_string(path)?;
+        let raw_str = read_bounded_utf8_file(path, MAX_ZED_DECOMPRESSED_BYTES)?;
         match serde_json::from_str::<Value>(&raw_str) {
             Ok(Value::Object(obj)) => {
                 if let Some(cid) = extract_str(obj.get("cascadeId").or_else(|| obj.get("id"))) {
@@ -1087,6 +1212,19 @@ pub fn parse_windsurf(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             Ok(Value::Array(arr)) => {
                 for it in arr {
                     if let Some(m) = it.as_object() {
+                        if let Some(cid) = extract_str(m.get("cascadeId").or_else(|| m.get("sessionId"))) {
+                            raw_id = cid;
+                        }
+                        if title_raw.is_none() {
+                            title_raw = extract_str(m.get("title"));
+                        }
+                        if project.is_none() {
+                            project = extract_str(m.get("workspace").or_else(|| m.get("cwd")))
+                                .and_then(|s| decode_file_uri(&s));
+                        }
+                        if model.is_none() {
+                            model = extract_str(m.get("model"));
+                        }
                         records.push(m.clone());
                     }
                 }
@@ -1881,7 +2019,16 @@ pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             .query([])
             .map_err(|e| std::io::Error::other(format!("querying zed threads: {e}")))?;
         let mut seen_ids = HashSet::new();
-        while let Ok(Some(r)) = rows.next() {
+        loop {
+            let r = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "iterating zed threads rows: {e}"
+                    )));
+                }
+            };
             let Ok(id) = r.get::<_, String>(0) else {
                 emit.bad_lines += 1;
                 continue;
@@ -1929,7 +2076,7 @@ pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         return Ok(emit);
     }
 
-    let raw_str = std::fs::read_to_string(path)?;
+    let raw_str = read_bounded_utf8_file(path, MAX_ZED_DECOMPRESSED_BYTES)?;
     match serde_json::from_str::<Value>(&raw_str) {
         Ok(obj) if obj.is_object() => {
             let stem = strip_transcript_ext(path);
