@@ -7,9 +7,10 @@
 //! without mutating process-wide environment variables.
 
 use crate::adapters::{
-    AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP, AGENT_CODEX,
-    AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI, AGENT_GROK, AGENT_HERMES,
-    AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN, home_dir, iter_agent_files, sort_paths,
+    AGENT_AIDER, AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP,
+    AGENT_CLINE, AGENT_CODEX, AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI,
+    AGENT_GROK, AGENT_HERMES, AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN,
+    AGENT_VSCODE_COPILOT, AGENT_WINDSURF, AGENT_ZED, home_dir, iter_agent_files, sort_paths,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -40,6 +41,16 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "CURSOR_HOME",
     "QWEN_HOME",
     "JUNIE_HOME",
+    "VSCODE_COPILOT_HOME",
+    "VSCODE_USER_DIR",
+    "CLINE_HOME",
+    "ROO_CODE_HOME",
+    "WINDSURF_HOME",
+    "CODEIUM_HOME",
+    "AIDER_HOME",
+    "AIDER_CHAT_HISTORY_FILE",
+    "ZED_DATA_DIR",
+    "ZED_HOME",
     "AGENT_GRAPH_OUT",
     "AGENT_GRAPH_EXPORTS_DIR",
 ];
@@ -1359,6 +1370,198 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                 RootSource::DefaultExports,
                 "~/.agent-graph/exports",
             );
+        }
+        AGENT_VSCODE_COPILOT => {
+            for path in env.env_paths("VSCODE_COPILOT_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "VSCODE_COPILOT_HOME");
+            }
+            for path in env.env_paths("VSCODE_USER_DIR") {
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path.join("workspaceStorage"),
+                    RootSource::EnvVar,
+                    "VSCODE_USER_DIR/workspaceStorage",
+                );
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path.join("globalStorage").join("emptyWindowChatSessions"),
+                    RootSource::EnvVar,
+                    "VSCODE_USER_DIR/globalStorage/emptyWindowChatSessions",
+                );
+            }
+            let base = match p {
+                HostPlatform::Linux => env.xdg_config_home().join("Code").join("User"),
+                HostPlatform::MacOs => env.macos_app_support().join("Code").join("User"),
+                HostPlatform::Windows => env.windows_roaming_appdata().join("Code").join("User"),
+            };
+            let src = match p {
+                HostPlatform::Linux => RootSource::XdgConfig,
+                HostPlatform::MacOs => RootSource::MacOsAppSupport,
+                HostPlatform::Windows => RootSource::WindowsRoamingAppData,
+            };
+            push_unique(&mut out, &mut seen, p, base.join("workspaceStorage"), src, "Code/User/workspaceStorage");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                base.join("globalStorage").join("emptyWindowChatSessions"),
+                src,
+                "Code/User/globalStorage/emptyWindowChatSessions",
+            );
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".vscode").join("chatSessions"),
+                RootSource::HomeDotDir,
+                "~/.vscode/chatSessions",
+            );
+        }
+        AGENT_CLINE => {
+            for path in env.env_paths("CLINE_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CLINE_HOME");
+            }
+            for path in env.env_paths("ROO_CODE_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ROO_CODE_HOME");
+            }
+            push_unique(&mut out, &mut seen, p, home.join(".cline"), RootSource::HomeDotDir, "~/.cline");
+            let gs_base = match p {
+                HostPlatform::Linux => env.xdg_config_home().join("Code").join("User").join("globalStorage"),
+                HostPlatform::MacOs => env.macos_app_support().join("Code").join("User").join("globalStorage"),
+                HostPlatform::Windows => env.windows_roaming_appdata().join("Code").join("User").join("globalStorage"),
+            };
+            let src = match p {
+                HostPlatform::Linux => RootSource::XdgConfig,
+                HostPlatform::MacOs => RootSource::MacOsAppSupport,
+                HostPlatform::Windows => RootSource::WindowsRoamingAppData,
+            };
+            for ext in ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code"] {
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    gs_base.join(ext).join("tasks"),
+                    src,
+                    format!("Code/User/globalStorage/{ext}/tasks"),
+                );
+            }
+        }
+        AGENT_WINDSURF => {
+            for path in env.env_paths("WINDSURF_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "WINDSURF_HOME");
+            }
+            for path in env.env_paths("CODEIUM_HOME") {
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path.join("windsurf"),
+                    RootSource::EnvVar,
+                    "CODEIUM_HOME/windsurf",
+                );
+            }
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".codeium").join("windsurf"),
+                RootSource::HomeDotDir,
+                "~/.codeium/windsurf",
+            );
+            match p {
+                HostPlatform::Linux => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.xdg_config_home().join("Windsurf"),
+                        RootSource::XdgConfig,
+                        "XDG_CONFIG_HOME/Windsurf",
+                    );
+                }
+                HostPlatform::MacOs => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.macos_app_support().join("Windsurf"),
+                        RootSource::MacOsAppSupport,
+                        "Library/Application Support/Windsurf",
+                    );
+                }
+                HostPlatform::Windows => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.windows_roaming_appdata().join("Windsurf"),
+                        RootSource::WindowsRoamingAppData,
+                        "%APPDATA%/Windsurf",
+                    );
+                }
+            }
+        }
+        AGENT_AIDER => {
+            for path in env.env_paths("AIDER_CHAT_HISTORY_FILE") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "AIDER_CHAT_HISTORY_FILE");
+            }
+            for path in env.env_paths("AIDER_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "AIDER_HOME");
+            }
+            push_unique(&mut out, &mut seen, p, home.join(".aider"), RootSource::HomeDotDir, "~/.aider");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".aider.chat.history.md"),
+                RootSource::HomeDotDir,
+                "~/.aider.chat.history.md",
+            );
+        }
+        AGENT_ZED => {
+            for path in env.env_paths("ZED_DATA_DIR") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ZED_DATA_DIR");
+            }
+            for path in env.env_paths("ZED_HOME") {
+                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ZED_HOME");
+            }
+            match p {
+                HostPlatform::Linux => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.xdg_data_home().join("zed").join("threads"),
+                        RootSource::XdgData,
+                        "XDG_DATA_HOME/zed/threads",
+                    );
+                }
+                HostPlatform::MacOs => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.macos_app_support().join("Zed").join("threads"),
+                        RootSource::MacOsAppSupport,
+                        "Library/Application Support/Zed/threads",
+                    );
+                }
+                HostPlatform::Windows => {
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        env.windows_local_appdata().join("Zed").join("threads"),
+                        RootSource::WindowsLocalAppData,
+                        "%LOCALAPPDATA%/Zed/threads",
+                    );
+                }
+            }
+            push_unique(&mut out, &mut seen, p, home.join(".zed").join("threads"), RootSource::HomeDotDir, "~/.zed/threads");
         }
         other => {
             push_unique(

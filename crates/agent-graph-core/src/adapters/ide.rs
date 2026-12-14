@@ -1,0 +1,1943 @@
+//! Connectors for IDE-integrated and terminal coding agents:
+//! VS Code Copilot Chat, Cline / Roo Code / Kilo Code, Windsurf, Aider, and Zed.
+
+use super::{
+    AGENT_AIDER, AGENT_CLINE, AGENT_VSCODE_COPILOT, AGENT_WINDSURF, AGENT_ZED, ReadOnlySqlite,
+    add_structured_arg_touches, add_touch, blocks_text, epoch_num_to_naive, looks_failed_text,
+    read_jsonl_records, resolve_relative, sort_paths, sqlite_table_columns, strip_transcript_ext,
+};
+use crate::model::{
+    Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
+};
+use crate::paths::{class_op, classify_tool, mine_paths, normalize_path, path_key};
+use crate::redact::{apply_text_policy, digest, redact_with_findings};
+use crate::timestamp::{parse_ts, parse_ts_str};
+use chrono::NaiveDateTime;
+use percent_encoding::percent_decode_str;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+const MAX_ZED_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const SKIP_DIRS: &[&str] = &["Cache", "CachedData", "node_modules", ".git", "target", ".venv", "dist"];
+
+fn is_skip_entry(entry: &walkdir::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s)))
+}
+
+fn short_path_hash(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    format!("{:x}", hasher.finalize()).chars().take(12).collect()
+}
+
+fn opt_redacted_title(raw: Option<&str>, mode: TextMode, emit: &mut Emit) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let cleaned = if mode == TextMode::Raw {
+        trimmed.to_string()
+    } else {
+        let (redacted, hits, findings) = redact_with_findings(trimmed);
+        emit.note_redactions(hits);
+        emit.note_findings(findings);
+        redacted
+    };
+    let clipped = take_chars(cleaned.trim(), 200).to_string();
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
+    }
+}
+
+fn decode_file_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file:///") {
+        let decoded = percent_decode_str(rest).decode_utf8_lossy();
+        let candidate = if decoded.as_bytes().get(1) == Some(&b':') {
+            decoded.into_owned()
+        } else {
+            format!("/{decoded}")
+        };
+        return normalize_path(Some(&candidate));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = percent_decode_str(rest).decode_utf8_lossy();
+        return normalize_path(Some(&decoded));
+    }
+    normalize_path(Some(trimmed))
+}
+
+fn extract_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_opt_i64(obj: Option<&Value>, keys: &[&str]) -> Option<i64> {
+    let map = obj?.as_object()?;
+    for key in keys {
+        if let Some(n) = map.get(*key).and_then(Value::as_i64) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn extract_opt_f64(obj: Option<&Value>, keys: &[&str]) -> Option<f64> {
+    let map = obj?.as_object()?;
+    for key in keys {
+        if let Some(n) = map.get(*key).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_step_with_tool(
+    emit: &mut Emit,
+    session_id: &str,
+    agent: &str,
+    seq: &mut i64,
+    prev_step_id: &mut Option<String>,
+    ts: Option<NaiveDateTime>,
+    role: &str,
+    kind: &str,
+    text: Option<&str>,
+    usage: Option<TokenUsage>,
+    text_mode: TextMode,
+) -> String {
+    let step_id = format!("{session_id}:{}", *seq);
+    let (stored, len) = apply_text_policy(text, text_mode, role, false, emit);
+    emit.steps.push(StepRow {
+        step_id: step_id.clone(),
+        session_id: session_id.to_string(),
+        agent: agent.to_string(),
+        seq: *seq,
+        prev_step_id: prev_step_id.clone(),
+        native_id: None,
+        replay: false,
+        role: role.to_string(),
+        kind: kind.to_string(),
+        ts,
+        text_len: len,
+        text: stored,
+        usage,
+    });
+    *prev_step_id = Some(step_id.clone());
+    *seq += 1;
+    step_id
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_tool_call(
+    emit: &mut Emit,
+    touch_seen: &mut HashSet<(String, String)>,
+    session_id: &str,
+    agent: &str,
+    step_id: &str,
+    call_idx: usize,
+    raw_tool: &str,
+    native_call_id: Option<String>,
+    args: Option<&Value>,
+    arg_preview_raw: Option<&str>,
+    ok: Option<bool>,
+    ts: Option<NaiveDateTime>,
+    text_mode: TextMode,
+) {
+    let tool_class = classify_tool(Some(raw_tool));
+    let call_id = format!("{step_id}:t{call_idx}");
+    let fallback_args = args.map(py_json_dumps);
+    let preview_src = arg_preview_raw.or(fallback_args.as_deref());
+    let is_failed = ok == Some(false);
+    let (arg_preview, _) = apply_text_policy(preview_src, text_mode, "tool", is_failed, emit);
+
+    emit.tool_calls.push(ToolCallRow {
+        call_id: call_id.clone(),
+        native_call_id,
+        step_id: step_id.to_string(),
+        session_id: session_id.to_string(),
+        agent: agent.to_string(),
+        tool_class: tool_class.to_string(),
+        raw_tool: raw_tool.to_string(),
+        ts,
+        ok,
+        nested: false,
+        arg_digest: digest(preview_src, 16),
+        arg_preview,
+    });
+
+    if let Some(arg_val) = args {
+        add_structured_arg_touches(
+            arg_val,
+            class_op(tool_class),
+            Some(&call_id),
+            Some(step_id),
+            session_id,
+            agent,
+            ts,
+            emit,
+            touch_seen,
+        );
+    }
+    if let Some(raw_text) = preview_src {
+        let how_src = if tool_class == "shell" { "shell" } else { "prose" };
+        for (found, op, how) in mine_paths(Some(raw_text), class_op(tool_class), 15, how_src) {
+            add_touch(
+                emit,
+                Some(&found),
+                &op,
+                &how,
+                Some(&call_id),
+                Some(step_id),
+                session_id,
+                agent,
+                ts,
+                touch_seen,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VS Code Copilot Chat (`User/workspaceStorage/*/chatSessions/*.json|jsonl`)
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn iter_vscode_copilot(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in WalkDir::new(root)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_skip_entry(e))
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext_ok = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "json" || e == "jsonl");
+        if !ext_ok {
+            continue;
+        }
+        let parent_name = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_chat_dir = matches!(
+            parent_name,
+            "chatSessions" | "chatEditingSessions" | "emptyWindowChatSessions"
+        );
+        let root_itself_chat = p.parent().is_some_and(|d| d == root)
+            && p.file_name().and_then(|n| n.to_str()) != Some("workspace.json");
+        if (is_chat_dir || root_itself_chat) && seen.insert(p.to_path_buf()) {
+            found.push(p.to_path_buf());
+        }
+    }
+    sort_paths(&mut found);
+    found
+}
+
+fn read_vscode_workspace_folder(chat_file: &Path) -> Option<String> {
+    let ws_json = chat_file.parent()?.parent()?.join("workspace.json");
+    let raw = std::fs::read_to_string(ws_json).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let uri = val
+        .get("folder")
+        .or_else(|| val.get("workspace"))
+        .and_then(Value::as_str)?;
+    decode_file_uri(uri)
+}
+
+pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+    let mut emit = Emit::default();
+    let agent = AGENT_VSCODE_COPILOT;
+    let stem = strip_transcript_ext(path);
+    let mut raw_id = if stem.is_empty() {
+        short_path_hash(path)
+    } else {
+        stem.clone()
+    };
+
+    let raw_bytes = std::fs::read(path)?;
+    let raw_str = String::from_utf8_lossy(&raw_bytes);
+    let mut snapshot: Value = if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        // VS Code incremental JSONL writes kind=0 initial snapshot + kind=2 append requests.
+        let mut root = serde_json::Map::new();
+        let mut reqs: Vec<Value> = Vec::new();
+        for line in raw_str.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+                emit.bad_lines += 1;
+                continue;
+            };
+            let kind = obj.get("kind").and_then(Value::as_u64);
+            match kind {
+                Some(0) => {
+                    if let Some(Value::Object(v)) = obj.get("v") {
+                        root = v.clone();
+                        if let Some(Value::Array(existing)) = root.get("requests") {
+                            reqs.extend(existing.iter().cloned());
+                        }
+                    }
+                }
+                Some(2) => {
+                    let k = obj.get("k").and_then(Value::as_array);
+                    let is_req_append = k
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        == Some("requests");
+                    if is_req_append && let Some(v) = obj.get("v") {
+                        if let Some(arr) = v.as_array() {
+                            reqs.extend(arr.iter().cloned());
+                        } else if v.is_object() {
+                            reqs.push(v.clone());
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(r) = obj.get("requests").and_then(Value::as_array) {
+                        reqs.extend(r.iter().cloned());
+                    } else if obj.contains_key("message") && obj.contains_key("response") {
+                        reqs.push(Value::Object(obj));
+                    }
+                }
+            }
+        }
+        if !reqs.is_empty() {
+            root.insert("requests".to_string(), Value::Array(reqs));
+        }
+        Value::Object(root)
+    } else {
+        serde_json::from_str(&raw_str).unwrap_or_else(|_| {
+            emit.bad_lines += 1;
+            Value::Null
+        })
+    };
+
+    if let Some(sid) = extract_str(snapshot.get("sessionId")) {
+        raw_id = sid;
+    }
+    let session_id = format!("vscode-copilot:{raw_id}");
+    let thread_id = Some(raw_id.clone());
+    let title = opt_redacted_title(
+        extract_str(snapshot.get("customTitle"))
+            .or_else(|| extract_str(snapshot.get("title")))
+            .as_deref(),
+        text_mode,
+        &mut emit,
+    );
+    let project = read_vscode_workspace_folder(path).or_else(|| {
+        extract_str(snapshot.get("workspace"))
+            .or_else(|| extract_str(snapshot.get("cwd")))
+            .and_then(|s| decode_file_uri(&s))
+    });
+    let mut started_at = parse_ts(snapshot.get("creationDate"));
+    let mut ended_at = parse_ts(snapshot.get("lastMessageDate")).or(started_at);
+    let mut model = extract_str(snapshot.get("modelId"));
+
+    let mut seq: i64 = 0;
+    let mut n_tools: i64 = 0;
+    let mut prev_step_id: Option<String> = None;
+    let mut touch_seen = HashSet::new();
+
+    if let Some(requests) = snapshot.get_mut("requests").and_then(Value::as_array_mut) {
+        for req in requests {
+            let req_ts = parse_ts(req.get("timestamp")).or(started_at);
+            if let Some(t) = req_ts {
+                if started_at.is_none() || started_at.is_some_and(|cur| t < cur) {
+                    started_at = Some(t);
+                }
+                if ended_at.is_none() || ended_at.is_some_and(|cur| t > cur) {
+                    ended_at = Some(t);
+                }
+            }
+            if model.is_none() {
+                model = extract_str(req.get("modelId"));
+            }
+
+            let user_text = extract_str(req.get("message").and_then(|m| m.get("text")))
+                .or_else(|| extract_str(req.get("message")));
+            let user_step_id = if user_text.is_some() {
+                Some(push_step_with_tool(
+                    &mut emit,
+                    &session_id,
+                    agent,
+                    &mut seq,
+                    &mut prev_step_id,
+                    req_ts,
+                    "user",
+                    "user",
+                    user_text.as_deref(),
+                    None,
+                    text_mode,
+                ))
+            } else {
+                None
+            };
+
+            // Attached file variables count as observed reads.
+            if let Some(vars) = req
+                .get("variableData")
+                .and_then(|vd| vd.get("variables"))
+                .and_then(Value::as_array)
+            {
+                for var in vars {
+                    let uri = var
+                        .get("value")
+                        .and_then(|v| v.get("uri").or_else(|| v.get("path")).or(Some(v)))
+                        .and_then(Value::as_str);
+                    if let Some(u) = uri
+                        && let Some(norm) = decode_file_uri(u)
+                    {
+                        add_touch(
+                            &mut emit,
+                            Some(&norm),
+                            "read",
+                            "tool_arg",
+                            None,
+                            user_step_id.as_deref(),
+                            &session_id,
+                            agent,
+                            req_ts,
+                            &mut touch_seen,
+                        );
+                    }
+                }
+            }
+
+            struct PendingVsTool {
+                raw_tool: String,
+                native_cid: Option<String>,
+                args: Option<Value>,
+                ok: Option<bool>,
+            }
+            let mut asst_chunks: Vec<String> = Vec::new();
+            let mut pending_tools: Vec<PendingVsTool> = Vec::new();
+            let mut edit_paths: Vec<String> = Vec::new();
+
+            if let Some(resp) = req.get("response").and_then(Value::as_array) {
+                for part in resp {
+                    let kind = part.get("kind").and_then(Value::as_str).unwrap_or("");
+                    match kind {
+                        "toolInvocationSerialized" | "prepareToolInvocation" => {
+                            let raw_tool = extract_str(part.get("toolId"))
+                                .or_else(|| extract_str(part.get("toolName")))
+                                .unwrap_or_else(|| kind.to_string());
+                            let native_cid = extract_str(part.get("toolCallId"));
+                            let ok = part.get("isComplete").and_then(Value::as_bool);
+                            let args = part
+                                .get("invocationMessage")
+                                .or_else(|| part.get("toolSpecificData"))
+                                .or_else(|| part.get("input"))
+                                .cloned();
+                            pending_tools.push(PendingVsTool {
+                                raw_tool,
+                                native_cid,
+                                args,
+                                ok,
+                            });
+                        }
+                        "textEditGroup" | "workspaceEdit" => {
+                            if let Some(uri) = part
+                                .get("uri")
+                                .and_then(|u| u.get("path").or_else(|| u.get("fsPath")).or(Some(u)))
+                                .and_then(Value::as_str)
+                                && let Some(norm) = decode_file_uri(uri)
+                            {
+                                edit_paths.push(norm);
+                            }
+                        }
+                        _ => {
+                            if let Some(val_str) = extract_str(part.get("value")) {
+                                asst_chunks.push(val_str);
+                            } else if let Some(msg_str) =
+                                extract_str(part.get("content").and_then(|c| c.get("value")))
+                            {
+                                asst_chunks.push(msg_str);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let meta = req.get("result").and_then(|r| r.get("metadata"));
+            let usage = {
+                let in_t = extract_opt_i64(meta, &["promptTokens", "inputTokens", "input_tokens"]);
+                let out_t = extract_opt_i64(
+                    meta,
+                    &["outputTokens", "completionTokens", "output_tokens"],
+                );
+                if in_t.is_some() || out_t.is_some() {
+                    Some(TokenUsage {
+                        input_tokens: in_t,
+                        output_tokens: out_t,
+                        cache_write_tokens: None,
+                        cache_read_tokens: None,
+                        cost_usd: None,
+                        cost_source: None,
+                    })
+                } else {
+                    None
+                }
+            };
+
+            let asst_text = if asst_chunks.is_empty() {
+                None
+            } else {
+                Some(asst_chunks.join("\n"))
+            };
+            let asst_step_id = if asst_text.is_some()
+                || !pending_tools.is_empty()
+                || !edit_paths.is_empty()
+                || usage.is_some()
+            {
+                Some(push_step_with_tool(
+                    &mut emit,
+                    &session_id,
+                    agent,
+                    &mut seq,
+                    &mut prev_step_id,
+                    req_ts,
+                    "assistant",
+                    "assistant",
+                    asst_text.as_deref(),
+                    usage,
+                    text_mode,
+                ))
+            } else {
+                None
+            };
+
+            if let Some(ref st_id) = asst_step_id {
+                for (idx, item) in pending_tools.into_iter().enumerate() {
+                    let preview = item.args.as_ref().map(|a| {
+                        a.as_str()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| py_json_dumps(a))
+                    });
+                    record_tool_call(
+                        &mut emit,
+                        &mut touch_seen,
+                        &session_id,
+                        agent,
+                        st_id,
+                        idx,
+                        &item.raw_tool,
+                        item.native_cid,
+                        item.args.as_ref(),
+                        preview.as_deref(),
+                        item.ok,
+                        req_ts,
+                        text_mode,
+                    );
+                    n_tools += 1;
+                }
+                for p in edit_paths {
+                    add_touch(
+                        &mut emit,
+                        Some(&p),
+                        "edit",
+                        "tool_arg",
+                        None,
+                        Some(st_id),
+                        &session_id,
+                        agent,
+                        req_ts,
+                        &mut touch_seen,
+                    );
+                }
+                if let Some(ref txt) = asst_text {
+                    for (found, op, how) in mine_paths(Some(txt), "read", 15, "prose") {
+                        add_touch(
+                            &mut emit,
+                            Some(&found),
+                            &op,
+                            &how,
+                            None,
+                            Some(st_id),
+                            &session_id,
+                            agent,
+                            req_ts,
+                            &mut touch_seen,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    resolve_relative(&mut emit, project.as_deref());
+    let workspace_original = project.clone();
+    let project_key = project.as_deref().map(path_key);
+    emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: agent.to_string(),
+        source_path: path.to_string_lossy().into_owned(),
+        title,
+        started_at,
+        ended_at,
+        project,
+        project_key,
+        git_branch: None,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: seq,
+        n_tool_calls: n_tools,
+        cli_version: Some("vscode-copilot".to_string()),
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
+    });
+
+    Ok(emit)
+}
+
+// ---------------------------------------------------------------------------
+// Cline / Roo Code / Kilo Code (`.../tasks/<task-id>/api_conversation_history.json`)
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn iter_cline(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut seen_task_dirs = HashSet::new();
+    let mut fallback_ui: Vec<PathBuf> = Vec::new();
+
+    for entry in WalkDir::new(root)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_skip_entry(e))
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(task_dir) = p.parent() else {
+            continue;
+        };
+        if fname == "api_conversation_history.json" {
+            seen_task_dirs.insert(task_dir.to_path_buf());
+            found.push(p.to_path_buf());
+        } else if fname == "ui_messages.json" {
+            fallback_ui.push(p.to_path_buf());
+        }
+    }
+
+    for ui_path in fallback_ui {
+        if let Some(task_dir) = ui_path.parent()
+            && !seen_task_dirs.contains(task_dir)
+        {
+            found.push(ui_path);
+        }
+    }
+    sort_paths(&mut found);
+    found
+}
+
+fn cline_variant(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("roo-cline") || lower.contains("rooveterinaryinc") || lower.contains("roo-code") {
+        "roo-code".to_string()
+    } else if lower.contains("kilocode") || lower.contains("kilo-code") {
+        "kilo-code".to_string()
+    } else {
+        "cline".to_string()
+    }
+}
+
+pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+    let mut emit = Emit::default();
+    let agent = AGENT_CLINE;
+    let task_dir = path.parent();
+    let task_id = task_dir
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| short_path_hash(path));
+    let session_id = format!("cline:{task_id}");
+    let thread_id = Some(task_id);
+    let variant = cline_variant(path);
+
+    let mut model: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut title_raw: Option<String> = None;
+    let mut started_at: Option<NaiveDateTime> = None;
+    let mut ended_at: Option<NaiveDateTime> = None;
+    let mut context_files: Vec<String> = Vec::new();
+    let mut ui_usage_entries: Vec<(Option<NaiveDateTime>, TokenUsage)> = Vec::new();
+
+    if let Some(tdir) = task_dir {
+        let meta_path = tdir.join("task_metadata.json");
+        if let Ok(raw) = std::fs::read_to_string(&meta_path)
+            && let Ok(meta_val) = serde_json::from_str::<Value>(&raw)
+        {
+            project = extract_str(meta_val.get("cwd"))
+                .or_else(|| extract_str(meta_val.get("workspace")))
+                .and_then(|s| decode_file_uri(&s));
+            if let Some(files) = meta_val.get("files_in_context").and_then(Value::as_array) {
+                for f in files {
+                    if let Some(p) = f.get("path").and_then(Value::as_str).or_else(|| f.as_str()) {
+                        context_files.push(p.to_string());
+                    }
+                }
+            }
+            if let Some(musage) = meta_val.get("model_usage").and_then(Value::as_array) {
+                for entry in musage {
+                    if model.is_none() {
+                        model = extract_str(entry.get("model_id"))
+                            .or_else(|| extract_str(entry.get("modelId")));
+                    }
+                    if let Some(ts) = parse_ts(entry.get("ts")) {
+                        if started_at.is_none() || started_at.is_some_and(|cur| ts < cur) {
+                            started_at = Some(ts);
+                        }
+                        if ended_at.is_none() || ended_at.is_some_and(|cur| ts > cur) {
+                            ended_at = Some(ts);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ui_path = tdir.join("ui_messages.json");
+        if let Ok(raw) = std::fs::read_to_string(&ui_path)
+            && let Ok(Value::Array(msgs)) = serde_json::from_str::<Value>(&raw)
+        {
+            for msg in &msgs {
+                let ts = parse_ts(msg.get("ts"));
+                if let Some(t) = ts {
+                    if started_at.is_none() || started_at.is_some_and(|cur| t < cur) {
+                        started_at = Some(t);
+                    }
+                    if ended_at.is_none() || ended_at.is_some_and(|cur| t > cur) {
+                        ended_at = Some(t);
+                    }
+                }
+                let say = msg.get("say").and_then(Value::as_str).unwrap_or("");
+                if say == "task" && title_raw.is_none() {
+                    title_raw = extract_str(msg.get("text"));
+                } else if say == "api_req_started"
+                    && let Some(txt) = msg.get("text").and_then(Value::as_str)
+                    && let Ok(req_info) = serde_json::from_str::<Value>(txt)
+                {
+                    let in_t = extract_opt_i64(Some(&req_info), &["tokensIn", "inputTokens"]);
+                    let out_t = extract_opt_i64(Some(&req_info), &["tokensOut", "outputTokens"]);
+                    let cw_t = extract_opt_i64(Some(&req_info), &["cacheWrites"]);
+                    let cr_t = extract_opt_i64(Some(&req_info), &["cacheReads"]);
+                    let cost_usd = extract_opt_f64(Some(&req_info), &["cost"]);
+                    if in_t.is_some() || out_t.is_some() || cost_usd.is_some() {
+                        ui_usage_entries.push((
+                            ts,
+                            TokenUsage {
+                                input_tokens: in_t,
+                                output_tokens: out_t,
+                                cache_write_tokens: cw_t,
+                                cache_read_tokens: cr_t,
+                                cost_usd,
+                                cost_source: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_main = std::fs::read_to_string(path)?;
+    let parsed_main: Value = serde_json::from_str(&raw_main).unwrap_or_else(|_| {
+        emit.bad_lines += 1;
+        Value::Null
+    });
+
+    let is_ui_fallback = path.file_name().and_then(|n| n.to_str()) == Some("ui_messages.json");
+    let mut seq: i64 = 0;
+    let mut n_tools: i64 = 0;
+    let mut prev_step_id: Option<String> = None;
+    let mut touch_seen = HashSet::new();
+    let mut usage_idx = 0usize;
+
+    if let Some(items) = parsed_main.as_array() {
+        for item in items {
+            if is_ui_fallback {
+                let ts = parse_ts(item.get("ts"));
+                let role = if item.get("say").and_then(Value::as_str) == Some("user_feedback")
+                    || item.get("say").and_then(Value::as_str) == Some("task")
+                {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let text = extract_str(item.get("text"));
+                if role == "user" && title_raw.is_none() {
+                    title_raw = text.clone();
+                }
+                if text.is_some() {
+                    let st_id = push_step_with_tool(
+                        &mut emit,
+                        &session_id,
+                        agent,
+                        &mut seq,
+                        &mut prev_step_id,
+                        ts,
+                        role,
+                        role,
+                        text.as_deref(),
+                        None,
+                        text_mode,
+                    );
+                    for (found, op, how) in mine_paths(text.as_deref(), "read", 15, "prose") {
+                        add_touch(
+                            &mut emit,
+                            Some(&found),
+                            &op,
+                            &how,
+                            None,
+                            Some(&st_id),
+                            &session_id,
+                            agent,
+                            ts,
+                            &mut touch_seen,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let role = item
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            let content = item.get("content");
+            let flat_text = blocks_text(content);
+            if role == "user" && title_raw.is_none() && !flat_text.trim().is_empty() {
+                title_raw = Some(flat_text.clone());
+            }
+
+            let mut tools_in_turn: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
+            let mut results_in_turn: Vec<(Option<String>, String, Option<bool>)> = Vec::new();
+            if let Some(arr) = content.and_then(Value::as_array) {
+                for block in arr {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    match btype {
+                        "tool_use" => {
+                            let raw_tool = extract_str(block.get("name"))
+                                .unwrap_or_else(|| "tool".to_string());
+                            let native_id = extract_str(block.get("id"));
+                            let args = block.get("input").cloned();
+                            tools_in_turn.push((raw_tool, native_id, args));
+                        }
+                        "tool_result" => {
+                            let call_ref = extract_str(block.get("tool_use_id"));
+                            let is_err = block.get("is_error").and_then(Value::as_bool);
+                            let res_txt = blocks_text(block.get("content"));
+                            results_in_turn.push((call_ref, res_txt, is_err));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let step_ts = if role == "assistant" && usage_idx < ui_usage_entries.len() {
+                ui_usage_entries[usage_idx].0.or(started_at)
+            } else {
+                parse_ts(item.get("ts")).or(started_at)
+            };
+            let usage = if role == "assistant" && usage_idx < ui_usage_entries.len() {
+                let u = ui_usage_entries[usage_idx].1;
+                usage_idx += 1;
+                Some(u)
+            } else {
+                None
+            };
+
+            let st_id = push_step_with_tool(
+                &mut emit,
+                &session_id,
+                agent,
+                &mut seq,
+                &mut prev_step_id,
+                step_ts,
+                role,
+                role,
+                if flat_text.is_empty() {
+                    None
+                } else {
+                    Some(&flat_text)
+                },
+                usage,
+                text_mode,
+            );
+
+            for (idx, (raw_tool, native_cid, args)) in tools_in_turn.into_iter().enumerate() {
+                let preview = args.as_ref().map(|a| {
+                    a.get("path")
+                        .or_else(|| a.get("command"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| py_json_dumps(a))
+                });
+                record_tool_call(
+                    &mut emit,
+                    &mut touch_seen,
+                    &session_id,
+                    agent,
+                    &st_id,
+                    idx,
+                    &raw_tool,
+                    native_cid,
+                    args.as_ref(),
+                    preview.as_deref(),
+                    None,
+                    step_ts,
+                    text_mode,
+                );
+                n_tools += 1;
+            }
+
+            for (call_ref, res_txt, is_err) in results_in_turn {
+                if let Some(ref cid_ref) = call_ref
+                    && let Some(tc) = emit
+                        .tool_calls
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.native_call_id.as_deref() == Some(cid_ref.as_str()))
+                {
+                    tc.ok = Some(!is_err.unwrap_or_else(|| looks_failed_text(Some(&res_txt))));
+                }
+            }
+        }
+    }
+
+    for ctx_file in context_files {
+        add_touch(
+            &mut emit,
+            Some(&ctx_file),
+            "read",
+            "tool_arg",
+            None,
+            prev_step_id.as_deref(),
+            &session_id,
+            agent,
+            started_at,
+            &mut touch_seen,
+        );
+    }
+
+    let title = opt_redacted_title(title_raw.as_deref(), text_mode, &mut emit);
+    resolve_relative(&mut emit, project.as_deref());
+    let workspace_original = project.clone();
+    let project_key = project.as_deref().map(path_key);
+
+    emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: agent.to_string(),
+        source_path: path.to_string_lossy().into_owned(),
+        title,
+        started_at,
+        ended_at,
+        project,
+        project_key,
+        git_branch: None,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: seq,
+        n_tool_calls: n_tools,
+        cli_version: Some(variant),
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
+    });
+
+    Ok(emit)
+}
+
+// ---------------------------------------------------------------------------
+// Windsurf (`~/.codeium/windsurf/cascade/*.json|jsonl`)
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn iter_windsurf(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in WalkDir::new(root)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_skip_entry(e))
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext_ok = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "json" || e == "jsonl");
+        if !ext_ok {
+            continue;
+        }
+        let in_cascade = p.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("cascade") || s.eq_ignore_ascii_case("conversations"))
+        });
+        let direct = p.parent().is_some_and(|d| d == root);
+        if (in_cascade || direct) && seen.insert(p.to_path_buf()) {
+            found.push(p.to_path_buf());
+        }
+    }
+    sort_paths(&mut found);
+    found
+}
+
+pub fn parse_windsurf(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+    let mut emit = Emit::default();
+    let agent = AGENT_WINDSURF;
+    let stem = strip_transcript_ext(path);
+    let mut raw_id = if stem.is_empty() {
+        short_path_hash(path)
+    } else {
+        stem
+    };
+
+    let mut records: Vec<serde_json::Map<String, Value>> = Vec::new();
+    let mut title_raw: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut started_at: Option<NaiveDateTime> = None;
+    let mut ended_at: Option<NaiveDateTime> = None;
+
+    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        read_jsonl_records(path, &mut emit, |_, rec| {
+            if let Some(cid) = extract_str(rec.get("cascadeId").or_else(|| rec.get("sessionId"))) {
+                raw_id = cid;
+            }
+            if title_raw.is_none() {
+                title_raw = extract_str(rec.get("title"));
+            }
+            if project.is_none() {
+                project = extract_str(rec.get("workspace").or_else(|| rec.get("cwd")))
+                    .and_then(|s| decode_file_uri(&s));
+            }
+            if model.is_none() {
+                model = extract_str(rec.get("model"));
+            }
+            records.push(rec.clone());
+        })?;
+    } else {
+        let raw_str = std::fs::read_to_string(path)?;
+        match serde_json::from_str::<Value>(&raw_str) {
+            Ok(Value::Object(obj)) => {
+                if let Some(cid) = extract_str(obj.get("cascadeId").or_else(|| obj.get("id"))) {
+                    raw_id = cid;
+                }
+                title_raw = extract_str(obj.get("title"));
+                project = extract_str(obj.get("workspace").or_else(|| obj.get("cwd")))
+                    .and_then(|s| decode_file_uri(&s));
+                model = extract_str(obj.get("model"));
+                started_at = parse_ts(obj.get("createdAt").or_else(|| obj.get("startedAt")));
+                ended_at = parse_ts(obj.get("updatedAt").or_else(|| obj.get("endedAt")));
+                let arr = obj
+                    .get("steps")
+                    .or_else(|| obj.get("messages"))
+                    .or_else(|| obj.get("trajectory"))
+                    .and_then(Value::as_array);
+                if let Some(items) = arr {
+                    for it in items {
+                        if let Some(m) = it.as_object() {
+                            records.push(m.clone());
+                        }
+                    }
+                }
+            }
+            Ok(Value::Array(arr)) => {
+                for it in arr {
+                    if let Some(m) = it.as_object() {
+                        records.push(m.clone());
+                    }
+                }
+            }
+            _ => emit.bad_lines += 1,
+        }
+    }
+
+    let session_id = format!("windsurf:{raw_id}");
+    let thread_id = Some(raw_id);
+    let mut seq: i64 = 0;
+    let mut n_tools: i64 = 0;
+    let mut prev_step_id: Option<String> = None;
+    let mut touch_seen = HashSet::new();
+
+    for rec in records {
+        let ts = parse_ts(rec.get("timestamp").or_else(|| rec.get("createdAt"))).or(started_at);
+        if let Some(t) = ts {
+            if started_at.is_none() || started_at.is_some_and(|c| t < c) {
+                started_at = Some(t);
+            }
+            if ended_at.is_none() || ended_at.is_some_and(|c| t > c) {
+                ended_at = Some(t);
+            }
+        }
+        if model.is_none() {
+            model = extract_str(rec.get("model"));
+        }
+        let kind = extract_str(rec.get("type").or_else(|| rec.get("kind")))
+            .unwrap_or_else(|| "message".to_string());
+        let role = extract_str(rec.get("role")).unwrap_or_else(|| {
+            if kind.to_ascii_lowercase().contains("user") {
+                "user".to_string()
+            } else if kind.to_ascii_lowercase().contains("tool") {
+                "tool".to_string()
+            } else {
+                "assistant".to_string()
+            }
+        });
+        let text = extract_str(
+            rec.get("text")
+                .or_else(|| rec.get("content"))
+                .or_else(|| rec.get("markdown")),
+        )
+        .or_else(|| {
+            let b = blocks_text(rec.get("content"));
+            if b.trim().is_empty() { None } else { Some(b) }
+        });
+
+        let step_id = push_step_with_tool(
+            &mut emit,
+            &session_id,
+            agent,
+            &mut seq,
+            &mut prev_step_id,
+            ts,
+            &role,
+            &kind,
+            text.as_deref(),
+            None,
+            text_mode,
+        );
+
+        let tool_name = extract_str(rec.get("toolName").or_else(|| rec.get("tool")));
+        if let Some(tname) = tool_name {
+            let args = rec.get("args").or_else(|| rec.get("input")).or_else(|| rec.get("arguments"));
+            let preview = args
+                .map(py_json_dumps)
+                .or_else(|| extract_str(rec.get("filePath")).or_else(|| extract_str(rec.get("path"))));
+            let ok = rec.get("ok").and_then(Value::as_bool).or_else(|| {
+                rec.get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.eq_ignore_ascii_case("error") && !s.eq_ignore_ascii_case("failed"))
+            });
+            record_tool_call(
+                &mut emit,
+                &mut touch_seen,
+                &session_id,
+                agent,
+                &step_id,
+                0,
+                &tname,
+                extract_str(rec.get("toolCallId")),
+                args,
+                preview.as_deref(),
+                ok,
+                ts,
+                text_mode,
+            );
+            n_tools += 1;
+        }
+        if let Some(fpath) = extract_str(
+            rec.get("filePath")
+                .or_else(|| rec.get("path"))
+                .or_else(|| rec.get("AbsolutePath")),
+        ) {
+            let op = if kind.to_ascii_lowercase().contains("edit")
+                || kind.to_ascii_lowercase().contains("write")
+            {
+                "edit"
+            } else {
+                "read"
+            };
+            add_touch(
+                &mut emit,
+                Some(&fpath),
+                op,
+                "tool_arg",
+                None,
+                Some(&step_id),
+                &session_id,
+                agent,
+                ts,
+                &mut touch_seen,
+            );
+        } else if let Some(ref txt) = text {
+            for (found, op, how) in mine_paths(Some(txt), "read", 15, "prose") {
+                add_touch(
+                    &mut emit,
+                    Some(&found),
+                    &op,
+                    &how,
+                    None,
+                    Some(&step_id),
+                    &session_id,
+                    agent,
+                    ts,
+                    &mut touch_seen,
+                );
+            }
+        }
+    }
+
+    let title = opt_redacted_title(title_raw.as_deref(), text_mode, &mut emit);
+    resolve_relative(&mut emit, project.as_deref());
+    let workspace_original = project.clone();
+    let project_key = project.as_deref().map(path_key);
+    emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: agent.to_string(),
+        source_path: path.to_string_lossy().into_owned(),
+        title,
+        started_at,
+        ended_at,
+        project,
+        project_key,
+        git_branch: None,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: seq,
+        n_tool_calls: n_tools,
+        cli_version: Some("windsurf-cascade".to_string()),
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
+    });
+
+    Ok(emit)
+}
+
+// ---------------------------------------------------------------------------
+// Aider (`.aider.chat.history.md`)
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn iter_aider(root: &Path) -> Vec<PathBuf> {
+    if root.is_file() {
+        return vec![root.to_path_buf()];
+    }
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for entry in WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_skip_entry(e))
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && (name == ".aider.chat.history.md"
+                || (name.starts_with(".aider") && name.ends_with(".md"))
+                || (name.contains("aider") && name.ends_with("history.md")))
+        {
+            found.push(p.to_path_buf());
+        }
+    }
+    sort_paths(&mut found);
+    found
+}
+
+fn infer_aider_project(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if parent == super::home_dir() {
+        return None;
+    }
+    normalize_path(Some(&parent.to_string_lossy()))
+}
+
+pub fn parse_aider(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+    let mut emit = Emit::default();
+    let agent = AGENT_AIDER;
+    let raw = std::fs::read_to_string(path)?;
+    let path_hash = short_path_hash(path);
+    let shared_thread = Some(path_hash.clone());
+    let project = infer_aider_project(path);
+    let workspace_original = project.clone();
+    let project_key = project.as_deref().map(path_key);
+
+    struct AiderBlock {
+        started_at: Option<NaiveDateTime>,
+        lines: Vec<String>,
+    }
+
+    let mut blocks: Vec<AiderBlock> = Vec::new();
+    for line in raw.lines() {
+        if let Some(ts_part) = line.strip_prefix("# aider chat started at ") {
+            blocks.push(AiderBlock {
+                started_at: parse_ts_str(ts_part.trim()),
+                lines: Vec::new(),
+            });
+        } else {
+            if blocks.is_empty() {
+                blocks.push(AiderBlock {
+                    started_at: None,
+                    lines: Vec::new(),
+                });
+            }
+            if let Some(last) = blocks.last_mut() {
+                last.lines.push(line.to_string());
+            }
+        }
+    }
+
+    if blocks.is_empty() || blocks.iter().all(|b| b.lines.iter().all(|l| l.trim().is_empty())) {
+        return Ok(emit);
+    }
+
+    for (idx, block) in blocks.into_iter().enumerate() {
+        let has_content = block.lines.iter().any(|l| !l.trim().is_empty());
+        if !has_content {
+            continue;
+        }
+        let session_id = format!("aider:{path_hash}:{idx}");
+        let started_at = block.started_at;
+        let mut seq: i64 = 0;
+        let mut n_tools: i64 = 0;
+        let mut prev_step_id: Option<String> = None;
+        let mut touch_seen = HashSet::new();
+        let mut model: Option<String> = None;
+        let mut title_raw: Option<String> = None;
+
+        let mut s_emit = Emit::default();
+        // Partition block lines into system (`> `), user (`#### `), and assistant turns.
+        let mut cur_role = "assistant";
+        let mut cur_buf: Vec<String> = Vec::new();
+
+        let flush_turn = |role: &str,
+                          buf: &mut Vec<String>,
+                          emit: &mut Emit,
+                          seq: &mut i64,
+                          prev_step_id: &mut Option<String>,
+                          n_tools: &mut i64,
+                          touch_seen: &mut HashSet<(String, String)>,
+                          model: &mut Option<String>,
+                          title_raw: &mut Option<String>| {
+            let joined = buf.join("\n");
+            buf.clear();
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if role == "user" && title_raw.is_none() {
+                *title_raw = Some(trimmed.lines().next().unwrap_or(trimmed).to_string());
+            }
+            if role == "system" {
+                for l in trimmed.lines() {
+                    if let Some(m) = l.strip_prefix("Model:") {
+                        let first_tok = m.split_whitespace().next().unwrap_or("").trim();
+                        if !first_tok.is_empty() {
+                            *model = Some(first_tok.to_string());
+                        }
+                    }
+                }
+            }
+
+            let step_id = push_step_with_tool(
+                emit,
+                &session_id,
+                agent,
+                seq,
+                prev_step_id,
+                started_at,
+                role,
+                role,
+                Some(trimmed),
+                None,
+                text_mode,
+            );
+
+            if role == "user" {
+                let mut call_seq: usize = 0;
+                for line in trimmed.lines() {
+                    let line_t = line.trim();
+                    if let Some(rest) = line_t.strip_prefix("/add ") {
+                        for p in rest.split_whitespace() {
+                            let cidx = call_seq;
+                            call_seq += 1;
+                            record_tool_call(
+                                emit,
+                                touch_seen,
+                                &session_id,
+                                agent,
+                                &step_id,
+                                cidx,
+                                "/add",
+                                None,
+                                None,
+                                Some(p),
+                                Some(true),
+                                started_at,
+                                text_mode,
+                            );
+                            add_touch(
+                                emit,
+                                Some(p),
+                                "read",
+                                "tool_arg",
+                                Some(&format!("{step_id}:t{cidx}")),
+                                Some(&step_id),
+                                &session_id,
+                                agent,
+                                started_at,
+                                touch_seen,
+                            );
+                            *n_tools += 1;
+                        }
+                    } else if let Some(rest) = line_t.strip_prefix("/read-only ") {
+                        for p in rest.split_whitespace() {
+                            add_touch(
+                                emit,
+                                Some(p),
+                                "read",
+                                "tool_arg",
+                                None,
+                                Some(&step_id),
+                                &session_id,
+                                agent,
+                                started_at,
+                                touch_seen,
+                            );
+                        }
+                    } else if let Some(cmd) = line_t.strip_prefix("/run ") {
+                        let cidx = call_seq;
+                        call_seq += 1;
+                        record_tool_call(
+                            emit,
+                            touch_seen,
+                            &session_id,
+                            agent,
+                            &step_id,
+                            cidx,
+                            "/run",
+                            None,
+                            None,
+                            Some(cmd),
+                            None,
+                            started_at,
+                            text_mode,
+                        );
+                        *n_tools += 1;
+                    }
+                }
+            } else if role == "system" {
+                for l in trimmed.lines() {
+                    if let Some(p) = l
+                        .strip_prefix("Applied edit to ")
+                        .or_else(|| l.strip_prefix("Created "))
+                    {
+                        add_touch(
+                            emit,
+                            Some(p.trim()),
+                            "edit",
+                            "header",
+                            None,
+                            Some(&step_id),
+                            &session_id,
+                            agent,
+                            started_at,
+                            touch_seen,
+                        );
+                    }
+                }
+            } else {
+                for (found, op, how) in mine_paths(Some(trimmed), "read", 20, "prose") {
+                    add_touch(
+                        emit,
+                        Some(&found),
+                        &op,
+                        &how,
+                        None,
+                        Some(&step_id),
+                        &session_id,
+                        agent,
+                        started_at,
+                        touch_seen,
+                    );
+                }
+            }
+        };
+
+        for line in block.lines {
+            if let Some(user_line) = line.strip_prefix("#### ") {
+                if cur_role != "user" {
+                    flush_turn(
+                        cur_role,
+                        &mut cur_buf,
+                        &mut s_emit,
+                        &mut seq,
+                        &mut prev_step_id,
+                        &mut n_tools,
+                        &mut touch_seen,
+                        &mut model,
+                        &mut title_raw,
+                    );
+                    cur_role = "user";
+                }
+                cur_buf.push(user_line.to_string());
+            } else if let Some(sys_line) = line.strip_prefix("> ") {
+                if cur_role != "system" {
+                    flush_turn(
+                        cur_role,
+                        &mut cur_buf,
+                        &mut s_emit,
+                        &mut seq,
+                        &mut prev_step_id,
+                        &mut n_tools,
+                        &mut touch_seen,
+                        &mut model,
+                        &mut title_raw,
+                    );
+                    cur_role = "system";
+                }
+                cur_buf.push(sys_line.to_string());
+            } else {
+                if cur_role != "assistant" {
+                    flush_turn(
+                        cur_role,
+                        &mut cur_buf,
+                        &mut s_emit,
+                        &mut seq,
+                        &mut prev_step_id,
+                        &mut n_tools,
+                        &mut touch_seen,
+                        &mut model,
+                        &mut title_raw,
+                    );
+                    cur_role = "assistant";
+                }
+                cur_buf.push(line);
+            }
+        }
+        flush_turn(
+            cur_role,
+            &mut cur_buf,
+            &mut s_emit,
+            &mut seq,
+            &mut prev_step_id,
+            &mut n_tools,
+            &mut touch_seen,
+            &mut model,
+            &mut title_raw,
+        );
+
+        let title = opt_redacted_title(title_raw.as_deref(), text_mode, &mut s_emit);
+        s_emit.sessions.push(SessionRow {
+            session_id,
+            thread_id: shared_thread.clone(),
+            agent: agent.to_string(),
+            source_path: path.to_string_lossy().into_owned(),
+            title,
+            started_at,
+            ended_at: started_at,
+            project: project.clone(),
+            project_key: project_key.clone(),
+            git_branch: None,
+            model,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: seq,
+            n_tool_calls: n_tools,
+            cli_version: Some("aider".to_string()),
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: workspace_original.clone(),
+        });
+        resolve_relative(&mut s_emit, project.as_deref());
+        emit.extend(s_emit);
+    }
+
+    Ok(emit)
+}
+
+// ---------------------------------------------------------------------------
+// Zed Threads (`threads.db` with zstd JSON blobs, or `.json` thread exports)
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn iter_zed(root: &Path) -> Vec<PathBuf> {
+    if root.is_file() {
+        return vec![root.to_path_buf()];
+    }
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in WalkDir::new(root)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_skip_entry(e))
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if (name == "threads.db" || name.ends_with(".zed.json") || ext == "json")
+            && seen.insert(p.to_path_buf())
+        {
+            found.push(p.to_path_buf());
+        }
+    }
+    sort_paths(&mut found);
+    found
+}
+
+fn decode_zed_payload(data: &[u8], data_type: Option<&str>) -> std::io::Result<Value> {
+    let is_zstd = data_type.is_some_and(|t| t.eq_ignore_ascii_case("zstd"))
+        || data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
+    let raw_bytes = if is_zstd {
+        let dec = zstd::stream::read::Decoder::new(data)?;
+        let mut buf = Vec::new();
+        let read_n = dec
+            .take((MAX_ZED_DECOMPRESSED_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if read_n > MAX_ZED_DECOMPRESSED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Zed zstd thread payload exceeds 16 MiB cap",
+            ));
+        }
+        buf
+    } else {
+        if data.len() > MAX_ZED_DECOMPRESSED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Zed JSON thread payload exceeds 16 MiB cap",
+            ));
+        }
+        data.to_vec()
+    };
+    let text = String::from_utf8_lossy(&raw_bytes);
+    serde_json::from_str(&text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn ingest_zed_thread_obj(
+    emit: &mut Emit,
+    raw_id: String,
+    source_path: &Path,
+    summary_hint: Option<String>,
+    updated_hint: Option<NaiveDateTime>,
+    obj: &Value,
+    text_mode: TextMode,
+) {
+    let mut s_emit = Emit::default();
+    let agent = AGENT_ZED;
+    let session_id = format!("zed:{raw_id}");
+    let thread_id = Some(raw_id);
+    let title_raw = extract_str(obj.get("title").or_else(|| obj.get("summary"))).or(summary_hint);
+    let title = opt_redacted_title(title_raw.as_deref(), text_mode, &mut s_emit);
+    let project = extract_str(obj.get("cwd").or_else(|| obj.get("workspace")))
+        .or_else(|| {
+            obj.get("worktree_snapshots")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|w| w.get("worktree_path").or(Some(w)))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .and_then(|s| decode_file_uri(&s));
+
+    let model = extract_str(obj.get("model")).or_else(|| {
+        obj.get("model")
+            .and_then(Value::as_object)
+            .and_then(|m| extract_str(m.get("model")))
+    });
+
+    let mut started_at = parse_ts(obj.get("created_at").or_else(|| obj.get("started_at")));
+    let mut ended_at = parse_ts(obj.get("updated_at")).or(updated_hint);
+
+    let mut seq: i64 = 0;
+    let mut n_tools: i64 = 0;
+    let mut prev_step_id: Option<String> = None;
+    let mut touch_seen = HashSet::new();
+
+    if let Some(messages) = obj
+        .get("messages")
+        .or_else(|| obj.get("turns"))
+        .and_then(Value::as_array)
+    {
+        for msg in messages {
+            let mobj = msg.get("User").or_else(|| msg.get("Agent")).unwrap_or(msg);
+            let ts = parse_ts(mobj.get("timestamp").or_else(|| mobj.get("created_at")))
+                .or(started_at)
+                .or(ended_at);
+            if let Some(t) = ts {
+                if started_at.is_none() || started_at.is_some_and(|c| t < c) {
+                    started_at = Some(t);
+                }
+                if ended_at.is_none() || ended_at.is_some_and(|c| t > c) {
+                    ended_at = Some(t);
+                }
+            }
+            let role = if msg.get("User").is_some() {
+                "user".to_string()
+            } else if msg.get("Agent").is_some() {
+                "assistant".to_string()
+            } else {
+                extract_str(mobj.get("role")).unwrap_or_else(|| "assistant".to_string())
+            };
+
+            let mut text_parts = Vec::new();
+            let mut tools = Vec::new();
+            if let Some(txt) = extract_str(mobj.get("text").or_else(|| mobj.get("content"))) {
+                text_parts.push(txt);
+            } else if let Some(arr) = mobj.get("content").and_then(Value::as_array) {
+                for part in arr {
+                    if let Some(s) = part.as_str() {
+                        text_parts.push(s.to_string());
+                    } else if let Some(s) = extract_str(part.get("Text").or_else(|| part.get("text"))) {
+                        text_parts.push(s);
+                    } else if let Some(tu) = part.get("ToolUse").or_else(|| {
+                        if part.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            Some(part)
+                        } else {
+                            None
+                        }
+                    }) {
+                        let name = extract_str(tu.get("name")).unwrap_or_else(|| "tool".to_string());
+                        let cid = extract_str(tu.get("id"));
+                        let input = tu.get("input").cloned();
+                        tools.push((name, cid, input));
+                    }
+                }
+            }
+            if let Some(tu_arr) = mobj.get("tool_uses").and_then(Value::as_array) {
+                for tu in tu_arr {
+                    let name = extract_str(tu.get("name")).unwrap_or_else(|| "tool".to_string());
+                    let cid = extract_str(tu.get("id"));
+                    let input = tu.get("input").cloned();
+                    tools.push((name, cid, input));
+                }
+            }
+
+            let joined = text_parts.join("\n");
+            let step_id = push_step_with_tool(
+                &mut s_emit,
+                &session_id,
+                agent,
+                &mut seq,
+                &mut prev_step_id,
+                ts,
+                &role,
+                &role,
+                if joined.trim().is_empty() {
+                    None
+                } else {
+                    Some(&joined)
+                },
+                None,
+                text_mode,
+            );
+            for (idx, (tname, cid, input)) in tools.into_iter().enumerate() {
+                let preview = input.as_ref().map(py_json_dumps);
+                record_tool_call(
+                    &mut s_emit,
+                    &mut touch_seen,
+                    &session_id,
+                    agent,
+                    &step_id,
+                    idx,
+                    &tname,
+                    cid,
+                    input.as_ref(),
+                    preview.as_deref(),
+                    None,
+                    ts,
+                    text_mode,
+                );
+                n_tools += 1;
+            }
+            if !joined.trim().is_empty() {
+                for (found, op, how) in mine_paths(Some(&joined), "read", 15, "prose") {
+                    add_touch(
+                        &mut s_emit,
+                        Some(&found),
+                        &op,
+                        &how,
+                        None,
+                        Some(&step_id),
+                        &session_id,
+                        agent,
+                        ts,
+                        &mut touch_seen,
+                    );
+                }
+            }
+        }
+    }
+
+    resolve_relative(&mut s_emit, project.as_deref());
+    let workspace_original = project.clone();
+    let project_key = project.as_deref().map(path_key);
+    s_emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: agent.to_string(),
+        source_path: source_path.to_string_lossy().into_owned(),
+        title,
+        started_at,
+        ended_at,
+        project,
+        project_key,
+        git_branch: None,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: seq,
+        n_tool_calls: n_tools,
+        cli_version: Some("zed".to_string()),
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original,
+    });
+    emit.extend(s_emit);
+}
+
+pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+    let mut emit = Emit::default();
+    if path.extension().and_then(|e| e.to_str()) == Some("db") {
+        let ro = ReadOnlySqlite::open(path)?;
+        let cols = sqlite_table_columns(&ro.conn, "threads");
+        if !cols.contains("id") || !cols.contains("data") {
+            return Ok(emit);
+        }
+        let dt_expr = if cols.contains("data_type") {
+            "data_type"
+        } else {
+            "'json'"
+        };
+        let sum_expr = if cols.contains("summary") {
+            "summary"
+        } else {
+            "NULL"
+        };
+        let upd_expr = if cols.contains("updated_at") {
+            "updated_at"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT id, {sum_expr}, {upd_expr}, {dt_expr}, data FROM threads ORDER BY id"
+        );
+        let mut stmt = ro
+            .conn
+            .prepare(&sql)
+            .map_err(|e| std::io::Error::other(format!("preparing zed threads query: {e}")))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| std::io::Error::other(format!("querying zed threads: {e}")))?;
+        let mut seen_ids = HashSet::new();
+        while let Ok(Some(r)) = rows.next() {
+            let Ok(id) = r.get::<_, String>(0) else {
+                emit.bad_lines += 1;
+                continue;
+            };
+            let id_trim = id.trim().to_string();
+            if id_trim.is_empty() || !seen_ids.insert(id_trim.clone()) {
+                continue;
+            }
+            let summary: Option<String> = r.get(1).ok();
+            let updated_str: Option<String> = r.get(2).ok();
+            let updated_num: Option<f64> = if updated_str.is_none() {
+                r.get(2).ok()
+            } else {
+                None
+            };
+            let updated_hint = updated_str
+                .as_deref()
+                .and_then(parse_ts_str)
+                .or_else(|| updated_num.and_then(epoch_num_to_naive));
+            let data_type: Option<String> = r.get(3).ok();
+            let blob: Vec<u8> = match r.get::<_, Vec<u8>>(4) {
+                Ok(b) => b,
+                Err(_) => match r.get::<_, String>(4) {
+                    Ok(s) => s.into_bytes(),
+                    Err(_) => {
+                        emit.bad_lines += 1;
+                        continue;
+                    }
+                },
+            };
+            let Ok(obj) = decode_zed_payload(&blob, data_type.as_deref()) else {
+                emit.bad_lines += 1;
+                continue;
+            };
+            ingest_zed_thread_obj(
+                &mut emit,
+                id_trim,
+                path,
+                summary,
+                updated_hint,
+                &obj,
+                text_mode,
+            );
+        }
+        return Ok(emit);
+    }
+
+    let raw_str = std::fs::read_to_string(path)?;
+    match serde_json::from_str::<Value>(&raw_str) {
+        Ok(obj) if obj.is_object() => {
+            let stem = strip_transcript_ext(path);
+            let raw_id = extract_str(obj.get("id"))
+                .unwrap_or_else(|| if stem.is_empty() { short_path_hash(path) } else { stem });
+            ingest_zed_thread_obj(&mut emit, raw_id, path, None, None, &obj, text_mode);
+        }
+        _ => emit.bad_lines += 1,
+    }
+    Ok(emit)
+}

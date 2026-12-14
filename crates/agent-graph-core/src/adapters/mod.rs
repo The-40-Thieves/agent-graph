@@ -1,4 +1,4 @@
-//! Harness adapters turning transcripts and SQLite stores across 15 harnesses into one unified schema.
+//! Harness adapters turning transcripts and SQLite stores across 20 harnesses into one unified schema.
 
 pub mod antigravity;
 pub mod chat_export;
@@ -9,6 +9,7 @@ pub mod droid;
 pub mod extra;
 pub mod grok;
 pub mod hermes;
+pub mod ide;
 pub mod muse;
 
 use crate::model::{Emit, FileTouchRow, TextMode, take_chars};
@@ -43,6 +44,11 @@ pub const AGENT_CURSOR: &str = "cursor";
 pub const AGENT_QWEN: &str = "qwen";
 pub const AGENT_JUNIE: &str = "junie";
 pub const AGENT_CHAT_EXPORT: &str = "chat_export";
+pub const AGENT_VSCODE_COPILOT: &str = "vscode_copilot";
+pub const AGENT_CLINE: &str = "cline";
+pub const AGENT_WINDSURF: &str = "windsurf";
+pub const AGENT_AIDER: &str = "aider";
+pub const AGENT_ZED: &str = "zed";
 
 pub const ALL_AGENTS: &[&str] = &[
     AGENT_CLAUDE,
@@ -60,6 +66,11 @@ pub const ALL_AGENTS: &[&str] = &[
     AGENT_QWEN,
     AGENT_JUNIE,
     AGENT_CHAT_EXPORT,
+    AGENT_VSCODE_COPILOT,
+    AGENT_CLINE,
+    AGENT_WINDSURF,
+    AGENT_AIDER,
+    AGENT_ZED,
 ];
 
 const FAIL_TEXT_HINTS: &[&str] = &[
@@ -112,6 +123,11 @@ pub fn iter_agent_files(agent: &str, root: &Path) -> Vec<PathBuf> {
         AGENT_QWEN => extra::iter_qwen(root),
         AGENT_JUNIE => extra::iter_junie(root),
         AGENT_CHAT_EXPORT => chat_export::iter_chat_exports(root),
+        AGENT_VSCODE_COPILOT => ide::iter_vscode_copilot(root),
+        AGENT_CLINE => ide::iter_cline(root),
+        AGENT_WINDSURF => ide::iter_windsurf(root),
+        AGENT_AIDER => ide::iter_aider(root),
+        AGENT_ZED => ide::iter_zed(root),
         _ => Vec::new(),
     }
 }
@@ -134,6 +150,11 @@ pub fn parse_agent_file(agent: &str, path: &Path, text_mode: TextMode) -> std::i
         AGENT_QWEN => extra::parse_qwen(path, text_mode),
         AGENT_JUNIE => extra::parse_junie(path, text_mode),
         AGENT_CHAT_EXPORT => chat_export::parse_chat_export(path, text_mode),
+        AGENT_VSCODE_COPILOT => ide::parse_vscode_copilot(path, text_mode),
+        AGENT_CLINE => ide::parse_cline(path, text_mode),
+        AGENT_WINDSURF => ide::parse_windsurf(path, text_mode),
+        AGENT_AIDER => ide::parse_aider(path, text_mode),
+        AGENT_ZED => ide::parse_zed(path, text_mode),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("unknown agent '{other}'"),
@@ -404,6 +425,17 @@ pub fn dependency_paths(agent: &str, path: &Path) -> Vec<PathBuf> {
         AGENT_COPILOT => {
             if let Some(parent) = path.parent() {
                 push_if_other(&mut deps, parent.join("workspace.yaml"));
+            }
+        }
+        AGENT_VSCODE_COPILOT => {
+            if let Some(ws_dir) = path.parent().and_then(Path::parent) {
+                push_if_other(&mut deps, ws_dir.join("workspace.json"));
+            }
+        }
+        AGENT_CLINE => {
+            if let Some(parent) = path.parent() {
+                push_if_other(&mut deps, parent.join("task_metadata.json"));
+                push_if_other(&mut deps, parent.join("ui_messages.json"));
             }
         }
         _ => {}

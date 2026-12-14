@@ -1,7 +1,8 @@
 use agent_graph_core::adapters::{
-    AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP, AGENT_CODEX,
-    AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI, AGENT_GROK, AGENT_HERMES,
-    AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN, parse_agent_file,
+    AGENT_AIDER, AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP,
+    AGENT_CLINE, AGENT_CODEX, AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI,
+    AGENT_GROK, AGENT_HERMES, AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN,
+    AGENT_VSCODE_COPILOT, AGENT_WINDSURF, AGENT_ZED, parse_agent_file,
 };
 use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, TextMode, ToolCallRow};
 use agent_graph_core::paths::path_key;
@@ -1027,4 +1028,103 @@ fn graphify_regressions_pbkdf2_bounds_annotation_errors_and_metadata_redaction()
         )
         .is_err()
     );
+}
+
+#[test]
+fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let aider_hist = proj_dir.join(".aider.chat.history.md");
+    std::fs::write(&aider_hist, "# aider chat started at 2026-12-08 10:00:00\n#### ping\n").unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 8)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+
+    let emit = Emit {
+        sessions: vec![
+            mk_resume_session(
+                "aider:hash1:0",
+                Some("hash1"),
+                AGENT_AIDER,
+                &aider_hist.display().to_string(),
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "vscode-copilot:vc-1",
+                Some("vc-1"),
+                AGENT_VSCODE_COPILOT,
+                "/tmp/vc.json",
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "cline:t-1",
+                Some("t-1"),
+                AGENT_CLINE,
+                "/tmp/api_conversation_history.json",
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "windsurf:ws-1",
+                Some("ws-1"),
+                AGENT_WINDSURF,
+                "/tmp/c1.json",
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "zed:z-1",
+                Some("z-1"),
+                AGENT_ZED,
+                "/tmp/threads.db",
+                &proj_dir.display().to_string(),
+                ts,
+                false,
+                None,
+            ),
+        ],
+        ..Default::default()
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let opts = ResumeOptions::default();
+    let p_aider = build_resume_plan(&db_path, Some(&out_dir), "aider:hash1:0", &opts).unwrap();
+    assert!(p_aider.resumable);
+    assert_eq!(p_aider.program, "aider");
+    assert_eq!(
+        p_aider.args,
+        vec![
+            "--restore-chat-history".to_string(),
+            "--chat-history-file".to_string(),
+            aider_hist.display().to_string(),
+        ]
+    );
+
+    for ide_sid in [
+        "vscode-copilot:vc-1",
+        "cline:t-1",
+        "windsurf:ws-1",
+        "zed:z-1",
+    ] {
+        let plan = build_resume_plan(&db_path, Some(&out_dir), ide_sid, &opts).unwrap();
+        assert!(!plan.resumable, "{ide_sid} should be marked non-CLI resumable=false");
+        assert!(plan.native_resume_id.is_empty());
+        assert!(plan.program.is_empty());
+        assert!(plan.fallback_hint.is_some());
+    }
 }

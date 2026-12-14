@@ -746,6 +746,7 @@ pub const SUPPORTED_NATIVE_RESUME_AGENTS: &[&str] = &[
     "hermes",
     "muse",
     "junie",
+    "aider",
 ];
 
 fn strip_synthetic_prefix(id: &str) -> &str {
@@ -768,6 +769,11 @@ fn strip_synthetic_prefix(id: &str) -> &str {
         "cursor:",
         "qwen:",
         "junie:",
+        "vscode-copilot:",
+        "cline:",
+        "windsurf:",
+        "aider:",
+        "zed:",
     ] {
         if let Some(rest) = id.strip_prefix(prefix) {
             return rest;
@@ -818,6 +824,9 @@ fn resolve_native_resume_id(
             .or_else(|| stripped.filter(|id| !id.eq_ignore_ascii_case("events")))
             .map(ToString::to_string)
             .or_else(|| resolve_junie_dir_id(source_path)),
+        "aider" => non_empty_trimmed(Some(source_path))
+            .filter(|p| !p.starts_with("mirror://"))
+            .map(ToString::to_string),
         "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse"
         | "cursor" | "qwen" => tid.or(stripped).map(ToString::to_string),
         _ => stripped.or(tid).map(ToString::to_string),
@@ -854,6 +863,14 @@ fn native_resume_command(agent: &str, native_id: &str) -> anyhow::Result<(&'stat
         "hermes" => Ok(("hermes", vec!["--resume".to_string(), id])),
         "muse" => Ok(("muse", vec!["resume".to_string(), id])),
         "junie" => Ok(("junie", vec!["--session-id".to_string(), id])),
+        "aider" => Ok((
+            "aider",
+            vec![
+                "--restore-chat-history".to_string(),
+                "--chat-history-file".to_string(),
+                id,
+            ],
+        )),
         other => bail!(
             "native resume is not supported for agent '{other}' (supported: {}); try `agent-graph transfer` or `agent-graph export`",
             SUPPORTED_NATIVE_RESUME_AGENTS.join(", ")
@@ -887,15 +904,22 @@ pub fn build_resume_plan(
         cwd = read_gemini_project_root(&meta.source_path);
     }
 
-    if meta.agent == "chat_export" {
+    if matches!(
+        meta.agent.as_str(),
+        "chat_export" | "vscode_copilot" | "cline" | "windsurf" | "zed"
+    ) {
+        let kind_label = match meta.agent.as_str() {
+            "chat_export" => "Static web chat export",
+            _ => "IDE-hosted session",
+        };
         return Ok(ResumePlan {
             fallback_hint: Some(format!(
                 "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
                 meta.session_id, meta.session_id, meta.session_id
             )),
             pruned_reason: Some(format!(
-                "Static web chat export '{}' (chat_export) has no local CLI harness to resume natively",
-                meta.session_id
+                "{kind_label} '{}' ({}) has no standalone local CLI harness to resume natively; reopen it in its IDE or transfer its transcript",
+                meta.session_id, meta.agent
             )),
             session_id: meta.session_id,
             native_resume_id: String::new(),
@@ -951,6 +975,26 @@ pub fn build_resume_plan(
                 )),
                 pruned_reason: Some(format!(
                     "Junie transcript '{}' has no recoverable native session ID (generic filename 'events.jsonl'); re-index from its session directory or transfer its transcript",
+                    meta.session_id
+                )),
+                session_id: meta.session_id,
+                native_resume_id: String::new(),
+                agent: meta.agent,
+                resumable: false,
+                cwd,
+                program: String::new(),
+                args: Vec::new(),
+                display_command: String::new(),
+            });
+        }
+        if meta.agent == "aider" {
+            return Ok(ResumePlan {
+                fallback_hint: Some(format!(
+                    "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to aider --dry-run`.",
+                    meta.session_id, meta.session_id, meta.session_id
+                )),
+                pruned_reason: Some(format!(
+                    "Aider session '{}' has no local chat-history file on disk (mirror or pruned)",
                     meta.session_id
                 )),
                 session_id: meta.session_id,

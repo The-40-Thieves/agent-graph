@@ -1,6 +1,6 @@
 # agent-graph
 
-Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
+Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, VS Code Copilot Chat, Cline / Roo Code, Windsurf, Aider, Zed, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
 
 ## Install
 
@@ -15,7 +15,7 @@ Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA25
 
 Cargo workspace with three crates:
 
-- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 15 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
+- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 20 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
 - `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `ducklake-sync`, `session-slice`)
 - `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`16` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
 
@@ -520,7 +520,7 @@ agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/
 ## Session Operations
 
 ```powershell
-agent-graph resume --session-id <ID> [--dry-run]                       # native CLI resume (claude, codex, grok, agy, gemini, opencode, copilot, cursor-agent, qwen, droid, hermes, muse, junie)
+agent-graph resume --session-id <ID> [--dry-run]                       # native CLI resume (claude, codex, grok, agy, gemini, opencode, copilot, cursor-agent, qwen, droid, hermes, muse, junie, aider)
 agent-graph transfer --session-id <ID> --to codex --mode packet --dry-run  # structured handoff v2 Markdown + .packet.json
 agent-graph transfer --session-id <ID> --to codex --mode strict --dry-run
 agent-graph export --session-id <ID> --format html [--password <PWD>]  # redacted Markdown or self-contained HTML (+ optional AES-256-GCM)
@@ -556,7 +556,6 @@ agent-graph ducklake-sync --direction pull --source-id <SOURCE_ID>
 ## Remaining roadmap notes
 
 - **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
-- **Additional IDE/CLI harness adapters**: VS Code Copilot Chat workspace sessions, Cline / Roo Code tasks, Windsurf Cascade logs, Aider histories, and Zed threads.
 
 ## License
 
