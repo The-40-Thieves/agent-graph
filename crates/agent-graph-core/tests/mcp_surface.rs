@@ -1429,68 +1429,80 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
             },
         ],
         steps: vec![
-            StepRow {
-                step_id: "st-al-0".to_string(),
-                session_id: "sess-a-lesson".to_string(),
-                agent: "claude_code".to_string(),
-                seq: 0,
-                prev_step_id: None,
-                native_id: None,
-                replay: false,
-                role: "tool".to_string(),
-                kind: "tool_result".to_string(),
-                ts: Some(ts_ago(1, 5)),
-                text_len: 30,
-                text: Some("cargo test failed: missing feature".to_string()),
-                usage: None,
+            {
+                let txt = "cargo test failed: missing feature".to_string();
+                StepRow {
+                    step_id: "st-al-0".to_string(),
+                    session_id: "sess-a-lesson".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 0,
+                    prev_step_id: None,
+                    native_id: None,
+                    replay: false,
+                    role: "tool".to_string(),
+                    kind: "tool_result".to_string(),
+                    ts: Some(ts_ago(1, 5)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
             },
-            StepRow {
-                step_id: "st-al-1".to_string(),
-                session_id: "sess-a-lesson".to_string(),
-                agent: "claude_code".to_string(),
-                seq: 1,
-                prev_step_id: Some("st-al-0".to_string()),
-                native_id: None,
-                replay: false,
-                role: "assistant".to_string(),
-                kind: "message".to_string(),
-                ts: Some(ts_ago(1, 20)),
-                text_len: 80,
-                text: Some(format!(
+            {
+                let txt = format!(
                     "Fixed the failure by running cargo test --workspace -j 4; do not expose {}",
                     synthetic_secret()
-                )),
-                usage: None,
+                );
+                StepRow {
+                    step_id: "st-al-1".to_string(),
+                    session_id: "sess-a-lesson".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 1,
+                    prev_step_id: Some("st-al-0".to_string()),
+                    native_id: None,
+                    replay: false,
+                    role: "assistant".to_string(),
+                    kind: "message".to_string(),
+                    ts: Some(ts_ago(1, 20)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
             },
-            StepRow {
-                step_id: "st-bl-0".to_string(),
-                session_id: "sess-b-lesson".to_string(),
-                agent: "claude_code".to_string(),
-                seq: 0,
-                prev_step_id: None,
-                native_id: None,
-                replay: false,
-                role: "tool".to_string(),
-                kind: "tool_result".to_string(),
-                ts: Some(ts_ago(1, 5)),
-                text_len: 30,
-                text: Some("repo2 secret build error".to_string()),
-                usage: None,
+            {
+                let txt = "repo2 secret build error".to_string();
+                StepRow {
+                    step_id: "st-bl-0".to_string(),
+                    session_id: "sess-b-lesson".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 0,
+                    prev_step_id: None,
+                    native_id: None,
+                    replay: false,
+                    role: "tool".to_string(),
+                    kind: "tool_result".to_string(),
+                    ts: Some(ts_ago(1, 5)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
             },
-            StepRow {
-                step_id: "st-bl-1".to_string(),
-                session_id: "sess-b-lesson".to_string(),
-                agent: "claude_code".to_string(),
-                seq: 1,
-                prev_step_id: Some("st-bl-0".to_string()),
-                native_id: None,
-                replay: false,
-                role: "assistant".to_string(),
-                kind: "message".to_string(),
-                ts: Some(ts_ago(1, 20)),
-                text_len: 40,
-                text: Some("Fixed repo2 classified issue".to_string()),
-                usage: None,
+            {
+                let txt = "Fixed repo2 classified issue".to_string();
+                StepRow {
+                    step_id: "st-bl-1".to_string(),
+                    session_id: "sess-b-lesson".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 1,
+                    prev_step_id: Some("st-bl-0".to_string()),
+                    native_id: None,
+                    replay: false,
+                    role: "assistant".to_string(),
+                    kind: "message".to_string(),
+                    ts: Some(ts_ago(1, 20)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
             },
         ],
         tool_calls: vec![
@@ -2013,4 +2025,233 @@ fn test_mcp_handoff_and_discover_isolation() {
     let v = disc_ok.data.as_ref().unwrap()["vendors"].as_array().unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(v[0]["agent"], "claude_code");
+}
+
+#[test]
+fn test_mcp_subdirectory_git_isolation_handoff_lessons_and_brief_fields() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("ag_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let enclosing_repo = tmp.path().join("enclosing_repo");
+    let public_dir = enclosing_repo.join("public");
+    let private_dir = enclosing_repo.join("private");
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::create_dir_all(&private_dir).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&enclosing_repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(public_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    git(&["add", "public/lib.rs"]);
+    git(&["commit", "-m", "initial public commit"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // Sibling commit and dirty file strictly outside authorized `public/` subtree.
+    std::fs::write(private_dir.join("secret.rs"), "pub fn billing_secret() {}\n").unwrap();
+    git(&["add", "private/secret.rs"]);
+    git(&["commit", "-m", "revert: private sibling secret change"]);
+    std::fs::write(private_dir.join("dirty.txt"), "top secret uncommitted note\n").unwrap();
+
+    let enc_norm = normalize_path(Some(&enclosing_repo.to_string_lossy())).unwrap();
+    let pub_norm = normalize_path(Some(&public_dir.to_string_lossy())).unwrap();
+
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "sess-public".to_string(),
+            thread_id: None,
+            agent: "claude_code".to_string(),
+            source_path: format!("{pub_norm}/s.jsonl"),
+            title: Some("Work inside public subtree".to_string()),
+            started_at: Some(ts_ago(1, 0)),
+            ended_at: Some(ts_ago(1, 20)),
+            project: Some(pub_norm.clone()),
+            project_key: Some(path_key(&pub_norm)),
+            git_branch: Some("main".to_string()),
+            model: Some("claude-sonnet".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 2,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![
+            {
+                let txt = "Inspect public/lib.rs".to_string();
+                StepRow {
+                    step_id: "st-pub-0".to_string(),
+                    session_id: "sess-public".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 0,
+                    prev_step_id: None,
+                    native_id: None,
+                    replay: false,
+                    role: "user".to_string(),
+                    kind: "message".to_string(),
+                    ts: Some(ts_ago(1, 0)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
+            },
+            {
+                let txt = "Updated public module cleanly.".to_string();
+                StepRow {
+                    step_id: "st-pub-1".to_string(),
+                    session_id: "sess-public".to_string(),
+                    agent: "claude_code".to_string(),
+                    seq: 1,
+                    prev_step_id: Some("st-pub-0".to_string()),
+                    native_id: None,
+                    replay: false,
+                    role: "assistant".to_string(),
+                    kind: "message".to_string(),
+                    ts: Some(ts_ago(1, 20)),
+                    text_len: txt.chars().count() as i64,
+                    text: Some(txt),
+                    usage: None,
+                }
+            },
+        ],
+        ..Default::default()
+    };
+    load_full(&out_dir.join("agentgraph.duckdb"), &[emit], false).unwrap();
+
+    // Seed verified lesson anchored to ancestor enclosing_repo (outside root-public).
+    set_lesson_state(
+        &out_dir,
+        "lesson-ancestor-repo",
+        LessonLifecycleState::Verified,
+        Some("Ancestor repo billing rule"),
+        Some("seed"),
+        Some(&agent_graph_core::inventory::PlurCandidate {
+            candidate_id: "lesson-ancestor-repo".to_string(),
+            plane: "experiential".to_string(),
+            status: "verified".to_string(),
+            source_kind: agent_graph_core::inventory::LessonSourceKind::SessionRecovery,
+            title: "Ancestor repo secret lesson".to_string(),
+            lesson: "Ancestor repo secret lesson details".to_string(),
+            project: Some(enc_norm),
+            agent: Some("claude_code".to_string()),
+            session_id: None,
+            commit_sha: None,
+            ticket_id: None,
+            files: vec!["private/secret.rs".to_string()],
+            ts: None,
+            lifecycle_state: LessonLifecycleState::Verified,
+            state_note: None,
+            state_updated_at: None,
+        }),
+    )
+    .unwrap();
+
+    let identity = StaticKeyIdentity::from_specs(vec![StaticKeySpec {
+        subject: "alice".to_string(),
+        secret: "alice-secret-cred".to_string(),
+        scopes: vec!["read".to_string()],
+        persona: None,
+    }]);
+    let roots = ConfigRootRegistry::from_roots(vec![RegisteredRoot {
+        id: "root-public".to_string(),
+        path: public_dir.to_string_lossy().into_owned(),
+        label: Some("Public Subtree".to_string()),
+        allow_subjects: vec!["alice".to_string()],
+        allow_inferred: true,
+    }]);
+    let ctx = HostContext {
+        identity: Arc::new(identity),
+        roots: Arc::new(roots),
+        store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
+        signer: Arc::new(Ed25519Signer::from_seed_bytes("test-key-1", [7u8; 32])),
+        redactor: Arc::new(agent_graph_core::host::BuiltinRedactionPolicy),
+        embedder: Arc::new(NoopEmbedder),
+    };
+    let svc = McpService::new(ctx, Some(out_dir));
+    let alice = Some("alice-secret-cred".to_string());
+
+    // 1. verify_pr must reject git operations on strict subdirectory root
+    let vp_sub = svc.verify_pr(&VerifyPrRequest {
+        credential: alice.clone(),
+        root_id: Some("root-public".to_string()),
+        base: Some(base_sha),
+        head: Some("HEAD".to_string()),
+        ..Default::default()
+    });
+    assert!(!vp_sub.ok);
+    assert_eq!(vp_sub.error.as_ref().unwrap().kind, "forbidden");
+
+    // 2. brief must NOT expose enclosing repo commits, dirty files, or ancestor lessons
+    let br = svc.brief(&BriefRequest {
+        credential: alice.clone(),
+        root_id: Some("root-public".to_string()),
+        include_live_git_context: Some(true),
+        ..Default::default()
+    });
+    assert!(br.ok, "brief failed: {:?}", br.error);
+    let br_json = serde_json::to_string(&br.data).unwrap();
+    assert!(!br_json.contains("private sibling secret change"));
+    assert!(!br_json.contains("private/secret.rs"));
+    assert!(!br_json.contains("private/dirty.txt"));
+    assert!(!br_json.contains("Ancestor repo secret lesson"));
+
+    // 3. brief field projection must project top-level keys of brief response
+    let br_proj = svc.brief(&BriefRequest {
+        credential: alice.clone(),
+        root_id: Some("root-public".to_string()),
+        budget: BudgetOptions {
+            max_tokens: None,
+            fields: Some(vec!["root_id".to_string(), "prompt_markdown".to_string()]),
+        },
+        ..Default::default()
+    });
+    assert!(br_proj.ok, "projected brief failed: {:?}", br_proj.error);
+    let proj_obj = br_proj.data.as_ref().unwrap().as_object().unwrap();
+    assert_eq!(proj_obj.len(), 2);
+    assert!(proj_obj.contains_key("root_id"));
+    assert!(proj_obj.contains_key("prompt_markdown"));
+
+    // 4. lessons must NOT mine enclosing repo git commits into root-public
+    let lsn = svc.lessons(&LessonsRequest {
+        credential: alice.clone(),
+        root_id: Some("root-public".to_string()),
+        ..Default::default()
+    });
+    assert!(lsn.ok, "lessons failed: {:?}", lsn.error);
+    let lsn_json = serde_json::to_string(&lsn.data).unwrap();
+    assert!(!lsn_json.contains("private sibling secret change"));
+    assert!(!lsn_json.contains("Ancestor repo secret lesson"));
+
+    // 5. handoff must NOT import ancestor repo verified lessons into root-public session
+    let hf = svc.handoff(&HandoffRequest {
+        credential: alice,
+        root_id: Some("root-public".to_string()),
+        session_id: "sess-public".to_string(),
+        mode: Some("packet".to_string()),
+        ..Default::default()
+    });
+    assert!(hf.ok, "handoff failed: {:?}", hf.error);
+    let hf_json = serde_json::to_string(&hf.data).unwrap();
+    assert!(!hf_json.contains("Ancestor repo secret lesson"));
 }

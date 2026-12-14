@@ -247,7 +247,7 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 17] = [
+const COLLECTION_KEYS: [&str; 15] = [
     "projects",
     "sessions",
     "steps",
@@ -263,8 +263,6 @@ const COLLECTION_KEYS: [&str; 17] = [
     "lines",
     "commits",
     "vendors",
-    "recent_sessions",
-    "relevant_lessons",
 ];
 
 const SHRINKABLE_STRING_KEYS: [&str; 12] = [
@@ -1155,6 +1153,30 @@ impl McpService {
             return false;
         }
         !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+
+    fn root_contains_git_toplevel(root: &RegisteredRoot) -> Result<Option<PathBuf>, StructuredError> {
+        let top_raw = match run_git(Path::new(&root.path), &["rev-parse", "--show-toplevel"]) {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let top = PathBuf::from(top_raw.trim());
+        let top_canon = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        let top_stripped = Self::strip_verbatim(&top_canon);
+        let top_str = top_stripped.to_string_lossy();
+        if Self::path_matching_root_canon(std::slice::from_ref(root), &top_str).is_some() {
+            Ok(Some(top))
+        } else {
+            Err(StructuredError::new(
+                "forbidden",
+                format!(
+                    "registered root '{}' is a subdirectory of an enclosing git repository; git-wide inspection is not authorized",
+                    root.id
+                ),
+                Some("Register the git repository root directory to authorize repository-wide git operations."),
+                false,
+            ))
+        }
     }
 
     fn redact_json_strings_in_place(&self, val: &mut Value, total_hits: &mut usize) {
@@ -3407,6 +3429,7 @@ impl McpService {
         };
 
         let brief_budget = req.budget.effective_max_tokens();
+        let git_root_authorized = matches!(Self::root_contains_git_toplevel(&root), Ok(Some(_)));
         let mut built = match build_budgeted_task_brief(
             out_dir,
             &TaskBriefOptions {
@@ -3415,7 +3438,8 @@ impl McpService {
                 task: req.task.clone(),
                 budget_tokens: brief_budget,
                 include_deprecated: req.include_deprecated,
-                include_live_git_context: req.include_live_git_context.unwrap_or(true),
+                include_live_git_context: req.include_live_git_context.unwrap_or(true)
+                    && git_root_authorized,
             },
         ) {
             Ok(b) => b,
@@ -3447,6 +3471,9 @@ impl McpService {
                 .is_some_and(|sess| self.session_allowed(&allowed_slice, &sess).unwrap_or(false))
         });
         built.report.relevant_lessons.retain(|c| {
+            if !git_root_authorized && c.source_kind == LessonSourceKind::GitCommit {
+                return false;
+            }
             let project_ok = c
                 .project
                 .as_deref()
@@ -3575,8 +3602,14 @@ impl McpService {
 
         for root in roots {
             let root_norm = normalize_path(Some(&root.path)).unwrap_or_else(|| root.path.clone());
+            let git_root_authorized = matches!(Self::root_contains_git_toplevel(root), Ok(Some(_)));
+            let repos = if git_root_authorized {
+                vec![PathBuf::from(&root.path)]
+            } else {
+                Vec::new()
+            };
             let cfg = LessonsMineConfig {
-                repos: vec![PathBuf::from(&root.path)],
+                repos,
                 tickets_json: None,
                 limit,
                 project_filter: Some(root_norm.clone()),
@@ -4218,6 +4251,27 @@ impl McpService {
             );
         }
 
+        match Self::root_contains_git_toplevel(&root) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return self.finish_err(
+                    "verify_pr",
+                    &caller.subject,
+                    Some(root.id.clone()),
+                    StructuredError::new(
+                        "invalid_argument",
+                        format!("registered root '{}' is not inside a git repository", root.id),
+                        Some("Use verify_pr on a root backed by a git repository."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            Err(e) => {
+                return self.finish_err("verify_pr", &caller.subject, Some(root.id), e, &req.budget);
+            }
+        }
+
         let opts = VerifyPrOptions {
             trusted_pubkeys_b64: req.pubkeys.clone().unwrap_or_default(),
             require_signed_paths: req.require_signed_paths.clone().unwrap_or_default(),
@@ -4394,7 +4448,7 @@ impl McpService {
         let matched_root_id = sess
             .project
             .as_deref()
-            .and_then(|p| Self::path_matching_root(&roots, p))
+            .and_then(|p| Self::path_matching_root_canon(&roots, p))
             .map(|r| r.id.clone());
 
         let target_agent = req
@@ -4415,12 +4469,14 @@ impl McpService {
             max_steps: req.max_steps.unwrap_or(200).clamp(1, 1000),
         };
 
+        let authorized_root_paths: Vec<PathBuf> =
+            roots.iter().map(|r| PathBuf::from(&r.path)).collect();
         let handoff = match build_session_handoff(
             &out_dir.join("agentgraph.duckdb"),
             out_dir,
             &sess.session_id,
             &opts,
-            true,
+            Some(&authorized_root_paths),
         ) {
             Ok(h) => h,
             Err(e) => {

@@ -1193,12 +1193,60 @@ fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+fn strip_win_verbatim_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn canonicalize_if_exists(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p)
+        .ok()
+        .map(|c| strip_win_verbatim_path(&c))
+}
+
+fn path_in_authorized_roots(roots: &[PathBuf], candidate: &str) -> bool {
+    let cand_trimmed = candidate.trim();
+    if cand_trimmed.is_empty() {
+        return false;
+    }
+    let cand_raw = Path::new(cand_trimmed);
+    let cand_canon = canonicalize_if_exists(cand_raw);
+    for root_raw in roots {
+        let root_canon = canonicalize_if_exists(root_raw);
+        if crate::host::path_within_root(root_raw, cand_raw).is_some() {
+            return true;
+        }
+        if let Some(ref rc) = root_canon {
+            if crate::host::path_within_root(rc, cand_raw).is_some() {
+                return true;
+            }
+            if let Some(ref cc) = cand_canon
+                && crate::host::path_within_root(rc, cc).is_some()
+            {
+                return true;
+            }
+        }
+        if let Some(ref cc) = cand_canon
+            && crate::host::path_within_root(root_raw, cc).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn load_verified_lessons_from_out_dir(
     out_dir: &Path,
     project_opt: Option<&str>,
     red_sec: bool,
     hide_home: bool,
-    require_project_match: bool,
+    authorized_roots: Option<&[PathBuf]>,
     redaction_hits: &mut usize,
 ) -> Vec<String> {
     let state_path = out_dir.join("lessons-state.json");
@@ -1226,21 +1274,18 @@ fn load_verified_lessons_from_out_dir(
             continue;
         }
         let rec_project = rec.get("project").and_then(|v| v.as_str());
-        if require_project_match {
-            let (Some(fk), Some(rp)) = (&proj_key, rec_project) else {
+        if let Some(roots) = authorized_roots {
+            let Some(rp) = rec_project.map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let rk = rp
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            if rk.is_empty()
-                || fk.is_empty()
-                || (rk != *fk
-                    && !rk.starts_with(&format!("{fk}/"))
-                    && !fk.starts_with(&format!("{rk}/")))
-            {
+            if !path_in_authorized_roots(roots, rp) {
                 continue;
+            }
+            if let Some(proj) = project_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                let proj_root = [PathBuf::from(proj)];
+                if !path_in_authorized_roots(&proj_root, rp) {
+                    continue;
+                }
             }
         } else if let (Some(fk), Some(rp)) = (&proj_key, rec_project) {
             let rk = rp
@@ -1287,7 +1332,7 @@ fn build_handoff_packet(
     store: &AnnotationsStore,
     out_dir: &Path,
     opts: &TransferOptions,
-    require_project_match_for_lessons: bool,
+    authorized_roots: Option<&[PathBuf]>,
 ) -> (HandoffPacket, String, usize, usize, usize) {
     let hide_home = opts.redact_home_paths;
     let red_sec = opts.redact_secrets;
@@ -1425,7 +1470,7 @@ fn build_handoff_packet(
         raw_proj,
         red_sec,
         hide_home,
-        require_project_match_for_lessons,
+        authorized_roots,
         &mut redaction_hits,
     );
 
@@ -1566,7 +1611,7 @@ pub fn build_session_handoff(
     out_dir: &Path,
     session_id: &str,
     opts: &TransferOptions,
-    require_project_match_for_lessons: bool,
+    authorized_roots: Option<&[PathBuf]>,
 ) -> anyhow::Result<SessionHandoffOutput> {
     let con = open_db_readonly(db_path)?;
     let meta = resolve_session_meta(&con, db_path, session_id)?;
@@ -1582,7 +1627,7 @@ pub fn build_session_handoff(
                 &store,
                 out_dir,
                 opts,
-                require_project_match_for_lessons,
+                authorized_roots,
             );
             (md, inc, tn, Some(pkt), hits)
         } else {
@@ -1616,7 +1661,7 @@ pub fn transfer_session(
     session_id: &str,
     opts: &TransferOptions,
 ) -> anyhow::Result<TransferResult> {
-    let handoff = build_session_handoff(db_path, out_dir, session_id, opts, false)?;
+    let handoff = build_session_handoff(db_path, out_dir, session_id, opts, None)?;
 
     let dest = opts.output_path.clone().unwrap_or_else(|| {
         let safe_sid = sanitize_filename_component(&handoff.source_session_id);
