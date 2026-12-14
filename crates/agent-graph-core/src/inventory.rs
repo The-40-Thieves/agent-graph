@@ -1750,16 +1750,55 @@ pub fn set_lesson_state(
     Ok(rec)
 }
 
-fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool {
+fn canonical_pair_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(norm) = normalize_path(Some(raw)) {
+        keys.push(path_key(&norm));
+    } else {
+        let trimmed = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            keys.push(trimmed);
+        }
+    }
+    let canon = normalized_canon(Path::new(raw)).1;
+    if !canon.is_empty() && !keys.iter().any(|k| k == &canon) {
+        keys.push(canon);
+    }
+    keys
+}
+
+fn path_matches_project_filter(
+    candidate: Option<&str>,
+    filter: Option<&str>,
+    symmetric: bool,
+) -> bool {
     let Some(flt) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let Some(rp) = rec_proj.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(rp) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let fk = flt.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    let rk = rp.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    rk == fk || rk.starts_with(&format!("{fk}/")) || fk.starts_with(&format!("{rk}/"))
+    let f_keys = canonical_pair_keys(flt);
+    let r_keys = canonical_pair_keys(rp);
+    for fk in &f_keys {
+        for rk in &r_keys {
+            if rk == fk
+                || rk.starts_with(&format!("{fk}/"))
+                || (symmetric && fk.starts_with(&format!("{rk}/")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool {
+    path_matches_project_filter(rec_proj, filter, true)
 }
 
 /// Overlay persisted lesson lifecycle states (`candidate`/`verified`/`deprecated`), inject stored
@@ -1934,9 +1973,6 @@ fn mine_session_lessons(
     } else {
         "AND coalesce(s.source_pruned, FALSE) = FALSE"
     };
-    let proj_norm = project_filter.and_then(|p| normalize_path(Some(p))).map(|p| path_key(&p));
-
-    // Find sessions with failed tool calls that also have assistant resolution steps.
     let sql = format!(
         "SELECT s.session_id, coalesce(s.agent, ''), s.project, s.title, s.ended_at::VARCHAR \
          FROM sessions s \
@@ -1960,15 +1996,8 @@ fn mine_session_lessons(
         let title: Option<String> = r.get(3)?;
         let ended_at: Option<String> = r.get(4)?;
 
-        if let Some(ref pkey) = proj_norm {
-            let spk = project
-                .as_deref()
-                .and_then(|p| normalize_path(Some(p)))
-                .map(|p| path_key(&p))
-                .unwrap_or_default();
-            if !spk.starts_with(pkey) {
-                continue;
-            }
+        if !path_matches_project_filter(project.as_deref(), project_filter, false) {
+            continue;
         }
 
         let fail_tool: Option<(String, Option<String>, i64)> = con
@@ -2364,13 +2393,16 @@ pub fn build_task_brief(
 
     let proj_norm = project.map(|p| normalized_canon(p).0);
     let proj_key = project.map(|p| normalized_canon(p).1);
+    let proj_key_raw = project.map(|p| normalized_raw(p).1);
 
     let filter_mem = |items: Vec<MemoryEntry>, cap: usize| -> Vec<MemoryEntry> {
         items
             .into_iter()
             .filter(|m| {
                 if let Some(ref pk) = proj_key {
-                    m.project_key.as_deref().is_none_or(|mk| mk == pk.as_str())
+                    m.project_key.as_deref().is_none_or(|mk| {
+                        mk == pk.as_str() || proj_key_raw.as_deref() == Some(mk)
+                    })
                 } else {
                     true
                 }
@@ -2385,12 +2417,13 @@ pub fn build_task_brief(
     {
         if let Some(f) = file {
             let fk = normalized_raw(f).1;
+            let fk_canon = normalized_canon(f).1;
             if let Ok(mut stmt) = con.prepare(
                 "SELECT DISTINCT s.session_id, coalesce(s.agent, ''), s.title, s.ended_at::VARCHAR \
                  FROM file_touches ft JOIN sessions s ON s.session_id = ft.session_id \
-                 WHERE ft.path_key = ? \
+                 WHERE ft.path_key = ? OR ft.path_key = ? \
                  ORDER BY s.ended_at DESC NULLS LAST LIMIT 8",
-            ) && let Ok(mut rows) = stmt.query([fk])
+            ) && let Ok(mut rows) = stmt.query([fk.as_str(), fk_canon.as_str()])
             {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
@@ -2413,10 +2446,10 @@ pub fn build_task_brief(
             && let Some(ref pk) = proj_key
             && let Ok(mut stmt) = con.prepare(
                 "SELECT session_id, coalesce(agent, ''), title, ended_at::VARCHAR \
-                 FROM sessions WHERE project_key = ? \
+                 FROM sessions WHERE project_key = ? OR project_key = ? \
                  ORDER BY ended_at DESC NULLS LAST LIMIT 8",
             )
-            && let Ok(mut rows) = stmt.query([pk.as_str()])
+            && let Ok(mut rows) = stmt.query([pk.as_str(), proj_key_raw.as_deref().unwrap_or(pk.as_str())])
         {
             while let Ok(Some(r)) = rows.next() {
                 if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (

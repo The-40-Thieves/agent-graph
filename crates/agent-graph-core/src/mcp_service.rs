@@ -1022,7 +1022,7 @@ impl McpService {
         let Some(ref proj) = sess.project else {
             return Ok(false);
         };
-        if Self::path_matching_root(roots, proj).is_none() {
+        if Self::path_matching_root_canon(roots, proj).is_none() {
             return Ok(false);
         }
         for p in self.ctx.store.session_paths(&sess.session_id)? {
@@ -1030,7 +1030,7 @@ impl McpService {
             if trimmed.is_empty() {
                 continue;
             }
-            if Self::path_matching_root(roots, trimmed).is_none() {
+            if Self::path_matching_root_canon(roots, trimmed).is_none() {
                 return Ok(false);
             }
         }
