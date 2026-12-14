@@ -4,7 +4,16 @@
 //! find-in-session, analytics views, and the file-history graph view.
 
 use crate::analytics::{AnalyticsQuery, AnalyticsReport, query_full_analytics};
-use crate::git_anchor::{CommitTouchBadge, query_session_commit_badges};
+use crate::git_anchor::{CommitTouchBadge, query_session_commit_badges, run_git};
+use crate::git_hooks::{
+    BlameLineEntry, NoteSignatureStatus, blame_file, inspect_commit_note_signature,
+};
+use crate::host::path_within_root;
+use crate::inventory::{
+    InstalledSkill, LessonLifecycleState, LessonsMineConfig, MissingSkill,
+    ModelPinnedSkill, PlurCandidate, SkillsScanConfig, SkillsSummary, apply_lesson_lifecycle,
+    build_skills_inventory, default_skills_scan_config, mine_lessons,
+};
 use crate::paths::path_key;
 use crate::redact::{RedactionMode, redact_text_for_mode};
 use crate::session_ops::{AnnotationsStore, BookmarkEntry, load_annotations};
@@ -28,7 +37,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -360,6 +369,9 @@ pub fn build_router(state: Arc<UiState>) -> Router {
         .route("/api/analytics", get(handle_analytics))
         .route("/api/files", get(handle_files))
         .route("/api/file-history", get(handle_file_history))
+        .route("/api/lessons", get(handle_lessons))
+        .route("/api/skills", get(handle_skills))
+        .route("/api/blame", get(handle_blame))
         .route("/api/live", get(handle_live_sse))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_mw))
         .layer(middleware::from_fn(security_headers_mw))
@@ -888,6 +900,7 @@ pub struct SessionCommitSummary {
     pub agent_lines: i64,
     pub human_lines: i64,
     pub confidence: f64,
+    pub signature_status: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1074,21 +1087,30 @@ pub fn query_session_detail(
 
     let mut commits = Vec::new();
     if table_exists(&con, "commit_links") {
+        let mut sig_cache: HashMap<(String, String), NoteSignatureStatus> = HashMap::new();
         let mut c_stmt = con.prepare(
             "SELECT commit_sha, coalesce(status, 'landed'), coalesce(subject, ''), \
                     coalesce(agent_lines, 0)::BIGINT, coalesce(human_lines, 0)::BIGINT, \
-                    coalesce(confidence, 0.0) \
+                    coalesce(confidence, 0.0), coalesce(repo_path, '') \
              FROM commit_links WHERE session_id = ? ORDER BY commit_ts DESC NULLS LAST",
         )?;
         let mut c_rows = c_stmt.query(params![&sid])?;
         while let Some(r) = c_rows.next()? {
+            let sha: String = r.get(0)?;
+            let repo_path: String = r.get(6)?;
+            let sig_status = *sig_cache
+                .entry((repo_path.clone(), sha.clone()))
+                .or_insert_with(|| {
+                    inspect_commit_note_signature(Path::new(&repo_path), &sha, &[])
+                });
             commits.push(SessionCommitSummary {
-                commit_sha: r.get(0)?,
+                commit_sha: sha,
                 status: r.get(1)?,
                 subject: st.redact(&r.get::<_, String>(2)?),
                 agent_lines: r.get(3)?,
                 human_lines: r.get(4)?,
                 confidence: r.get(5)?,
+                signature_status: sig_status.as_str().to_string(),
             });
         }
     }
@@ -1368,6 +1390,7 @@ pub struct FileGraphTouch {
     pub agent_lines: Option<i64>,
     pub human_lines: Option<i64>,
     pub diff_preview: Option<String>,
+    pub commit_signature_status: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1401,6 +1424,7 @@ struct FileCommitMatch {
     agent_lines: i64,
     human_lines: i64,
     diff_preview: Option<String>,
+    signature_status: String,
 }
 
 pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Result<FileHistoryPayload> {
@@ -1414,17 +1438,18 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
 
     let mut commit_map: BTreeMap<(String, String), FileCommitMatch> = BTreeMap::new();
     if has_cfl {
+        let mut sig_cache: HashMap<(String, String), NoteSignatureStatus> = HashMap::new();
         let mut cstmt = con.prepare(
             "SELECT f.session_id, lower(f.path_key), f.commit_sha, coalesce(f.status, 'landed'), \
                     coalesce(l.subject, ''), coalesce(f.agent_lines, 0)::BIGINT, \
-                    coalesce(f.human_lines, 0)::BIGINT, f.diff_preview \
+                    coalesce(f.human_lines, 0)::BIGINT, f.diff_preview, coalesce(l.repo_path, '') \
              FROM commit_file_links f \
              JOIN commit_links l ON l.link_id = f.link_id \
              ORDER BY CASE WHEN f.status = 'reverted' THEN 0 ELSE 1 END ASC, l.commit_ts DESC NULLS LAST",
         )?;
         let mut crows = cstmt.query([])?;
         while let Some(r) = crows.next()? {
-            if let (Ok(sid), Ok(pk), Ok(sha), Ok(status), Ok(subj), Ok(al), Ok(hl), Ok(dp)) = (
+            if let (Ok(sid), Ok(pk), Ok(sha), Ok(status), Ok(subj), Ok(al), Ok(hl), Ok(dp), Ok(repo_path)) = (
                 r.get::<_, String>(0),
                 r.get::<_, String>(1),
                 r.get::<_, String>(2),
@@ -1433,7 +1458,13 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
                 r.get::<_, i64>(5),
                 r.get::<_, i64>(6),
                 r.get::<_, Option<String>>(7),
+                r.get::<_, String>(8),
             ) {
+                let sig_status = *sig_cache
+                    .entry((repo_path.clone(), sha.clone()))
+                    .or_insert_with(|| {
+                        inspect_commit_note_signature(Path::new(&repo_path), &sha, &[])
+                    });
                 commit_map.entry((sid, pk)).or_insert(FileCommitMatch {
                     commit_sha: sha,
                     commit_status: status,
@@ -1441,6 +1472,7 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
                     agent_lines: al,
                     human_lines: hl,
                     diff_preview: dp,
+                    signature_status: sig_status.as_str().to_string(),
                 });
             }
         }
@@ -1500,12 +1532,688 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
             agent_lines: c_match.map(|m| m.agent_lines),
             human_lines: c_match.map(|m| m.human_lines),
             diff_preview: c_match.and_then(|m| st.redact_opt(m.diff_preview.clone())),
+            commit_signature_status: c_match.map(|m| m.signature_status.clone()),
         });
     }
 
     Ok(FileHistoryPayload {
         query: st.redact(&q.path),
         touches,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Handlers: Lessons, Skills Inventory & AI Git Blame Views
+// ---------------------------------------------------------------------------
+
+fn strip_verbatim_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn canonicalize_if_exists(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p)
+        .ok()
+        .map(|c| strip_verbatim_path(&c))
+}
+
+fn path_within_canon(root: &Path, cand: &Path) -> Option<String> {
+    let root_canon = canonicalize_if_exists(root);
+    let cand_canon = canonicalize_if_exists(cand);
+    if let Some(rel) = path_within_root(root, cand) {
+        return Some(rel);
+    }
+    if let Some(ref rc) = root_canon {
+        if let Some(rel) = path_within_root(rc, cand) {
+            return Some(rel);
+        }
+        if let Some(ref cc) = cand_canon
+            && let Some(rel) = path_within_root(rc, cc)
+        {
+            return Some(rel);
+        }
+    }
+    if let Some(ref cc) = cand_canon
+        && let Some(rel) = path_within_root(root, cc)
+    {
+        return Some(rel);
+    }
+    None
+}
+
+fn has_parent_dir_or_nul(raw: &str) -> bool {
+    raw.contains('\0')
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn collect_indexed_repo_roots(con: &Connection, ann: &AnnotationsStore) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::<String>::new();
+    let mut roots = Vec::new();
+    let mut push_raw = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = path_key(&trimmed.replace('\\', "/"));
+        if seen.insert(key) {
+            roots.push(PathBuf::from(trimmed));
+        }
+    };
+    if let Ok(mut stmt) =
+        con.prepare("SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> ''")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(p) = r.get::<_, String>(0) {
+                push_raw(&p);
+            }
+        }
+    }
+    if table_exists(con, "commit_links")
+        && let Ok(mut stmt) = con.prepare(
+            "SELECT DISTINCT repo_path FROM commit_links WHERE repo_path IS NOT NULL AND trim(repo_path) <> ''",
+        )
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(p) = r.get::<_, String>(0) {
+                push_raw(&p);
+            }
+        }
+    }
+    for sa in ann.sessions.values() {
+        if let Some(ref mp) = sa.manual_project {
+            push_raw(mp);
+        }
+    }
+    roots
+}
+
+fn root_owns_git_toplevel(root: &Path) -> bool {
+    let Ok(Some(top_raw)) = run_git(root, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top_trimmed = top_raw.trim();
+    if top_trimmed.is_empty() {
+        return false;
+    }
+    path_within_canon(root, Path::new(top_trimmed)).is_some()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LessonsApiParams {
+    pub project: Option<String>,
+    pub state: Option<String>,
+    pub include_deprecated: Option<bool>,
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LessonsApiPayload {
+    pub total: usize,
+    pub verified: usize,
+    pub candidate: usize,
+    pub deprecated: usize,
+    pub candidates: Vec<PlurCandidate>,
+}
+
+async fn handle_lessons(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<LessonsApiParams>,
+) -> Result<Json<LessonsApiPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_lessons_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|(code, err)| ApiError(err, code))?;
+    Ok(Json(payload))
+}
+
+pub fn query_lessons_ui(
+    st: &UiState,
+    q: LessonsApiParams,
+) -> Result<LessonsApiPayload, (StatusCode, anyhow::Error)> {
+    let state_filter = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            LessonLifecycleState::parse(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        ),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(80).clamp(1, MAX_LIST_LIMIT);
+    let include_deprecated = q.include_deprecated.unwrap_or(false)
+        || state_filter == Some(LessonLifecycleState::Deprecated);
+    let project_filter = q
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let con = open_ro(&st.db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let ann = load_annotations(&st.out_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let indexed_repos = collect_indexed_repo_roots(&con, &ann);
+
+    let mut repos = Vec::new();
+    if let Some(ref pf) = project_filter {
+        let pf_path = Path::new(pf);
+        if let Some(matched) = indexed_repos
+            .iter()
+            .find(|r| path_within_canon(r, pf_path).is_some() && root_owns_git_toplevel(r))
+        {
+            repos.push(matched.clone());
+        }
+    }
+
+    let cfg = LessonsMineConfig {
+        repos,
+        tickets_json: None,
+        limit: MAX_LIST_LIMIT,
+        project_filter: project_filter.clone(),
+    };
+    let mined = mine_lessons(&st.db_path, &cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut list = apply_lesson_lifecycle(
+        &st.out_dir,
+        mined.candidates,
+        project_filter.as_deref(),
+        include_deprecated,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if let Some(sf) = state_filter {
+        list.retain(|c| c.lifecycle_state == sf);
+    }
+
+    for c in &mut list {
+        c.title = st.redact(&c.title);
+        c.lesson = st.redact(&c.lesson);
+        c.project = st.redact_opt(c.project.take());
+        c.ticket_id = st.redact_opt(c.ticket_id.take());
+        c.state_note = st.redact_opt(c.state_note.take());
+        c.files = c.files.drain(..).map(|f| st.redact(&f)).collect();
+    }
+
+    if let Some(ref needle) = q_low {
+        list.retain(|c| {
+            c.candidate_id.to_ascii_lowercase().contains(needle)
+                || c.title.to_ascii_lowercase().contains(needle)
+                || c.lesson.to_ascii_lowercase().contains(needle)
+                || c.project
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+                || c.files
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(needle))
+        });
+    }
+
+    let mut verified = 0usize;
+    let mut candidate = 0usize;
+    let mut deprecated = 0usize;
+    for c in &list {
+        match c.lifecycle_state {
+            LessonLifecycleState::Verified => verified += 1,
+            LessonLifecycleState::Candidate => candidate += 1,
+            LessonLifecycleState::Deprecated => deprecated += 1,
+        }
+    }
+    let total = list.len();
+    list.truncate(limit);
+
+    Ok(LessonsApiPayload {
+        total,
+        verified,
+        candidate,
+        deprecated,
+        candidates: list,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SkillsApiParams {
+    pub q: Option<String>,
+    pub filter: Option<String>,
+    pub agent: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SkillsApiPayload {
+    pub generated_at: String,
+    pub filter: String,
+    pub summary: SkillsSummary,
+    pub installed_skills: Vec<InstalledSkill>,
+    pub missing_skills: Vec<MissingSkill>,
+    pub model_pinned_skills: Vec<ModelPinnedSkill>,
+}
+
+async fn handle_skills(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<SkillsApiParams>,
+) -> Result<Json<SkillsApiPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_skills_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|(code, err)| ApiError(err, code))?;
+    Ok(Json(payload))
+}
+
+pub fn query_skills_ui(
+    st: &UiState,
+    q: SkillsApiParams,
+) -> Result<SkillsApiPayload, (StatusCode, anyhow::Error)> {
+    let con = open_ro(&st.db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut extra_projects = Vec::new();
+    if let Ok(mut stmt) = con.prepare(
+        "SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> '' LIMIT 64",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(p) = r.get::<_, String>(0) {
+                let pb = PathBuf::from(p.trim());
+                if pb.is_dir() {
+                    extra_projects.push(pb);
+                }
+            }
+        }
+    }
+    let cfg = default_skills_scan_config(&extra_projects);
+    query_skills_ui_with_config(st, q, &cfg)
+}
+
+pub fn query_skills_ui_with_config(
+    st: &UiState,
+    q: SkillsApiParams,
+    cfg: &SkillsScanConfig,
+) -> Result<SkillsApiPayload, (StatusCode, anyhow::Error)> {
+    let filter_mode = q
+        .filter
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        filter_mode.as_str(),
+        "all" | "used" | "unused" | "missing" | "pinned"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!(
+                "invalid skills filter '{filter_mode}' (expected all, used, unused, missing, or pinned)"
+            ),
+        ));
+    }
+
+    let limit = q.limit.unwrap_or(MAX_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let agent_filter = q
+        .agent
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut report = build_skills_inventory(Some(&st.db_path), cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let matches_agent = |shared: &[String], used: &[String]| -> bool {
+        let Some(ref ag) = agent_filter else {
+            return true;
+        };
+        shared.iter().any(|s| s.eq_ignore_ascii_case(ag))
+            || used.iter().any(|s| s.eq_ignore_ascii_case(ag))
+    };
+
+    for sk in &mut report.installed_skills {
+        sk.canonical_path = st.redact(&sk.canonical_path);
+        sk.link_paths = sk.link_paths.drain(..).map(|p| st.redact(&p)).collect();
+        sk.plugin = st.redact_opt(sk.plugin.take());
+        sk.description = st.redact_opt(sk.description.take());
+    }
+    for sk in &mut report.model_pinned_skills {
+        sk.canonical_path = st.redact(&sk.canonical_path);
+        sk.plugin = st.redact_opt(sk.plugin.take());
+    }
+
+    let mut installed = match filter_mode.as_str() {
+        "missing" => Vec::new(),
+        "used" => report
+            .installed_skills
+            .into_iter()
+            .filter(|s| s.invocation_count > 0)
+            .collect(),
+        "unused" => report
+            .installed_skills
+            .into_iter()
+            .filter(|s| s.invocation_count == 0)
+            .collect(),
+        "pinned" => report
+            .installed_skills
+            .into_iter()
+            .filter(|s| s.pinned_model.is_some())
+            .collect(),
+        _ => report.installed_skills,
+    };
+
+    installed.retain(|s| matches_agent(&s.shared_agents, &s.agents_used));
+    if let Some(ref needle) = q_low {
+        installed.retain(|s| {
+            s.name.to_ascii_lowercase().contains(needle)
+                || s.canonical_path.to_ascii_lowercase().contains(needle)
+                || s.plugin
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+                || s.pinned_model
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(needle))
+                || s.description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
+        });
+    }
+    installed.truncate(limit);
+
+    let mut missing = if matches!(filter_mode.as_str(), "all" | "missing") {
+        report.missing_skills
+    } else {
+        Vec::new()
+    };
+    missing.retain(|s| matches_agent(&[], &s.agents_used));
+    if let Some(ref needle) = q_low {
+        missing.retain(|s| s.name.to_ascii_lowercase().contains(needle));
+    }
+    missing.truncate(limit);
+
+    let mut pinned = if matches!(filter_mode.as_str(), "all" | "pinned") {
+        report.model_pinned_skills
+    } else {
+        Vec::new()
+    };
+    pinned.retain(|s| matches_agent(&s.shared_agents, &[]));
+    if let Some(ref needle) = q_low {
+        pinned.retain(|s| {
+            s.name.to_ascii_lowercase().contains(needle)
+                || s.pinned_model.to_ascii_lowercase().contains(needle)
+                || s.canonical_path.to_ascii_lowercase().contains(needle)
+                || s.plugin
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+        });
+    }
+    pinned.truncate(limit);
+
+    Ok(SkillsApiPayload {
+        generated_at: report.generated_at,
+        filter: filter_mode,
+        summary: report.summary,
+        installed_skills: installed,
+        missing_skills: missing,
+        model_pinned_skills: pinned,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BlameApiParams {
+    pub path: String,
+    pub repo: Option<String>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub pubkey: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlameApiPayload {
+    pub repo_root: String,
+    pub file: String,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    pub truncated: bool,
+    pub agent_lines: usize,
+    pub human_lines: usize,
+    pub unknown_lines: usize,
+    pub verified_lines: usize,
+    pub invalid_lines: usize,
+    pub untrusted_lines: usize,
+    pub unsigned_lines: usize,
+    pub lines: Vec<BlameLineEntry>,
+}
+
+async fn handle_blame(
+    State(st): State<Arc<UiState>>,
+    Query(q): Query<BlameApiParams>,
+) -> Result<Json<BlameApiPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || query_blame_ui(&st, q))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|(code, err)| ApiError(err, code))?;
+    Ok(Json(payload))
+}
+
+fn resolve_indexed_file_for_blame(
+    con: &Connection,
+    indexed_repos: &[PathBuf],
+    raw_path: &str,
+    raw_repo: Option<&str>,
+) -> Result<(PathBuf, PathBuf), (StatusCode, anyhow::Error)> {
+    let req_path = Path::new(raw_path);
+    if req_path.is_absolute() {
+        for r in indexed_repos {
+            if path_within_canon(r, req_path).is_some() {
+                if !req_path.is_file() {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        anyhow::anyhow!("file '{}' not found inside indexed repository", raw_path),
+                    ));
+                }
+                return Ok((r.clone(), req_path.to_path_buf()));
+            }
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            anyhow::anyhow!("forbidden: requested file is outside indexed repositories"),
+        ));
+    }
+
+    if let Some(repo_str) = raw_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let req_repo = Path::new(repo_str);
+        let Some(matched_repo) = indexed_repos
+            .iter()
+            .find(|r| path_within_canon(r, req_repo).is_some())
+        else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                anyhow::anyhow!("forbidden: repository '{repo_str}' is outside indexed repositories"),
+            ));
+        };
+        let cand = matched_repo.join(req_path);
+        if path_within_canon(matched_repo, &cand).is_none() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                anyhow::anyhow!("forbidden: resolved path escapes indexed repository"),
+            ));
+        }
+        if !cand.is_file() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                anyhow::anyhow!("file '{}' not found in repository", raw_path),
+            ));
+        }
+        return Ok((matched_repo.clone(), cand));
+    }
+
+    for r in indexed_repos {
+        let cand = r.join(req_path);
+        if cand.is_file() && path_within_canon(r, &cand).is_some() {
+            return Ok((r.clone(), cand));
+        }
+    }
+
+    let needle = path_key(&raw_path.replace('\\', "/"));
+    if let Ok(mut stmt) = con.prepare(
+        "SELECT DISTINCT path FROM file_touches \
+         WHERE lower(path_key) = ? OR ends_with(lower(path_key), '/' || ?) \
+         LIMIT 8",
+    ) && let Ok(mut rows) = stmt.query(params![&needle, &needle])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(touched) = row.get::<_, String>(0) {
+                let touched_pb = PathBuf::from(&touched);
+                if touched_pb.is_file()
+                    && let Some(owner) = indexed_repos
+                        .iter()
+                        .find(|r| path_within_canon(r, &touched_pb).is_some())
+                {
+                    return Ok((owner.clone(), touched_pb));
+                }
+            }
+        }
+    }
+
+    Err((
+        StatusCode::NOT_FOUND,
+        anyhow::anyhow!("file '{}' not found in any indexed repository", raw_path),
+    ))
+}
+
+pub fn query_blame_ui(
+    st: &UiState,
+    q: BlameApiParams,
+) -> Result<BlameApiPayload, (StatusCode, anyhow::Error)> {
+    let raw_path = q.path.trim();
+    if raw_path.is_empty() || has_parent_dir_or_nul(raw_path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("invalid or missing file path for blame"),
+        ));
+    }
+    if let Some(ref repo_raw) = q.repo
+        && has_parent_dir_or_nul(repo_raw.trim())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("invalid repository path parameter"),
+        ));
+    }
+    if matches!(q.start_line, Some(0)) || matches!(q.end_line, Some(0)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("start_line and end_line must be >= 1"),
+        ));
+    }
+    if let (Some(s), Some(e)) = (q.start_line, q.end_line) {
+        if s > e {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                anyhow::anyhow!("invalid line range {s}..{e} (start_line > end_line)"),
+            ));
+        }
+        if e - s + 1 > 2000 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                anyhow::anyhow!("requested line range exceeds 2000 lines"),
+            ));
+        }
+    }
+
+    let con = open_ro(&st.db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let ann = load_annotations(&st.out_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let indexed_repos = collect_indexed_repo_roots(&con, &ann);
+
+    let (matched_repo, target_file) =
+        resolve_indexed_file_for_blame(&con, &indexed_repos, raw_path, q.repo.as_deref())?;
+
+    let top_raw = match run_git(&matched_repo, &["rev-parse", "--show-toplevel"]) {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                anyhow::anyhow!("matched repository is not a git working tree"),
+            ));
+        }
+    };
+    let top = PathBuf::from(top_raw.trim());
+    let git_rel = path_within_canon(&top, &target_file).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("target file is outside the git repository working tree"),
+        )
+    })?;
+    if git_rel.is_empty() || git_rel == "." {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("path must point to a file inside the repository"),
+        ));
+    }
+
+    let pubkeys: Vec<String> = q
+        .pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+    let mut report = blame_file(
+        &top,
+        &git_rel,
+        q.start_line,
+        q.end_line,
+        Some(&st.db_path),
+        &pubkeys,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let mut verified_lines = 0usize;
+    let mut invalid_lines = 0usize;
+    let mut untrusted_lines = 0usize;
+    let mut unsigned_lines = 0usize;
+    for line in &mut report.lines {
+        match line.signature_status {
+            NoteSignatureStatus::Verified => verified_lines += 1,
+            NoteSignatureStatus::InvalidSignature => invalid_lines += 1,
+            NoteSignatureStatus::UntrustedKey => untrusted_lines += 1,
+            NoteSignatureStatus::Unsigned => unsigned_lines += 1,
+        }
+        line.text = st.redact(&line.text);
+        line.git_author = st.redact(&line.git_author);
+        line.prompt_preview = st.redact_opt(line.prompt_preview.take());
+    }
+
+    let truncated = q.start_line.is_none() && report.lines.len() > 1000;
+    if truncated {
+        report.lines.truncate(1000);
+    }
+
+    Ok(BlameApiPayload {
+        repo_root: st.redact(&report.repo_root),
+        file: st.redact(&report.file),
+        total_lines: report.total_lines,
+        shown_lines: report.lines.len(),
+        truncated,
+        agent_lines: report.agent_lines,
+        human_lines: report.human_lines,
+        unknown_lines: report.unknown_lines,
+        verified_lines,
+        invalid_lines,
+        untrusted_lines,
+        unsigned_lines,
+        lines: report.lines,
     })
 }
 

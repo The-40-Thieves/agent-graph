@@ -52,6 +52,19 @@ pub enum NoteSignatureStatus {
     Unsigned,
 }
 
+impl NoteSignatureStatus {
+    /// Short snake_case label matching serialized JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::InvalidSignature => "invalid_signature",
+            Self::UntrustedKey => "untrusted_key",
+            Self::Unsigned => "unsigned",
+        }
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -206,6 +219,24 @@ fn read_git_note(repo: &Path, commit_sha: &str) -> anyhow::Result<Option<GitNote
     match serde_json::from_str::<GitNotePayload>(&raw) {
         Ok(p) => Ok(Some(p)),
         Err(_) => Ok(None),
+    }
+}
+
+/// Inspect `refs/notes/agent-graph` on `commit_sha` in `repo` and verify any embedded
+/// Ed25519 attestation (returns `Unsigned` if `repo` is missing or no note exists).
+#[must_use]
+pub fn inspect_commit_note_signature(
+    repo: &Path,
+    commit_sha: &str,
+    trusted_pubkeys_b64: &[String],
+) -> NoteSignatureStatus {
+    let sha = commit_sha.trim();
+    if sha.is_empty() || !repo.exists() {
+        return NoteSignatureStatus::Unsigned;
+    }
+    match read_git_note(repo, sha) {
+        Ok(Some(payload)) => verify_git_note_for_commit(&payload, sha, trusted_pubkeys_b64),
+        _ => NoteSignatureStatus::Unsigned,
     }
 }
 

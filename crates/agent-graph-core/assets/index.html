@@ -21,6 +21,9 @@
       <button type="button" class="tab-btn" data-view="reader">Session Reader</button>
       <button type="button" class="tab-btn" data-view="analytics">Analytics</button>
       <button type="button" class="tab-btn" data-view="file-graph">File-History Graph</button>
+      <button type="button" class="tab-btn" data-view="blame">Git Blame</button>
+      <button type="button" class="tab-btn" data-view="lessons">Lessons</button>
+      <button type="button" class="tab-btn" data-view="skills">Skills</button>
       <button type="button" class="tab-btn" data-view="live">Live Tail</button>
     </nav>
     <div class="status-pill" id="overview-pill" aria-live="polite">Loading store…</div>
@@ -141,6 +144,98 @@
       <div id="fg-state" class="state-box" hidden></div>
       <div id="fg-svg-wrap" class="panel svg-panel" hidden></div>
       <div id="fg-details" class="stack"></div>
+    </section>
+
+    <!-- 4b. AI + Human Git Blame & Ed25519 Signature View -->
+    <section id="view-blame" class="view" hidden aria-labelledby="blame-heading">
+      <div class="panel filters">
+        <h2 id="blame-heading">AI + Human Git Blame &amp; Ed25519 Attestation</h2>
+        <div class="filter-row">
+          <label class="grow">
+            <span>File path (inside an indexed repo)</span>
+            <input id="blame-path" type="search" placeholder="e.g. crates/agent-graph-core/src/store.rs">
+          </label>
+          <label>
+            <span>Start line</span>
+            <input id="blame-start" type="number" min="1" placeholder="1">
+          </label>
+          <label>
+            <span>End line</span>
+            <input id="blame-end" type="number" min="1" placeholder="200">
+          </label>
+          <label class="grow">
+            <span>Trusted Ed25519 Pubkey (base64, optional)</span>
+            <input id="blame-pubkey" type="search" placeholder="Any embedded signer if empty">
+          </label>
+          <button type="button" id="btn-blame-run" class="btn-primary">Run Blame</button>
+        </div>
+        <div id="blame-picker" class="file-chips"></div>
+      </div>
+      <div id="blame-state" class="state-box" hidden></div>
+      <div id="blame-kpis" class="kpi-grid"></div>
+      <div id="blame-table" class="stack"></div>
+    </section>
+
+    <!-- 4c. Lessons Lifecycle View -->
+    <section id="view-lessons" class="view" hidden aria-labelledby="lessons-heading">
+      <div class="panel filters">
+        <h2 id="lessons-heading">Experiential Lessons Lifecycle</h2>
+        <div class="filter-row">
+          <label class="grow">
+            <span>Search</span>
+            <input id="l-q" type="search" placeholder="Title, lesson text, file, ID…">
+          </label>
+          <label>
+            <span>State</span>
+            <select id="l-state">
+              <option value="">Active (verified + candidates)</option>
+              <option value="verified">Verified only</option>
+              <option value="candidate">Candidates only</option>
+              <option value="deprecated">Deprecated only</option>
+              <option value="all">All (incl. deprecated)</option>
+            </select>
+          </label>
+          <label>
+            <span>Project</span>
+            <select id="l-project"><option value="">All projects</option></select>
+          </label>
+          <button type="button" id="btn-load-lessons" class="btn-primary">Refresh</button>
+        </div>
+      </div>
+      <div id="lessons-state" class="state-box" hidden></div>
+      <div id="lessons-kpis" class="kpi-grid"></div>
+      <div id="lessons-list" class="card-grid"></div>
+    </section>
+
+    <!-- 4d. Skills Inventory View -->
+    <section id="view-skills" class="view" hidden aria-labelledby="skills-heading">
+      <div class="panel filters">
+        <h2 id="skills-heading">Skills Inventory, Usage &amp; Model Pins</h2>
+        <div class="filter-row">
+          <label class="grow">
+            <span>Search</span>
+            <input id="sk-q" type="search" placeholder="Skill name, plugin, pinned model…">
+          </label>
+          <label>
+            <span>Filter</span>
+            <select id="sk-filter">
+              <option value="all">All skills</option>
+              <option value="used">Used in sessions</option>
+              <option value="unused">Unused installed</option>
+              <option value="missing">Missing (invoked, not installed)</option>
+              <option value="pinned">Model-pinned</option>
+            </select>
+          </label>
+          <label>
+            <span>Agent</span>
+            <select id="sk-agent"><option value="">All agents</option></select>
+          </label>
+          <button type="button" id="btn-load-skills" class="btn-primary">Refresh</button>
+        </div>
+      </div>
+      <div id="skills-state" class="state-box" hidden></div>
+      <div id="skills-kpis" class="kpi-grid"></div>
+      <div id="skills-tables" class="stack"></div>
     </section>
 
     <!-- 5. Live Session Tail (SSE) -->
