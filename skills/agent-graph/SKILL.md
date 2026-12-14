@@ -20,6 +20,12 @@ Use `agent-graph` whenever you need verified, cross-agent execution history scop
 6. **`list_projects`** / **`list_sessions`** — Enumerate projects and recent sessions inside authorized roots.
 7. **`get_analytics(root_id?, agent?, since?, until?)`** — Inspect session, step, token, and tool call breakdowns within authorized roots.
 8. **`get_memory(root_id?, include_rules=true)`** — Read project instruction and memory files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `MEMORY.md`, `.claude/{memory,rules}/*.md`) strictly inside authorized roots with automatic secret redaction.
+9. **`brief(root_id?, file?, task?, max_tokens?)`** — Build a token-budgeted pre-task context brief combining verified lessons, live git branch/commits/hot files, recent sessions, and project instructions inside an authorized root.
+10. **`lessons(action="list"|"verify"|"deprecate"|"candidate", root_id?, candidate_id?, note?, state?)`** — Mine and list redacted experiential lessons scoped to authorized roots, or update lesson lifecycle states when holding write scope.
+11. **`blame(path, root_id?, start_line?, end_line?, pubkeys?, require_signed?)`** — Inspect line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification inside an authorized root.
+12. **`verify_pr(root_id?, base?, head?, pubkeys?, require_signed_paths?, strict?)`** — Verify Ed25519 commit provenance notes and protected-path signing policies across a git commit range (`base..head`) inside an authorized root.
+13. **`handoff(session_id, root_id?, target_agent?, mode="packet"|"compact"|"strict")`** — Generate a read-only, redacted cross-agent handoff packet (`v2` JSON + Markdown, or compact/strict transcript) for an authorized session without writing files.
+14. **`discover(agents?, include_missing?)`** — Auto-detect installed vendor agent session directories and file counts on the host (available to local callers or credentials with `host:discover` / `admin` / `*` scope).
 
 ## Contract Guarantees
 

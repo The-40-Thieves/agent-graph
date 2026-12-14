@@ -17,7 +17,7 @@ Cargo workspace with three crates:
 
 - `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 15 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
 - `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `session-slice`)
-- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`10` root-isolated tools with token budgets and trust tiers)
+- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`16` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
 
 ```powershell
 cargo build --release --workspace

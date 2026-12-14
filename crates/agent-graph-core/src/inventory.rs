@@ -2605,80 +2605,17 @@ fn push_budget_line(buf: &mut String, line: &str, max_tokens: usize, truncated: 
     }
 }
 
-/// Build a token-budgeted pre-task / `SessionStart` context brief combining verified lessons,
-/// live git branch/commits/hot files, recent sessions, candidate lessons, and memories.
-pub fn build_budgeted_task_brief(
-    out_dir: &Path,
-    opts: &TaskBriefOptions,
-) -> anyhow::Result<BudgetedTaskBrief> {
-    let db_path = out_dir.join("agentgraph.duckdb");
-    let proj_opt = opts.repo.as_deref();
-    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
-
-    if opts.include_deprecated {
-        let proj_norm = proj_opt.map(|p| normalized_canon(p).0);
-        let extra_roots: Vec<PathBuf> = proj_opt.into_iter().map(Path::to_path_buf).collect();
-        let lessons_cfg = LessonsMineConfig {
-            repos: extra_roots,
-            tickets_json: None,
-            limit: 16,
-            project_filter: proj_norm.clone(),
-        };
-        let mined = mine_lessons(&db_path, &lessons_cfg)?;
-        report.relevant_lessons =
-            apply_lesson_lifecycle(out_dir, mined.candidates, proj_norm.as_deref(), true)?;
-    }
-
-    let (git_branch, recent_commits, hot_files) = if opts.include_live_git_context {
-        if let Some(repo) = proj_opt {
-            collect_live_git_context(repo)
-        } else {
-            (None, Vec::new(), Vec::new())
-        }
-    } else {
-        (None, Vec::new(), Vec::new())
-    };
-
-    // Rank lessons within each lifecycle tier by overlap with task/file/hot_files.
-    let mut query_terms: HashSet<String> = HashSet::new();
-    if let Some(ref t) = opts.task {
-        for tok in t.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    if let Some(ref f) = opts.file
-        && let Some(name) = f.file_name().and_then(|n| n.to_str())
-    {
-        for tok in name.split(|c: char| !c.is_alphanumeric()) {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    for hf in &hot_files {
-        for tok in hf.split(['/', '.', '_', '-']) {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    report.relevant_lessons.sort_by(|a, b| {
-        let tier = a
-            .lifecycle_state
-            .tier_rank()
-            .cmp(&b.lifecycle_state.tier_rank());
-        if tier != std::cmp::Ordering::Equal {
-            return tier;
-        }
-        let hay_a = format!("{} {} {}", a.title, a.lesson, a.files.join(" "));
-        let hay_b = format!("{} {} {}", b.title, b.lesson, b.files.join(" "));
-        keyword_overlap_score(&hay_b, &query_terms)
-            .cmp(&keyword_overlap_score(&hay_a, &query_terms))
-    });
-
-    let max_tokens = opts.budget_tokens;
+/// Render a pre-task brief into token-budgeted Markdown and return
+/// `(prompt_markdown, estimated_tokens, truncated)`.
+#[must_use]
+pub fn render_budgeted_brief_markdown(
+    report: &TaskBriefReport,
+    git_branch: Option<&str>,
+    recent_commits: &[String],
+    hot_files: &[String],
+    budget_tokens: usize,
+) -> (String, usize, bool) {
+    let max_tokens = budget_tokens;
     let mut buf = String::new();
     let mut truncated = false;
 
@@ -2689,11 +2626,11 @@ pub fn build_budgeted_task_brief(
         }
         if let Some(ref p) = report.project {
             let mut meta = format!("repo: {p}");
-            if let Some(ref br) = git_branch {
+            if let Some(br) = git_branch {
                 meta.push_str(&format!(" | branch: {br}"));
             }
             let _ = push_budget_line(&mut buf, &meta, max_tokens, &mut truncated);
-        } else if let Some(ref br) = git_branch {
+        } else if let Some(br) = git_branch {
             let _ = push_budget_line(&mut buf, &format!("branch: {br}"), max_tokens, &mut truncated);
         }
         if let Some(ref f) = report.file {
@@ -2836,6 +2773,90 @@ pub fn build_budgeted_task_brief(
     }
 
     let estimated_tokens = estimate_brief_tokens(&buf);
+    (buf, estimated_tokens, truncated)
+}
+
+/// Build a token-budgeted pre-task / `SessionStart` context brief combining verified lessons,
+/// live git branch/commits/hot files, recent sessions, candidate lessons, and memories.
+pub fn build_budgeted_task_brief(
+    out_dir: &Path,
+    opts: &TaskBriefOptions,
+) -> anyhow::Result<BudgetedTaskBrief> {
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let proj_opt = opts.repo.as_deref();
+    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
+
+    if opts.include_deprecated {
+        let proj_norm = proj_opt.map(|p| normalized_canon(p).0);
+        let extra_roots: Vec<PathBuf> = proj_opt.into_iter().map(Path::to_path_buf).collect();
+        let lessons_cfg = LessonsMineConfig {
+            repos: extra_roots,
+            tickets_json: None,
+            limit: 16,
+            project_filter: proj_norm.clone(),
+        };
+        let mined = mine_lessons(&db_path, &lessons_cfg)?;
+        report.relevant_lessons =
+            apply_lesson_lifecycle(out_dir, mined.candidates, proj_norm.as_deref(), true)?;
+    }
+
+    let (git_branch, recent_commits, hot_files) = if opts.include_live_git_context {
+        if let Some(repo) = proj_opt {
+            collect_live_git_context(repo)
+        } else {
+            (None, Vec::new(), Vec::new())
+        }
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
+
+    // Rank lessons within each lifecycle tier by overlap with task/file/hot_files.
+    let mut query_terms: HashSet<String> = HashSet::new();
+    if let Some(ref t) = opts.task {
+        for tok in t.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(ref f) = opts.file
+        && let Some(name) = f.file_name().and_then(|n| n.to_str())
+    {
+        for tok in name.split(|c: char| !c.is_alphanumeric()) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    for hf in &hot_files {
+        for tok in hf.split(['/', '.', '_', '-']) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    report.relevant_lessons.sort_by(|a, b| {
+        let tier = a
+            .lifecycle_state
+            .tier_rank()
+            .cmp(&b.lifecycle_state.tier_rank());
+        if tier != std::cmp::Ordering::Equal {
+            return tier;
+        }
+        let hay_a = format!("{} {} {}", a.title, a.lesson, a.files.join(" "));
+        let hay_b = format!("{} {} {}", b.title, b.lesson, b.files.join(" "));
+        keyword_overlap_score(&hay_b, &query_terms)
+            .cmp(&keyword_overlap_score(&hay_a, &query_terms))
+    });
+
+    let max_tokens = opts.budget_tokens;
+    let (buf, estimated_tokens, truncated) = render_budgeted_brief_markdown(
+        &report,
+        git_branch.as_deref(),
+        &recent_commits,
+        &hot_files,
+        max_tokens,
+    );
     Ok(BudgetedTaskBrief {
         report,
         budget_tokens: max_tokens,

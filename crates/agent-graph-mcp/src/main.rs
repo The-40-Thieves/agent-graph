@@ -6,9 +6,10 @@ use agent_graph_core::host::{
     StaticKeySpec,
 };
 use agent_graph_core::mcp_service::{
-    AnalyticsRequest, BudgetOptions, DescribeSurfaceRequest, FileHistoryRequest, GetMemoryRequest,
-    GetSessionRequest, GraphStatusRequest, ListProjectsRequest, ListSessionsRequest,
-    McpPackRequest, McpService, SearchRequest, ToolResponse,
+    AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, DescribeSurfaceRequest,
+    DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
+    HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
+    McpService, SearchRequest, ToolResponse, VerifyPrRequest,
 };
 use anyhow::Context as _;
 use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router, transport::stdio};
@@ -235,6 +236,86 @@ struct GetMemoryParams {
     fields: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct BriefParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    file: Option<String>,
+    task: Option<String>,
+    #[serde(default)]
+    include_deprecated: bool,
+    include_live_git_context: Option<bool>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct LessonsParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    action: Option<String>,
+    candidate_id: Option<String>,
+    note: Option<String>,
+    state: Option<String>,
+    #[serde(default)]
+    include_deprecated: bool,
+    limit: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct BlameParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    path: String,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    pubkeys: Option<Vec<String>>,
+    #[serde(default)]
+    require_signed: bool,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct VerifyPrParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    base: Option<String>,
+    head: Option<String>,
+    pubkeys: Option<Vec<String>>,
+    require_signed_paths: Option<Vec<String>>,
+    #[serde(default)]
+    strict: bool,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct HandoffParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    session_id: String,
+    target_agent: Option<String>,
+    mode: Option<String>,
+    max_steps: Option<usize>,
+    redact_home_paths: Option<bool>,
+    include_markdown: Option<bool>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct DiscoverParams {
+    credential: Option<String>,
+    agents: Option<Vec<String>>,
+    #[serde(default)]
+    include_missing: bool,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
 struct AgentGraphMcp {
     service: McpService,
 }
@@ -405,6 +486,105 @@ impl AgentGraphMcp {
             root_id: p.root_id,
             include_rules: p.include_rules,
             limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root.")]
+    fn brief(&self, Parameters(p): Parameters<BriefParams>) -> String {
+        serialize_response(&self.service.brief(&BriefRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            file: p.file,
+            task: p.task,
+            include_deprecated: p.include_deprecated,
+            include_live_git_context: p.include_live_git_context,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Mine and list redacted experiential lessons inside authorized roots, or update lesson lifecycle state (verify/deprecate/candidate) with write scope.")]
+    fn lessons(&self, Parameters(p): Parameters<LessonsParams>) -> String {
+        serialize_response(&self.service.lessons(&LessonsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            action: p.action,
+            candidate_id: p.candidate_id,
+            note: p.note,
+            state: p.state,
+            include_deprecated: p.include_deprecated,
+            limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root.")]
+    fn blame(&self, Parameters(p): Parameters<BlameParams>) -> String {
+        serialize_response(&self.service.blame(&BlameRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            path: p.path,
+            start_line: p.start_line,
+            end_line: p.end_line,
+            pubkeys: p.pubkeys,
+            require_signed: p.require_signed,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root.")]
+    fn verify_pr(&self, Parameters(p): Parameters<VerifyPrParams>) -> String {
+        serialize_response(&self.service.verify_pr(&VerifyPrRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            base: p.base,
+            head: p.head,
+            pubkeys: p.pubkeys,
+            require_signed_paths: p.require_signed_paths,
+            strict: p.strict,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session.")]
+    fn handoff(&self, Parameters(p): Parameters<HandoffParams>) -> String {
+        serialize_response(&self.service.handoff(&HandoffRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            session_id: p.session_id,
+            target_agent: p.target_agent,
+            mode: p.mode,
+            max_steps: p.max_steps,
+            redact_home_paths: p.redact_home_paths,
+            include_markdown: p.include_markdown,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "Auto-detect installed vendor agent session directories and file counts on the host (requires local caller or host:discover/admin scope).")]
+    fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> String {
+        serialize_response(&self.service.discover(&DiscoverRequest {
+            credential: p.credential,
+            agents: p.agents,
+            include_missing: p.include_missing,
             budget: BudgetOptions {
                 max_tokens: p.max_tokens,
                 fields: p.fields,
