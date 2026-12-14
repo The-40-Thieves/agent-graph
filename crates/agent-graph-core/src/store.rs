@@ -1236,6 +1236,74 @@ pub fn partition_sessions_by_agents(
     Ok((active, excluded_count))
 }
 
+/// Partition of existing sessions before a local rebuild scoped to `local_source_id`.
+#[derive(Debug, Clone, Default)]
+pub struct LocalRebuildPartition {
+    /// Session IDs belonging to `local_source_id` (and not excluded) that a local rebuild replaces.
+    pub active_local_sessions: Vec<String>,
+    /// Count of local sessions preserved because their agent is excluded.
+    pub excluded_preserved_count: usize,
+    /// Count of remote sessions preserved because their `source_id != local_source_id`.
+    pub remote_preserved_count: usize,
+}
+
+/// Partition stored `sessions` for a local rebuild scoped to `local_source_id`.
+pub fn partition_sessions_for_local_rebuild(
+    db_path: &Path,
+    local_source_id: &str,
+    excluded_agents: &BTreeSet<String>,
+) -> anyhow::Result<LocalRebuildPartition> {
+    let con = Connection::open_with_flags(
+        db_path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
+    let mut col_stmt = con.prepare(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'sessions'",
+    )?;
+    let columns: BTreeSet<String> = col_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut out = LocalRebuildPartition::default();
+    if columns.is_empty() {
+        return Ok(out);
+    }
+    if columns.contains("source_id") {
+        let mut stmt = con.prepare(
+            "SELECT session_id, coalesce(agent, ''), coalesce(source_id, 'local') FROM sessions",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sid, agent, src) = row?;
+            if src != local_source_id {
+                out.remote_preserved_count += 1;
+            } else if excluded_agents.contains(&agent) {
+                out.excluded_preserved_count += 1;
+            } else {
+                out.active_local_sessions.push(sid);
+            }
+        }
+    } else {
+        let mut stmt = con.prepare("SELECT session_id, coalesce(agent, '') FROM sessions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (sid, agent) = row?;
+            if excluded_agents.contains(&agent) {
+                out.excluded_preserved_count += 1;
+            } else {
+                out.active_local_sessions.push(sid);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Delete specific sessions and their dependent rows from an existing DuckDB database.
 pub fn delete_sessions(db_path: &Path, session_ids: &[String]) -> anyhow::Result<TableCounts> {
     if session_ids.is_empty() {
@@ -1338,8 +1406,11 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
     Ok(after)
 }
 
-/// Return `(agent, source_path)` pairs currently stored in `db_path`.
-pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
+/// Return `(agent, source_path)` pairs currently stored in `db_path`, optionally filtered to one `source_id`.
+pub fn history_at_risk_sources_for_source(
+    db_path: &Path,
+    source_id: Option<&str>,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
     let con = Connection::open_with_flags(
         db_path,
         Config::default().access_mode(AccessMode::ReadOnly)?,
@@ -1354,20 +1425,52 @@ pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Op
     if columns.is_empty() {
         return Ok(Vec::new());
     }
+    let scoped_sid = source_id.filter(|_| columns.contains("source_id"));
     if !columns.contains("source_path") {
-        let mut s = con.prepare("SELECT agent FROM sessions")?;
-        let rows = s
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, None)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(rows);
+        return match scoped_sid {
+            Some(sid) => {
+                let mut s = con.prepare(
+                    "SELECT agent FROM sessions WHERE coalesce(source_id, 'local') = ?",
+                )?;
+                let rows = s
+                    .query_map([sid], |r| Ok((r.get::<_, String>(0)?, None)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            None => {
+                let mut s = con.prepare("SELECT agent FROM sessions")?;
+                let rows = s
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, None)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+        };
     }
-    let mut s = con.prepare(
-        "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
-    )?;
-    let rows = s
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    match scoped_sid {
+        Some(sid) => {
+            let mut s = con.prepare(
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL AND coalesce(source_id, 'local') = ?",
+            )?;
+            let rows = s
+                .query_map([sid], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+        None => {
+            let mut s = con.prepare(
+                "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
+            )?;
+            let rows = s
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+}
+
+/// Return `(agent, source_path)` pairs currently stored in `db_path`.
+pub fn history_at_risk_sources(db_path: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    history_at_risk_sources_for_source(db_path, None)
 }
 
 /// Check whether `db_path` has the `v2` columns (`sessions.source_pruned`).

@@ -697,3 +697,200 @@ fn sync_pull_local_copy_and_ducklake_sync_dry_run_cli() {
     assert_eq!(dl_json["sessions_synced"], serde_json::json!(1));
     assert_eq!(dl_json["dry_run"], serde_json::json!(true));
 }
+
+#[test]
+fn local_full_rebuild_preserves_remote_source_sessions_even_with_allow_history_loss() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("local_out");
+    let remote_out = tmp.path().join("remote_out");
+    let claude_root = tmp.path().join("claude_root");
+    let claude_proj = claude_root.join("projects").join("demo");
+    let proj_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&remote_out).unwrap();
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let keep_file = claude_proj.join("s_keep.jsonl");
+    let drop_file = claude_proj.join("s_drop.jsonl");
+    for (path, sid, msg) in [
+        (&keep_file, "local-keep-1", "keep local session prompt"),
+        (&drop_file, "local-drop-1", "drop local session prompt"),
+    ] {
+        std::fs::write(
+            path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("u-{sid}"),
+                    "sessionId": sid,
+                    "cwd": proj_dir.display().to_string(),
+                    "timestamp": "2026-12-10T10:00:00Z",
+                    "message": { "role": "user", "content": msg }
+                })
+            ),
+        )
+        .unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let initial = Command::new(bin)
+        .args([
+            "extract",
+            "--out",
+            &out_dir.display().to_string(),
+            "--source-id",
+            "host-a",
+            "--agents",
+            "claude_code",
+            "--root",
+            &format!("claude_code={}", claude_root.display()),
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        initial.status.success(),
+        "initial extract failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 10)
+        .unwrap()
+        .and_hms_opt(11, 0, 0)
+        .unwrap();
+    let remote_emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "remote-cave-1".to_string(),
+            thread_id: None,
+            agent: "codex".to_string(),
+            source_path: "/remote/cave/s1.jsonl".to_string(),
+            title: Some("Cave OCI Session".to_string()),
+            started_at: Some(ts),
+            ended_at: Some(ts),
+            project: Some("/remote/repo".to_string()),
+            project_key: Some("/remote/repo".to_string()),
+            git_branch: None,
+            model: None,
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 1,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("cave-oci".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: Some("/remote/repo".to_string()),
+        }],
+        ..Default::default()
+    };
+    load_full(&remote_out.join("agentgraph.duckdb"), &[remote_emit], false).unwrap();
+
+    let pull = Command::new(bin)
+        .args([
+            "sync-pull",
+            "--from-db",
+            &remote_out.join("agentgraph.duckdb").display().to_string(),
+            "--source-id",
+            "cave-oci",
+            "--out",
+            &out_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull.status.success(),
+        "sync-pull failed: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+
+    let full_no_loss = Command::new(bin)
+        .args([
+            "extract",
+            "--out",
+            &out_dir.display().to_string(),
+            "--source-id",
+            "host-a",
+            "--agents",
+            "claude_code",
+            "--root",
+            &format!("claude_code={}", claude_root.display()),
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full_no_loss.status.success(),
+        "full rebuild should not falsely refuse due to remote cave-oci rows: {}",
+        String::from_utf8_lossy(&full_no_loss.stderr)
+    );
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 3);
+    assert!(
+        LocalDuckDbStore::new(db_path.clone())
+            .get_session("remote-cave-1")
+            .unwrap()
+            .is_some()
+    );
+
+    std::fs::remove_file(&drop_file).unwrap();
+    let blocked = Command::new(bin)
+        .args([
+            "extract",
+            "--out",
+            &out_dir.display().to_string(),
+            "--source-id",
+            "host-a",
+            "--agents",
+            "claude_code",
+            "--root",
+            &format!("claude_code={}", claude_root.display()),
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(3),
+        "deleting local transcript must still trigger local history-loss refusal: {}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+
+    let forced = Command::new(bin)
+        .args([
+            "extract",
+            "--out",
+            &out_dir.display().to_string(),
+            "--source-id",
+            "host-a",
+            "--agents",
+            "claude_code",
+            "--root",
+            &format!("claude_code={}", claude_root.display()),
+            "--allow-history-loss",
+            "--no-mirror",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "forced scoped full rebuild failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+    let store = LocalDuckDbStore::new(db_path);
+    assert!(store.get_session("s_drop").unwrap().is_none());
+    let kept = store
+        .get_session("s_keep")
+        .unwrap()
+        .expect("s_keep rebuilt");
+    assert_eq!(kept.source_id.as_deref(), Some("host-a"));
+    let remote = store
+        .get_session("remote-cave-1")
+        .unwrap()
+        .expect("remote-cave-1 must survive forced --allow-history-loss local rebuild");
+    assert_eq!(remote.source_id.as_deref(), Some("cave-oci"));
+}

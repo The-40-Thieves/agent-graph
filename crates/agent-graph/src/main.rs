@@ -32,7 +32,8 @@ use agent_graph_core::inventory::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
-    load_manifest, manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
+    history_at_risk_for_source, load_manifest, manifest_key, merge_files, os_path_key,
+    stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
 use agent_graph_core::mirror::{
@@ -67,7 +68,7 @@ use agent_graph_core::session_ops::{
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
     default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
-    partition_sessions_by_agents, print_report, write_store_meta,
+    partition_sessions_for_local_rebuild, print_report, write_store_meta,
 };
 use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
@@ -1348,11 +1349,34 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         .map(|(k, _)| PathBuf::from(k))
         .collect();
 
+    let scoped_rebuild_partition = if plan.full
+        && db_path.is_file()
+        && !args.schema_v1
+        && !plan.reason.contains("schema")
+        && !is_schema_v1(&db_path).unwrap_or(true)
+    {
+        let part =
+            partition_sessions_for_local_rebuild(&db_path, &local_source_id, &excluded_set)?;
+        if part.excluded_preserved_count > 0 || part.remote_preserved_count > 0 {
+            Some(part)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let guard = plan.full && db_path.exists() && !args.allow_history_loss;
     if guard {
         let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
         planned.extend(excluded_archived_paths.iter().cloned());
-        let at_risk = history_at_risk(&db_path, &planned)?;
+        let at_risk = history_at_risk_for_source(
+            &db_path,
+            &planned,
+            scoped_rebuild_partition
+                .as_ref()
+                .map(|_| local_source_id.as_str()),
+        )?;
         if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
             return Ok(ExitCode::from(3));
         }
@@ -1426,24 +1450,14 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     const BATCH_MAX_FILES: usize = 32;
     const BATCH_MAX_STEPS: usize = 50_000;
 
-    let (preserve_excluded_sessions, mut batch_stale): (bool, BTreeSet<String>) = if plan.full
-        && db_path.is_file()
-        && !args.schema_v1
-        && !excluded_set.is_empty()
-        && !plan.reason.contains("schema")
-        && !is_schema_v1(&db_path).unwrap_or(true)
-    {
-        let (active_sids, excluded_cnt) = partition_sessions_by_agents(&db_path, &excluded_set)?;
-        if excluded_cnt > 0 {
-            (true, active_sids.into_iter().collect())
+    let (preserve_scoped_sessions, mut batch_stale): (bool, BTreeSet<String>) =
+        if let Some(part) = scoped_rebuild_partition {
+            (true, part.active_local_sessions.into_iter().collect())
         } else {
             (false, BTreeSet::new())
-        }
-    } else {
-        (false, BTreeSet::new())
-    };
+        };
 
-    let mut full_loader = if plan.full && !preserve_excluded_sessions {
+    let mut full_loader = if plan.full && !preserve_scoped_sessions {
         Some(FullStreamLoader::new(&db_path, args.schema_v1)?)
     } else {
         None
@@ -1595,7 +1609,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         if full_loader.is_some() {
             let mut present = staged_paths.clone();
             present.extend(excluded_archived_paths);
-            let at_risk = history_at_risk(&db_path, &present)?;
+            let at_risk = history_at_risk_for_source(&db_path, &present, Some(&local_source_id))?;
             if refuse_rebuild(&at_risk, &plan.reason, "readable") {
                 drop(full_loader);
                 return Ok(ExitCode::from(3));
@@ -1615,7 +1629,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
         (counts, parsed_files)
-    } else if preserve_excluded_sessions {
+    } else if preserve_scoped_sessions {
         let loader = inc_loader.expect("incremental loader initialized");
         let counts = loader.finish(&[], &[])?;
         let mut combined = BTreeMap::new();

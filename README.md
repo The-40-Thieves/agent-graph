@@ -553,9 +553,9 @@ agent-graph ducklake-sync --direction pull --source-id <SOURCE_ID>
 - **Cross-OS `sync-pull` transport fallback (`auto|rsync|scp|local-copy`)**: selects `local-copy` directly for local/UNC/mounted paths, or tries `rsync` first and falls back automatically to built-in OpenSSH `scp` whenever `rsync` is not installed (common on stock Windows), without masking SSH auth or network errors.
 - **Config-driven DuckLake catalog sync (`ducklake-sync`)**: reads optional `ducklake` settings from `machines.json`, `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` / `AGENT_GRAPH_DUCKLAKE_DATA_PATH`, or CLI flags (never hardcoded credentials), additively pushes or pulls `sessions`/`steps`/`tool_calls`/`file_touches` scoped by optional `--source-id`, and redacts credentials in all reports and errors.
 
-## Remaining roadmap notes
+## Chat History Exports
 
-- **Chat history exports**: drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
+- Drop `conversations.json` (ChatGPT or claude.ai) or Google Takeout Gemini JSON files into `~/.agent-graph/exports` for `chat_export` ingestion.
 
 ## License
 
