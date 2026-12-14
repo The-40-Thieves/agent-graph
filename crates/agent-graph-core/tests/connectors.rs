@@ -711,3 +711,324 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
     let last_usage = parsed.steps.last().and_then(|s| s.usage.as_ref()).unwrap();
     assert_eq!(last_usage.output_tokens, Some(999));
 }
+
+#[test]
+fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
+    use agent_graph_core::adapters::{
+        AGENT_AIDER, AGENT_CLINE, AGENT_VSCODE_COPILOT, AGENT_WINDSURF, AGENT_ZED,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mut emits = Vec::new();
+    let bearer_secret = ["Bearer", "ide_connector_secret_0123456789"].join(" ");
+
+    // 1. VS Code Copilot Chat (workspaceStorage/*/chatSessions/*.json + workspace.json + JSONL)
+    let ws_dir = tmp.path().join("vscode/User/workspaceStorage/ws1");
+    let chat_dir = ws_dir.join("chatSessions");
+    std::fs::create_dir_all(&chat_dir).unwrap();
+    std::fs::write(
+        ws_dir.join("workspace.json"),
+        serde_json::json!({ "folder": "file:///work/vscode_app" }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        chat_dir.join("s1.json"),
+        serde_json::json!({
+            "sessionId": "vs-chat-1",
+            "customTitle": format!("Fix billing {bearer_secret}"),
+            "creationDate": 1795800000000_i64,
+            "lastMessageDate": 1795800010000_i64,
+            "requests": [{
+                "timestamp": 1795800001000_i64,
+                "modelId": "copilot/gpt-5",
+                "message": { "text": "Inspect src/lib.rs" },
+                "variableData": { "variables": [{ "value": { "uri": "file:///work/vscode_app/src/lib.rs" } }] },
+                "response": [
+                    { "kind": "markdownContent", "value": "Updating src/lib.rs now." },
+                    { "kind": "toolInvocationSerialized", "toolId": "edit_file", "toolCallId": "vt1", "isComplete": true, "isSuccess": true, "invocationMessage": "Edited src/main.rs" },
+                    { "kind": "textEditGroup", "uri": { "path": "/c:/work/vscode_app/src/edit.rs" } },
+                    { "kind": "textEditGroup", "uri": { "path": "/work/vscode_app/src/100%25_rate.rs" } }
+                ],
+                "result": { "metadata": { "promptTokens": 42, "outputTokens": 12 } }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        chat_dir.join("s2.jsonl"),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "kind": 0,
+                "v": { "sessionId": "vs-chat-2", "creationDate": 1795800100000_i64, "requests": [] }
+            }),
+            serde_json::json!({
+                "kind": 2,
+                "k": ["requests"],
+                "v": [{ "message": { "text": "JSONL ping" }, "response": [] }]
+            }),
+            serde_json::json!({
+                "kind": 2,
+                "k": ["requests", 0, "response"],
+                "v": [{ "kind": "markdownContent", "value": "stale" }]
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 0, "response"],
+                "v": [{ "kind": "markdownContent", "value": "streamed pong" }]
+            }),
+            serde_json::json!({
+                "kind": 2,
+                "k": ["requests", 0, "response"],
+                "i": 0,
+                "v": [{ "kind": "markdownContent", "value": "leading prefix" }]
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 999_999_999_u64, "response"],
+                "v": []
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 999_999_999_u64],
+                "v": {}
+            })
+        ),
+    )
+    .unwrap();
+    let vs_emits = extract_all(AGENT_VSCODE_COPILOT, &tmp.path().join("vscode"));
+    assert_eq!(vs_emits.len(), 2);
+    let vs1 = vs_emits
+        .iter()
+        .find(|e| e.sessions[0].session_id == "vscode-copilot:vs-chat-1")
+        .unwrap();
+    assert_eq!(vs1.sessions[0].project.as_deref(), Some("/work/vscode_app"));
+    assert_eq!(vs1.sessions[0].model.as_deref(), Some("copilot/gpt-5"));
+    assert!(!vs1.sessions[0].title.as_deref().unwrap().contains(&bearer_secret));
+    assert!(vs1.sessions[0].title.as_deref().unwrap().contains("[REDACTED:bearer]"));
+    assert_eq!(vs1.redactions.get("bearer"), Some(&1));
+    assert_eq!(vs1.steps[1].usage.as_ref().unwrap().input_tokens, Some(42));
+    assert_eq!(vs1.tool_calls.len(), 1);
+    assert!(
+        vs1.file_touches
+            .iter()
+            .any(|t| t.path == "C:/work/vscode_app/src/edit.rs" && t.op == "edit")
+    );
+    assert!(
+        vs1.file_touches
+            .iter()
+            .any(|t| t.path == "/work/vscode_app/src/100%25_rate.rs" && t.op == "edit")
+    );
+    assert!(vs_emits.iter().any(|e| {
+        e.sessions[0].session_id == "vscode-copilot:vs-chat-2"
+            && e.steps.iter().any(|s| s.text.as_deref() == Some("JSONL ping"))
+            && e.steps
+                .iter()
+                .any(|s| s.text.as_deref() == Some("leading prefix\nstreamed pong"))
+            && !e.steps
+                .iter()
+                .any(|s| s.text.as_deref().is_some_and(|t| t.contains("stale")))
+    }));
+    emits.extend(vs_emits);
+
+    // 2. Cline + Roo Code task stores
+    let cline_task = tmp.path().join("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/task-roo-1");
+    std::fs::create_dir_all(&cline_task).unwrap();
+    std::fs::write(
+        cline_task.join("task_metadata.json"),
+        serde_json::json!({
+            "cwd": "/work/roo_repo",
+            "files_in_context": [{ "path": "Cargo.toml" }],
+            "model_usage": [{ "ts": 1795800000000_i64, "model_id": "claude-sonnet-4-6" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cline_task.join("ui_messages.json"),
+        serde_json::json!([
+            { "ts": 1795800001000_i64, "say": "task", "text": "Fix Roo workspace parser" },
+            { "ts": 1795800001500_i64, "say": "api_req_started", "text": "{}" },
+            { "ts": 1795800002000_i64, "say": "api_req_started", "text": "{\"tokensIn\":100,\"tokensOut\":25,\"cost\":0.002}" }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cline_task.join("api_conversation_history.json"),
+        serde_json::json!([
+            { "role": "user", "content": [{ "type": "text", "text": "Check src/app.rs" }] },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "Reading src/app.rs" },
+                    { "type": "tool_use", "id": "tu-1", "name": "read_file", "input": { "path": "src/app.rs" } }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "tu-1", "content": "ok", "is_error": false }]
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let cl_emits = extract_all(AGENT_CLINE, &tmp.path().join("Code"));
+    assert_eq!(cl_emits.len(), 1);
+    assert_eq!(cl_emits[0].sessions[0].session_id, "cline:task-roo-1");
+    assert_eq!(cl_emits[0].sessions[0].cli_version.as_deref(), Some("roo-code"));
+    assert_eq!(cl_emits[0].sessions[0].model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(cl_emits[0].tool_calls[0].ok, Some(true));
+    assert_eq!(cl_emits[0].steps[1].usage.as_ref(), None);
+    assert!(
+        cl_emits[0]
+            .steps
+            .iter()
+            .any(|s| s.kind == "tool_result" && s.text.as_deref() == Some("ok"))
+    );
+    assert!(
+        cl_emits[0]
+            .file_touches
+            .iter()
+            .any(|t| t.path == "/work/roo_repo/src/app.rs" && t.collection_method == "tool_arg")
+    );
+    emits.extend(cl_emits);
+
+    // 3. Windsurf Cascade (skips binary .pb, reads json & jsonl)
+    let ws_casc = tmp.path().join("windsurf/cascade");
+    std::fs::create_dir_all(&ws_casc).unwrap();
+    std::fs::write(ws_casc.join("ignored.pb"), b"\x00\x01binary_proto").unwrap();
+    std::fs::write(
+        ws_casc.join("c1.json"),
+        serde_json::json!({
+            "cascadeId": "ws-casc-1",
+            "title": "Cascade refactor",
+            "workspace": "/work/ws_repo",
+            "model": "swe-1.5",
+            "steps": [
+                { "role": "user", "timestamp": "2026-12-08T10:00:00Z", "content": "Edit src/mod.rs" },
+                { "role": "assistant", "type": "edit", "timestamp": "2026-12-08T10:00:05Z", "toolName": "edit_file", "filePath": "/work/ws_repo/src/mod.rs", "status": "success", "content": "Done" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let wf_emits = extract_all(AGENT_WINDSURF, &tmp.path().join("windsurf"));
+    assert_eq!(wf_emits.len(), 1);
+    assert_eq!(wf_emits[0].sessions[0].session_id, "windsurf:ws-casc-1");
+    assert_eq!(wf_emits[0].tool_calls.len(), 1);
+    assert_eq!(wf_emits[0].tool_calls[0].ok, Some(true));
+    emits.extend(wf_emits);
+
+    // 4. Aider multi-session markdown history
+    let aider_repo = tmp.path().join("aider_repo");
+    std::fs::create_dir_all(&aider_repo).unwrap();
+    std::fs::write(
+        aider_repo.join(".aider.chat.history.md"),
+        "# aider chat started at 2026-12-08 09:00:00\n\
+         \n> Model: claude-3-7-sonnet with diff edit format\n\
+         #### /add src/main.py src/helper.py\n\
+         #### Fix bug\n\
+         I updated src/main.py.\n\
+         > Applied edit to src/main.py\n\
+         \n# aider chat started at 2026-12-08 10:00:00\n\
+         #### Followup\n\
+         Looks clean.\n",
+    )
+    .unwrap();
+    let aid_emits = extract_all(AGENT_AIDER, &aider_repo);
+    assert_eq!(aid_emits.len(), 1);
+    assert_eq!(aid_emits[0].sessions.len(), 2);
+    assert_eq!(aid_emits[0].tool_calls.len(), 2);
+    assert_ne!(
+        aid_emits[0].tool_calls[0].call_id,
+        aid_emits[0].tool_calls[1].call_id
+    );
+    assert_eq!(
+        aid_emits[0].sessions[0].thread_id,
+        aid_emits[0].sessions[1].thread_id
+    );
+    assert_eq!(
+        aid_emits[0].sessions[0].model.as_deref(),
+        Some("claude-3-7-sonnet")
+    );
+    assert!(
+        aid_emits[0]
+            .file_touches
+            .iter()
+            .any(|t| t.path.ends_with("/src/main.py"))
+    );
+    assert!(
+        aid_emits[0]
+            .file_touches
+            .iter()
+            .any(|t| t.path.ends_with("/src/helper.py"))
+    );
+    emits.extend(aid_emits);
+
+    // 5. Zed SQLite (`threads.db` with zstd blob) + JSON thread
+    let zed_dir = tmp.path().join("zed/threads");
+    std::fs::create_dir_all(&zed_dir).unwrap();
+    let zed_db = zed_dir.join("threads.db");
+    let zed_conn = Connection::open(&zed_db).unwrap();
+    zed_conn
+        .execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
+        )
+        .unwrap();
+    let payload_json = serde_json::json!({
+        "title": "Zed zstd thread",
+        "cwd": "/work/zed_proj",
+        "model": { "provider": "anthropic", "model": "claude-sonnet-4-5" },
+        "messages": [
+            { "User": { "content": [{ "Text": "Refactor src/ui.rs" }] } },
+            { "Agent": { "content": [{ "ToolUse": { "id": "zu1", "name": "edit_file", "input": { "path": "src/ui.rs" } } }, { "Text": "Updated." }] } }
+        ]
+    })
+    .to_string();
+    let compressed = zstd::stream::encode_all(payload_json.as_bytes(), 3).unwrap();
+    zed_conn
+        .execute(
+            "INSERT INTO threads (id, summary, updated_at, data_type, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "zed-t1",
+                "Summary fallback",
+                "2026-12-08T11:00:00Z",
+                "zstd",
+                compressed
+            ],
+        )
+        .unwrap();
+    drop(zed_conn);
+    std::fs::write(
+        zed_dir.join("thread_two.zed.json"),
+        serde_json::json!({
+            "id": "zed-json-2",
+            "summary": "JSON Zed Thread",
+            "messages": [{ "role": "user", "text": "hello zed" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let zed_emits = extract_all(AGENT_ZED, &zed_dir);
+    assert_eq!(zed_emits.len(), 2);
+    let zed_db_emit = zed_emits
+        .iter()
+        .find(|e| e.sessions[0].session_id == "zed:zed-t1")
+        .unwrap();
+    assert_eq!(zed_db_emit.sessions[0].model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(zed_db_emit.tool_calls.len(), 1);
+    assert!(
+        zed_db_emit
+            .file_touches
+            .iter()
+            .any(|t| t.path == "/work/zed_proj/src/ui.rs")
+    );
+    emits.extend(zed_emits);
+
+    // Confirm entire 5-adapter batch loads cleanly into DuckDB with zero key collisions.
+    let db = tmp.path().join("ide_all.duckdb");
+    let counts = load_full(&db, &emits, false).unwrap();
+    assert_eq!(counts.sessions, 8);
+}

@@ -746,6 +746,7 @@ pub const SUPPORTED_NATIVE_RESUME_AGENTS: &[&str] = &[
     "hermes",
     "muse",
     "junie",
+    "aider",
 ];
 
 fn strip_synthetic_prefix(id: &str) -> &str {
@@ -768,6 +769,11 @@ fn strip_synthetic_prefix(id: &str) -> &str {
         "cursor:",
         "qwen:",
         "junie:",
+        "vscode-copilot:",
+        "cline:",
+        "windsurf:",
+        "aider:",
+        "zed:",
     ] {
         if let Some(rest) = id.strip_prefix(prefix) {
             return rest;
@@ -818,6 +824,9 @@ fn resolve_native_resume_id(
             .or_else(|| stripped.filter(|id| !id.eq_ignore_ascii_case("events")))
             .map(ToString::to_string)
             .or_else(|| resolve_junie_dir_id(source_path)),
+        "aider" => non_empty_trimmed(Some(source_path))
+            .filter(|p| !p.starts_with("mirror://"))
+            .map(ToString::to_string),
         "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse"
         | "cursor" | "qwen" => tid.or(stripped).map(ToString::to_string),
         _ => stripped.or(tid).map(ToString::to_string),
@@ -854,11 +863,40 @@ fn native_resume_command(agent: &str, native_id: &str) -> anyhow::Result<(&'stat
         "hermes" => Ok(("hermes", vec!["--resume".to_string(), id])),
         "muse" => Ok(("muse", vec!["resume".to_string(), id])),
         "junie" => Ok(("junie", vec!["--session-id".to_string(), id])),
+        "aider" => Ok((
+            "aider",
+            vec![
+                "--restore-chat-history".to_string(),
+                "--chat-history-file".to_string(),
+                id,
+            ],
+        )),
         other => bail!(
             "native resume is not supported for agent '{other}' (supported: {}); try `agent-graph transfer` or `agent-graph export`",
             SUPPORTED_NATIVE_RESUME_AGENTS.join(", ")
         ),
     }
+}
+
+fn display_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'))
+    {
+        format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn aider_history_block_count(source_path: &str) -> Option<usize> {
+    let raw = std::fs::read_to_string(source_path).ok()?;
+    Some(
+        raw.lines()
+            .filter(|l| l.starts_with("# aider chat started at "))
+            .count(),
+    )
 }
 
 /// Build the native CLI resume plan for `session_id`, explicitly reporting pruned or non-CLI sessions.
@@ -887,16 +925,27 @@ pub fn build_resume_plan(
         cwd = read_gemini_project_root(&meta.source_path);
     }
 
-    if meta.agent == "chat_export" {
+    if matches!(
+        meta.agent.as_str(),
+        "chat_export" | "vscode_copilot" | "cline" | "windsurf" | "zed"
+    ) {
+        let pruned_reason = if meta.agent == "chat_export" {
+            format!(
+                "Static web chat export '{}' (chat_export) has no standalone local CLI harness to resume natively; inspect or transfer its transcript",
+                meta.session_id
+            )
+        } else {
+            format!(
+                "IDE-hosted session '{}' ({}) has no standalone local CLI harness to resume natively; reopen it in its IDE or transfer its transcript",
+                meta.session_id, meta.agent
+            )
+        };
         return Ok(ResumePlan {
             fallback_hint: Some(format!(
                 "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
                 meta.session_id, meta.session_id, meta.session_id
             )),
-            pruned_reason: Some(format!(
-                "Static web chat export '{}' (chat_export) has no local CLI harness to resume natively",
-                meta.session_id
-            )),
+            pruned_reason: Some(pruned_reason),
             session_id: meta.session_id,
             native_resume_id: String::new(),
             agent: meta.agent,
@@ -963,6 +1012,26 @@ pub fn build_resume_plan(
                 display_command: String::new(),
             });
         }
+        if meta.agent == "aider" {
+            return Ok(ResumePlan {
+                fallback_hint: Some(format!(
+                    "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to aider --dry-run`.",
+                    meta.session_id, meta.session_id, meta.session_id
+                )),
+                pruned_reason: Some(format!(
+                    "Aider session '{}' has no local chat-history file on disk (mirror or pruned)",
+                    meta.session_id
+                )),
+                session_id: meta.session_id,
+                native_resume_id: String::new(),
+                agent: meta.agent,
+                resumable: false,
+                cwd,
+                program: String::new(),
+                args: Vec::new(),
+                display_command: String::new(),
+            });
+        }
         bail!("session '{}' has an empty native resume identifier", meta.session_id);
     };
 
@@ -1000,12 +1069,27 @@ pub fn build_resume_plan(
             "Gemini CLI sessions are project-directory scoped and no project directory is recorded for '{}'; pass --cwd <project-dir> or set one via `agent-graph tag --project <dir>`",
             meta.session_id
         ));
+    } else if meta.agent == "aider"
+        && aider_history_block_count(&meta.source_path).is_some_and(|cnt| cnt > 1)
+    {
+        // Aider restores an entire markdown history file rather than a single session index,
+        // so multi-session `.aider.chat.history.md` files would reopen unrelated blocks.
+        resumable = false;
+        pruned_reason = Some(format!(
+            "Aider history file '{}' contains multiple sessions; transfer single block '{}' via `agent-graph transfer --session-id {} --to aider` before restoring",
+            meta.source_path, meta.session_id, meta.session_id
+        ));
     }
 
+    let rendered_args = args
+        .iter()
+        .map(|a| display_quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
     let display_command = if let Some(ref dir) = cwd {
-        format!("(cd \"{dir}\" && {program} {})", args.join(" "))
+        format!("(cd {} && {program} {rendered_args})", display_quote_arg(dir))
     } else {
-        format!("{program} {}", args.join(" "))
+        format!("{program} {rendered_args}")
     };
 
     let transfer_target = match meta.agent.as_str() {

@@ -540,3 +540,106 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         .expect("outside_live gap");
     assert_eq!(out_gap.state, GapState::SourceUnavailable);
 }
+
+#[test]
+fn detects_five_new_ide_and_cli_harnesses_across_platforms_and_env_overrides() {
+    use agent_graph_core::adapters::{
+        AGENT_AIDER, AGENT_CLINE, AGENT_VSCODE_COPILOT, AGENT_WINDSURF, AGENT_ZED,
+    };
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Linux XDG + ~/.codeium/windsurf + ~/.aider
+    let linux_home = tmp.path().join("linux_home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_data = tmp.path().join("xdg_data");
+    touch_file(
+        &xdg_cfg.join("Code/User/workspaceStorage/w1/chatSessions/chat1.json"),
+        "{}",
+    );
+    touch_file(
+        &xdg_cfg.join("Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t1/api_conversation_history.json"),
+        "[]",
+    );
+    touch_file(
+        &linux_home.join(".codeium/windsurf/cascade/c1.json"),
+        "{}",
+    );
+    touch_file(&linux_home.join(".aider/.aider.chat.history.md"), "# aider chat started at 2026-12-08 09:00:00\n#### hi\n");
+    touch_file(&xdg_data.join("zed/threads/threads.db"), "sqlite");
+    let mut linux_vars = BTreeMap::new();
+    linux_vars.insert("XDG_CONFIG_HOME".to_string(), xdg_cfg.display().to_string());
+    linux_vars.insert("XDG_DATA_HOME".to_string(), xdg_data.display().to_string());
+    let linux_env = HostEnv::synthetic(HostPlatform::Linux, &linux_home, linux_vars);
+
+    for agent in [
+        AGENT_VSCODE_COPILOT,
+        AGENT_CLINE,
+        AGENT_WINDSURF,
+        AGENT_AIDER,
+        AGENT_ZED,
+    ] {
+        let files = iter_agent_files_with_env(agent, &linux_env, None);
+        assert_eq!(files.len(), 1, "linux agent={agent}: {files:?}");
+    }
+
+    // 2. macOS Library/Application Support roots
+    let mac_home = tmp.path().join("mac_home");
+    let app_sup = mac_home.join("Library/Application Support");
+    touch_file(
+        &app_sup.join("Code/User/workspaceStorage/w2/chatSessions/chat2.json"),
+        "{}",
+    );
+    touch_file(
+        &app_sup.join("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/t2/api_conversation_history.json"),
+        "[]",
+    );
+    touch_file(&app_sup.join("Windsurf/cascade/c2.json"), "{}");
+    touch_file(&app_sup.join("Zed/threads/t_mac.zed.json"), "{}");
+    let mac_env = HostEnv::synthetic(HostPlatform::MacOs, &mac_home, BTreeMap::new());
+    for agent in [AGENT_VSCODE_COPILOT, AGENT_CLINE, AGENT_WINDSURF, AGENT_ZED] {
+        assert_eq!(
+            iter_agent_files_with_env(agent, &mac_env, None).len(),
+            1,
+            "macos agent={agent}"
+        );
+    }
+
+    // 3. Windows %APPDATA%/%LOCALAPPDATA% + env overrides
+    let win_home = tmp.path().join("win_home");
+    let roaming = tmp.path().join("win_roaming");
+    let local = tmp.path().join("win_local");
+    let aider_custom = tmp.path().join("aider_custom.md");
+    touch_file(
+        &roaming.join("Code/User/workspaceStorage/w3/chatSessions/chat3.json"),
+        "{}",
+    );
+    touch_file(
+        &roaming.join("Code/User/globalStorage/kilocode.kilo-code/tasks/t3/api_conversation_history.json"),
+        "[]",
+    );
+    touch_file(&roaming.join("Windsurf/cascade/c3.json"), "{}");
+    touch_file(&local.join("Zed/threads/threads.db"), "sqlite");
+    touch_file(&aider_custom, "# aider chat started at 2026-12-08 09:00:00\n#### ping\n");
+    let mut win_vars = BTreeMap::new();
+    win_vars.insert("APPDATA".to_string(), roaming.display().to_string());
+    win_vars.insert("LOCALAPPDATA".to_string(), local.display().to_string());
+    win_vars.insert(
+        "AIDER_CHAT_HISTORY_FILE".to_string(),
+        aider_custom.display().to_string(),
+    );
+    let win_env = HostEnv::synthetic(HostPlatform::Windows, &win_home, win_vars);
+    for agent in [
+        AGENT_VSCODE_COPILOT,
+        AGENT_CLINE,
+        AGENT_WINDSURF,
+        AGENT_AIDER,
+        AGENT_ZED,
+    ] {
+        assert_eq!(
+            iter_agent_files_with_env(agent, &win_env, None).len(),
+            1,
+            "windows agent={agent}"
+        );
+    }
+}
