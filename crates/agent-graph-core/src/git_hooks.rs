@@ -86,6 +86,21 @@ fn resolve_signing_key_path(out_dir: &Path) -> PathBuf {
     out_dir.join(SIGNING_KEY_FILE)
 }
 
+/// Read the Ed25519 public key (base64) from an existing signing key file without creating
+/// or mutating any files on disk.
+#[must_use]
+pub fn load_signing_pubkey_if_present(out_dir: &Path) -> Option<String> {
+    let path = resolve_signing_key_path(out_dir);
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: StoredSigningKey = serde_json::from_str(&raw).ok()?;
+    let pk = parsed.public_key_b64.trim();
+    if pk.is_empty() {
+        None
+    } else {
+        Some(pk.to_string())
+    }
+}
+
 /// Load existing Ed25519 key from `<out_dir>/signing-key.json` (or `AGENT_GRAPH_SIGNING_KEY_FILE`),
 /// or generate and persist a fresh CSPRNG keypair with strict permissions.
 pub fn load_or_create_signing_key(out_dir: &Path) -> anyhow::Result<Ed25519Signer> {
@@ -212,18 +227,36 @@ pub fn verify_git_note_for_commit(
     verify_git_note_payload(payload, trusted_pubkeys_b64)
 }
 
-fn read_git_note(repo: &Path, commit_sha: &str) -> anyhow::Result<Option<GitNotePayload>> {
+enum GitNoteRead {
+    Missing,
+    Corrupt,
+    Parsed(Box<GitNotePayload>),
+}
+
+fn read_git_note_status(repo: &Path, commit_sha: &str) -> anyhow::Result<GitNoteRead> {
     let Some(raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", commit_sha])? else {
-        return Ok(None);
+        return Ok(GitNoteRead::Missing);
     };
     match serde_json::from_str::<GitNotePayload>(&raw) {
-        Ok(p) => Ok(Some(p)),
-        Err(_) => Ok(None),
+        Ok(p) => Ok(GitNoteRead::Parsed(Box::new(p))),
+        Err(_) => Ok(GitNoteRead::Corrupt),
+    }
+}
+
+fn read_git_note(repo: &Path, commit_sha: &str) -> anyhow::Result<Option<GitNotePayload>> {
+    match read_git_note_status(repo, commit_sha)? {
+        GitNoteRead::Parsed(p) => Ok(Some(*p)),
+        GitNoteRead::Missing | GitNoteRead::Corrupt => Ok(None),
     }
 }
 
 /// Inspect `refs/notes/agent-graph` on `commit_sha` in `repo` and verify any embedded
-/// Ed25519 attestation (returns `Unsigned` if `repo` is missing or no note exists).
+/// Ed25519 attestation.
+///
+/// Returns `Unsigned` when `repo` is missing, unreadable, or has no note, `InvalidSignature`
+/// when a note is malformed JSON or fails cryptographic verification, and `UntrustedKey` when
+/// cryptographically valid but no matching key is in `trusted_pubkeys_b64` (including when
+/// `trusted_pubkeys_b64` is empty).
 #[must_use]
 pub fn inspect_commit_note_signature(
     repo: &Path,
@@ -234,9 +267,22 @@ pub fn inspect_commit_note_signature(
     if sha.is_empty() || !repo.exists() {
         return NoteSignatureStatus::Unsigned;
     }
-    match read_git_note(repo, sha) {
-        Ok(Some(payload)) => verify_git_note_for_commit(&payload, sha, trusted_pubkeys_b64),
-        _ => NoteSignatureStatus::Unsigned,
+    match read_git_note_status(repo, sha) {
+        Ok(GitNoteRead::Corrupt) => NoteSignatureStatus::InvalidSignature,
+        Ok(GitNoteRead::Parsed(payload)) => {
+            let crypto_status = verify_git_note_for_commit(&payload, sha, &[]);
+            match crypto_status {
+                NoteSignatureStatus::Verified => {
+                    if trusted_pubkeys_b64.is_empty() {
+                        NoteSignatureStatus::UntrustedKey
+                    } else {
+                        verify_git_note_for_commit(&payload, sha, trusted_pubkeys_b64)
+                    }
+                }
+                other => other,
+            }
+        }
+        Ok(GitNoteRead::Missing) | Err(_) => NoteSignatureStatus::Unsigned,
     }
 }
 

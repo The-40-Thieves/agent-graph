@@ -13,6 +13,9 @@
     readerHasMore: false,
     readerLoadingMore: false,
     readerRequestSeq: 0,
+    blameRequestSeq: 0,
+    lessonsRequestSeq: 0,
+    skillsRequestSeq: 0,
     focusSeq: null,
     findHits: [],
     findCursor: -1,
@@ -974,6 +977,7 @@
   }
 
   async function loadBlame() {
+    const reqSeq = ++state.blameRequestSeq;
     const targetPath = $("blame-path").value.trim();
     const kpis = $("blame-kpis");
     const tableWrap = $("blame-table");
@@ -993,6 +997,9 @@
 
     try {
       const r = await apiGet(`/api/blame?${params.toString()}`);
+      if (reqSeq !== state.blameRequestSeq) return;
+      clear(kpis);
+      clear(tableWrap);
       setStateBox("blame-state", r.truncated ? `Showing first ${r.shown_lines} of ${r.total_lines} lines (narrow Start/End line to inspect more).` : null, false);
 
       [
@@ -1052,6 +1059,7 @@
       panel.appendChild(tbl);
       tableWrap.appendChild(panel);
     } catch (err) {
+      if (reqSeq !== state.blameRequestSeq) return;
       setStateBox("blame-state", `Failed loading blame: ${err.message}`, true);
     }
   }
@@ -1059,6 +1067,7 @@
   // ---------------- 4c. Lessons Lifecycle View ----------------
 
   async function loadLessons() {
+    const reqSeq = ++state.lessonsRequestSeq;
     const kpis = $("lessons-kpis");
     const list = $("lessons-list");
     clear(kpis);
@@ -1078,6 +1087,9 @@
 
     try {
       const data = await apiGet(`/api/lessons?${params.toString()}`);
+      if (reqSeq !== state.lessonsRequestSeq) return;
+      clear(kpis);
+      clear(list);
       [
         ["Total Shown", String(data.total)],
         ["Verified", String(data.verified)],
@@ -1121,6 +1133,7 @@
         list.appendChild(card);
       });
     } catch (err) {
+      if (reqSeq !== state.lessonsRequestSeq) return;
       setStateBox("lessons-state", `Failed loading lessons: ${err.message}`, true);
     }
   }
@@ -1128,6 +1141,7 @@
   // ---------------- 4d. Skills Inventory View ----------------
 
   async function loadSkills() {
+    const reqSeq = ++state.skillsRequestSeq;
     const kpis = $("skills-kpis");
     const tables = $("skills-tables");
     clear(kpis);
@@ -1141,6 +1155,9 @@
 
     try {
       const data = await apiGet(`/api/skills?${params.toString()}`);
+      if (reqSeq !== state.skillsRequestSeq) return;
+      clear(kpis);
+      clear(tables);
       const sm = data.summary || {};
       [
         ["Installed", String(sm.total_installed ?? 0)],
@@ -1205,6 +1222,7 @@
         tables.appendChild(mPanel);
       }
     } catch (err) {
+      if (reqSeq !== state.skillsRequestSeq) return;
       setStateBox("skills-state", `Failed loading skills inventory: ${err.message}`, true);
     }
   }

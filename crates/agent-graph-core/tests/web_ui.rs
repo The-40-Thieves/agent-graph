@@ -3,7 +3,9 @@ use agent_graph_core::git_anchor::{
     AnchorConfig, AttributedLineRange, GIT_NOTES_REF, GitNotePayload, GitNoteSessionEntry,
     anchor_repo_commits,
 };
-use agent_graph_core::git_hooks::sign_git_note_payload;
+use agent_graph_core::git_hooks::{
+    NoteSignatureStatus, inspect_commit_note_signature, sign_git_note_payload,
+};
 use agent_graph_core::host::Ed25519Signer;
 use agent_graph_core::inventory::{
     LessonLifecycleState, LessonSourceKind, PlurCandidate, SkillsScanConfig, set_lesson_state,
@@ -1205,6 +1207,17 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
         .env("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
         .status()
         .unwrap();
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
 
     let secret = dyn_bearer("blm");
     let sess_ts = DateTime::parse_from_rfc3339("2026-12-08T10:00:00Z")
@@ -1445,7 +1458,37 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     assert!(body_idx.contains("Lessons"));
     assert!(body_idx.contains("Skills"));
 
-    // 2. Session detail and file-history surface Ed25519 signature_status == "verified"
+    // 2a. Without a configured trust key, validly signed notes report "untrusted_key".
+    let (st_det_untr, _, body_det_untr) = http_get(addr, "/api/sessions/ui-views-sess").await;
+    assert!(st_det_untr.contains("200 OK"), "{st_det_untr}");
+    let det_untr_json: serde_json::Value = serde_json::from_str(&body_det_untr).unwrap();
+    assert_eq!(det_untr_json["commits"][0]["signature_status"], "untrusted_key");
+
+    let (st_fh_untr, _, body_fh_untr) = http_get(addr, "/api/file-history?path=src/widget.rs").await;
+    assert!(st_fh_untr.contains("200 OK"), "{st_fh_untr}");
+    let fh_untr_json: serde_json::Value = serde_json::from_str(&body_fh_untr).unwrap();
+    assert_eq!(fh_untr_json["touches"][0]["commit_signature_status"], "untrusted_key");
+
+    let (st_blm_nokey, _, body_blm_nokey) = http_get(addr, "/api/blame?path=src/widget.rs").await;
+    assert!(st_blm_nokey.contains("200 OK"), "{st_blm_nokey}");
+    let blm_nokey_json: serde_json::Value = serde_json::from_str(&body_blm_nokey).unwrap();
+    assert_eq!(blm_nokey_json["untrusted_lines"], 1);
+    assert_eq!(blm_nokey_json["verified_lines"], 0);
+
+    // 2b. Once the local signing public key is present in out_dir, endpoints report "verified".
+    std::fs::write(
+        out_dir.join("signing-key.json"),
+        serde_json::json!({
+            "schema": "agent-graph.signing-key.v1",
+            "key_id": "ui-key-1",
+            "seed_b64": "",
+            "public_key_b64": pubkey,
+            "created_at": "2026-12-08T10:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
     let (st_det, _, body_det) = http_get(addr, "/api/sessions/ui-views-sess").await;
     assert!(st_det.contains("200 OK"), "{st_det}");
     let det_json: serde_json::Value = serde_json::from_str(&body_det).unwrap();
@@ -1455,6 +1498,11 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     assert!(st_fh.contains("200 OK"), "{st_fh}");
     let fh_json: serde_json::Value = serde_json::from_str(&body_fh).unwrap();
     assert_eq!(fh_json["touches"][0]["commit_signature_status"], "verified");
+
+    let (st_blm_local, _, body_blm_local) = http_get(addr, "/api/blame?path=src/widget.rs").await;
+    assert!(st_blm_local.contains("200 OK"), "{st_blm_local}");
+    let blm_local_json: serde_json::Value = serde_json::from_str(&body_blm_local).unwrap();
+    assert_eq!(blm_local_json["verified_lines"], 1);
 
     // 3. GET /api/lessons + invalid state + read-only POST rejection
     let (st_lsn, _, body_lsn) = http_get(addr, "/api/lessons?state=verified").await;
@@ -1549,6 +1597,115 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     let (st_range, _, _) =
         http_get(addr, "/api/blame?path=src/widget.rs&start_line=5&end_line=2").await;
     assert!(st_range.contains("400 Bad Request"), "{st_range}");
+
+    // 6. Multiline PEM redaction across partial line slices + end_line/start_line normalization + All projects git lessons
+    let pem_file = repo_dir.join("src/pem_secret.rs");
+    std::fs::write(
+        &pem_file,
+        "-----BEGIN RSA PRIVATE KEY-----\n\
+         MIIEFAKEKEYLINE2SECRETVALUE\n\
+         MIIEFAKEKEYLINE3SECRETVALUE\n\
+         -----END RSA PRIVATE KEY-----\n\
+         pub fn safe_after_key() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "src/pem_secret.rs"]);
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["commit", "-m", "fix: redact multiline private key in blame"])
+        .status()
+        .unwrap();
+
+    let (st_pem, _, body_pem) = http_get(
+        addr,
+        "/api/blame?path=src/pem_secret.rs&start_line=2&end_line=4",
+    )
+    .await;
+    assert!(st_pem.contains("200 OK"), "{st_pem}: {body_pem}");
+    assert!(!body_pem.contains("MIIEFAKEKEYLINE2SECRETVALUE"), "PEM line 2 leaked");
+    assert!(!body_pem.contains("MIIEFAKEKEYLINE3SECRETVALUE"), "PEM line 3 leaked");
+    assert!(body_pem.contains("[REDACTED:private_key]"));
+    let pem_json: serde_json::Value = serde_json::from_str(&body_pem).unwrap();
+    assert_eq!(pem_json["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(pem_json["lines"][0]["line_number"], 2);
+    assert_eq!(pem_json["lines"][2]["line_number"], 4);
+
+    let (st_end_only, _, body_end_only) =
+        http_get(addr, "/api/blame?path=src/pem_secret.rs&end_line=1").await;
+    assert!(st_end_only.contains("200 OK"), "{st_end_only}");
+    let end_only_json: serde_json::Value = serde_json::from_str(&body_end_only).unwrap();
+    assert_eq!(end_only_json["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(end_only_json["lines"][0]["line_number"], 1);
+    assert!(!body_end_only.contains("BEGIN RSA PRIVATE KEY"));
+
+    let (st_start_only, _, body_start_only) =
+        http_get(addr, "/api/blame?path=src/pem_secret.rs&start_line=4").await;
+    assert!(st_start_only.contains("200 OK"), "{st_start_only}");
+    let start_only_json: serde_json::Value = serde_json::from_str(&body_start_only).unwrap();
+    assert_eq!(start_only_json["lines"].as_array().unwrap().len(), 2);
+    assert!(body_start_only.contains("safe_after_key"));
+
+    let (st_all_lsn, _, body_all_lsn) = http_get(addr, "/api/lessons").await;
+    assert!(st_all_lsn.contains("200 OK"), "{st_all_lsn}: {body_all_lsn}");
+    assert!(
+        body_all_lsn.contains("fix: redact multiline private key in blame"),
+        "expected git commit lesson in All projects lessons: {body_all_lsn}"
+    );
+
+    // 7. Nested sub-repository resolution via `repo=` parameter
+    let subpkg = repo_dir.join("subpkg");
+    std::fs::create_dir_all(subpkg.join("src")).unwrap();
+    git(&subpkg, &["init"]);
+    git(&subpkg, &["config", "user.email", "dev@example.com"]);
+    git(&subpkg, &["config", "user.name", "Dev"]);
+    git(&subpkg, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(subpkg.join("src/nested.rs"), "pub fn nested() -> u8 { 1 }\n").unwrap();
+    git(&subpkg, &["add", "src/nested.rs"]);
+    git(&subpkg, &["commit", "-m", "init subpkg"]);
+    let subpkg_enc = pct_encode(&subpkg.display().to_string());
+    let (st_sub, _, body_sub) = http_get(
+        addr,
+        &format!("/api/blame?repo={subpkg_enc}&path=src/nested.rs"),
+    )
+    .await;
+    assert!(st_sub.contains("200 OK"), "{st_sub}: {body_sub}");
+    let sub_json: serde_json::Value = serde_json::from_str(&body_sub).unwrap();
+    assert_eq!(sub_json["file"], "src/nested.rs");
+    assert_eq!(sub_json["lines"].as_array().unwrap().len(), 1);
+
+    // 8. Corrupt git notes report InvalidSignature instead of Unsigned
+    git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "add", "-f", "-m", "{not-valid-json", &base_sha],
+    );
+    assert_eq!(
+        inspect_commit_note_signature(&repo_dir, &base_sha, &[]),
+        NoteSignatureStatus::InvalidSignature
+    );
+    assert_eq!(
+        inspect_commit_note_signature(&repo_dir, &base_sha, std::slice::from_ref(&pubkey)),
+        NoteSignatureStatus::InvalidSignature
+    );
+
+    // 9. Symlink escaping indexed root must be rejected
+    #[cfg(unix)]
+    {
+        let escape_link = repo_dir.join("src/escape.txt");
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &escape_link).unwrap();
+        let escape_abs = pct_encode(&escape_link.display().to_string());
+        let (st_sym_abs, _, _) = http_get(addr, &format!("/api/blame?path={escape_abs}")).await;
+        assert!(st_sym_abs.contains("403 Forbidden"), "{st_sym_abs}");
+        let repo_enc = pct_encode(&repo_dir.display().to_string());
+        let (st_sym_repo, _, _) = http_get(
+            addr,
+            &format!("/api/blame?repo={repo_enc}&path=src/escape.txt"),
+        )
+        .await;
+        assert!(st_sym_repo.contains("403 Forbidden"), "{st_sym_repo}");
+        let (st_sym_rel, _, _) = http_get(addr, "/api/blame?path=src/escape.txt").await;
+        assert!(!st_sym_rel.contains("200 OK"), "{st_sym_rel}");
+    }
 
     handle.abort();
 }

@@ -7,6 +7,7 @@ use crate::analytics::{AnalyticsQuery, AnalyticsReport, query_full_analytics};
 use crate::git_anchor::{CommitTouchBadge, query_session_commit_badges, run_git};
 use crate::git_hooks::{
     BlameLineEntry, NoteSignatureStatus, blame_file, inspect_commit_note_signature,
+    load_signing_pubkey_if_present,
 };
 use crate::host::path_within_root;
 use crate::inventory::{
@@ -15,7 +16,7 @@ use crate::inventory::{
     build_skills_inventory, default_skills_scan_config, mine_lessons,
 };
 use crate::paths::path_key;
-use crate::redact::{RedactionMode, redact_text_for_mode};
+use crate::redact::{RedactionMode, redact_lines_for_mode, redact_text_for_mode};
 use crate::session_ops::{AnnotationsStore, BookmarkEntry, load_annotations};
 use crate::store::{con_has_provenance, is_schema_v1};
 use anyhow::{Context, bail};
@@ -1087,6 +1088,9 @@ pub fn query_session_detail(
 
     let mut commits = Vec::new();
     if table_exists(&con, "commit_links") {
+        let trusted_pubkeys: Vec<String> = load_signing_pubkey_if_present(&st.out_dir)
+            .into_iter()
+            .collect();
         let mut sig_cache: HashMap<(String, String), NoteSignatureStatus> = HashMap::new();
         let mut c_stmt = con.prepare(
             "SELECT commit_sha, coalesce(status, 'landed'), coalesce(subject, ''), \
@@ -1101,7 +1105,7 @@ pub fn query_session_detail(
             let sig_status = *sig_cache
                 .entry((repo_path.clone(), sha.clone()))
                 .or_insert_with(|| {
-                    inspect_commit_note_signature(Path::new(&repo_path), &sha, &[])
+                    inspect_commit_note_signature(Path::new(&repo_path), &sha, &trusted_pubkeys)
                 });
             commits.push(SessionCommitSummary {
                 commit_sha: sha,
@@ -1424,7 +1428,7 @@ struct FileCommitMatch {
     agent_lines: i64,
     human_lines: i64,
     diff_preview: Option<String>,
-    signature_status: String,
+    repo_path: String,
 }
 
 pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Result<FileHistoryPayload> {
@@ -1438,7 +1442,6 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
 
     let mut commit_map: BTreeMap<(String, String), FileCommitMatch> = BTreeMap::new();
     if has_cfl {
-        let mut sig_cache: HashMap<(String, String), NoteSignatureStatus> = HashMap::new();
         let mut cstmt = con.prepare(
             "SELECT f.session_id, lower(f.path_key), f.commit_sha, coalesce(f.status, 'landed'), \
                     coalesce(l.subject, ''), coalesce(f.agent_lines, 0)::BIGINT, \
@@ -1460,11 +1463,6 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
                 r.get::<_, Option<String>>(7),
                 r.get::<_, String>(8),
             ) {
-                let sig_status = *sig_cache
-                    .entry((repo_path.clone(), sha.clone()))
-                    .or_insert_with(|| {
-                        inspect_commit_note_signature(Path::new(&repo_path), &sha, &[])
-                    });
                 commit_map.entry((sid, pk)).or_insert(FileCommitMatch {
                     commit_sha: sha,
                     commit_status: status,
@@ -1472,7 +1470,7 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
                     agent_lines: al,
                     human_lines: hl,
                     diff_preview: dp,
-                    signature_status: sig_status.as_str().to_string(),
+                    repo_path,
                 });
             }
         }
@@ -1497,6 +1495,10 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
     let mut stmt = con.prepare(&sql)?;
     let mut rows = stmt.query(params![&needle, &needle, &needle, limit])?;
     let mut touches = Vec::new();
+    let trusted_pubkeys: Vec<String> = load_signing_pubkey_if_present(&st.out_dir)
+        .into_iter()
+        .collect();
+    let mut sig_cache: HashMap<(String, String), NoteSignatureStatus> = HashMap::new();
 
     while let Some(r) = rows.next()? {
         let sid: String = r.get(0)?;
@@ -1513,6 +1515,18 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
         let step_seq: Option<i64> = r.get(11)?;
 
         let c_match = commit_map.get(&(sid.clone(), pk.clone()));
+        let commit_signature_status = c_match.map(|m| {
+            let status = *sig_cache
+                .entry((m.repo_path.clone(), m.commit_sha.clone()))
+                .or_insert_with(|| {
+                    inspect_commit_note_signature(
+                        Path::new(&m.repo_path),
+                        &m.commit_sha,
+                        &trusted_pubkeys,
+                    )
+                });
+            status.as_str().to_string()
+        });
 
         touches.push(FileGraphTouch {
             session_id: sid,
@@ -1532,7 +1546,7 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
             agent_lines: c_match.map(|m| m.agent_lines),
             human_lines: c_match.map(|m| m.human_lines),
             diff_preview: c_match.and_then(|m| st.redact_opt(m.diff_preview.clone())),
-            commit_signature_status: c_match.map(|m| m.signature_status.clone()),
+            commit_signature_status,
         });
     }
 
@@ -1566,6 +1580,14 @@ fn canonicalize_if_exists(p: &Path) -> Option<PathBuf> {
 fn path_within_canon(root: &Path, cand: &Path) -> Option<String> {
     let root_canon = canonicalize_if_exists(root);
     let cand_canon = canonicalize_if_exists(cand);
+    // When `cand` exists on disk (or is a symlink, including a dangling symlink), check
+    // canonicalized containment strictly so symlinks escaping `root` are always rejected.
+    if std::fs::symlink_metadata(cand).is_ok() {
+        return match (root_canon.as_deref(), cand_canon.as_deref()) {
+            (Some(rc), Some(cc)) => path_within_root(rc, cc),
+            _ => None,
+        };
+    }
     if let Some(rel) = path_within_root(root, cand) {
         return Some(rel);
     }
@@ -1706,16 +1728,21 @@ pub fn query_lessons_ui(
     let ann = load_annotations(&st.out_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let indexed_repos = collect_indexed_repo_roots(&con, &ann);
 
-    let mut repos = Vec::new();
-    if let Some(ref pf) = project_filter {
+    let repos: Vec<PathBuf> = if let Some(ref pf) = project_filter {
         let pf_path = Path::new(pf);
-        if let Some(matched) = indexed_repos
+        indexed_repos
             .iter()
             .find(|r| path_within_canon(r, pf_path).is_some() && root_owns_git_toplevel(r))
-        {
-            repos.push(matched.clone());
-        }
-    }
+            .cloned()
+            .into_iter()
+            .collect()
+    } else {
+        indexed_repos
+            .iter()
+            .filter(|r| root_owns_git_toplevel(r))
+            .cloned()
+            .collect()
+    };
 
     let cfg = LessonsMineConfig {
         repos,
@@ -1745,6 +1772,7 @@ pub fn query_lessons_ui(
         c.files = c.files.drain(..).map(|f| st.redact(&f)).collect();
     }
 
+    // Search intentionally runs post-redaction so query terms cannot probe unredacted secrets.
     if let Some(ref needle) = q_low {
         list.retain(|c| {
             c.candidate_id.to_ascii_lowercase().contains(needle)
@@ -1817,7 +1845,8 @@ pub fn query_skills_ui(
     let con = open_ro(&st.db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut extra_projects = Vec::new();
     if let Ok(mut stmt) = con.prepare(
-        "SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> '' LIMIT 64",
+        "SELECT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> '' \
+         GROUP BY project ORDER BY max(ended_at) DESC NULLS LAST LIMIT 64",
     ) && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(r)) = rows.next() {
@@ -2031,7 +2060,7 @@ fn resolve_indexed_file_for_blame(
 
     if let Some(repo_str) = raw_repo.map(str::trim).filter(|s| !s.is_empty()) {
         let req_repo = Path::new(repo_str);
-        let Some(matched_repo) = indexed_repos
+        let Some(enclosing_root) = indexed_repos
             .iter()
             .find(|r| path_within_canon(r, req_repo).is_some())
         else {
@@ -2040,8 +2069,18 @@ fn resolve_indexed_file_for_blame(
                 anyhow::anyhow!("forbidden: repository '{repo_str}' is outside indexed repositories"),
             ));
         };
+        let matched_repo =
+            canonicalize_if_exists(req_repo).unwrap_or_else(|| req_repo.to_path_buf());
+        if !matched_repo.is_dir() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                anyhow::anyhow!("repository '{repo_str}' not found"),
+            ));
+        }
         let cand = matched_repo.join(req_path);
-        if path_within_canon(matched_repo, &cand).is_none() {
+        if path_within_canon(&matched_repo, &cand).is_none()
+            || path_within_canon(enclosing_root, &cand).is_none()
+        {
             return Err((
                 StatusCode::FORBIDDEN,
                 anyhow::anyhow!("forbidden: resolved path escapes indexed repository"),
@@ -2053,7 +2092,7 @@ fn resolve_indexed_file_for_blame(
                 anyhow::anyhow!("file '{}' not found in repository", raw_path),
             ));
         }
-        return Ok((matched_repo.clone(), cand));
+        return Ok((matched_repo, cand));
     }
 
     for r in indexed_repos {
@@ -2115,7 +2154,13 @@ pub fn query_blame_ui(
             anyhow::anyhow!("start_line and end_line must be >= 1"),
         ));
     }
-    if let (Some(s), Some(e)) = (q.start_line, q.end_line) {
+    let (eff_start, eff_end) = match (q.start_line, q.end_line) {
+        (Some(s), Some(e)) => (Some(s), Some(e)),
+        (None, Some(e)) => (Some(1), Some(e)),
+        (Some(s), None) => (Some(s), Some(s.saturating_add(999))),
+        (None, None) => (None, None),
+    };
+    if let (Some(s), Some(e)) = (eff_start, eff_end) {
         if s > e {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -2160,7 +2205,7 @@ pub fn query_blame_ui(
         ));
     }
 
-    let pubkeys: Vec<String> = q
+    let mut pubkeys: Vec<String> = q
         .pubkey
         .as_deref()
         .map(str::trim)
@@ -2168,47 +2213,81 @@ pub fn query_blame_ui(
         .into_iter()
         .map(ToString::to_string)
         .collect();
+    if pubkeys.is_empty()
+        && let Some(local_pk) = load_signing_pubkey_if_present(&st.out_dir)
+    {
+        pubkeys.push(local_pk);
+    }
 
+    // Blame full file first under RedactionMode::Full so multiline secrets (e.g., PEM
+    // private keys) are redacted even when a request slices into the middle of a block.
+    let (fetch_start, fetch_end) = if st.redaction == RedactionMode::Full {
+        (None, None)
+    } else {
+        (eff_start, eff_end)
+    };
     let mut report = blame_file(
         &top,
         &git_rel,
-        q.start_line,
-        q.end_line,
+        fetch_start,
+        fetch_end,
         Some(&st.db_path),
         &pubkeys,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    if st.redaction == RedactionMode::Full {
+        let raw_texts: Vec<String> = report.lines.iter().map(|l| l.text.clone()).collect();
+        let clean_texts = redact_lines_for_mode(&raw_texts, RedactionMode::Full);
+        for (line, clean) in report.lines.iter_mut().zip(clean_texts) {
+            line.text = clean;
+        }
+        if let (Some(s), Some(e)) = (eff_start, eff_end) {
+            report.lines.retain(|l| l.line_number >= s && l.line_number <= e);
+        }
+    }
+
+    let total_lines = report.lines.len();
+    let truncated = report.lines.len() > 1000;
+    if truncated {
+        report.lines.truncate(1000);
+    }
+
+    let mut agent_lines = 0usize;
+    let mut human_lines = 0usize;
+    let mut unknown_lines = 0usize;
     let mut verified_lines = 0usize;
     let mut invalid_lines = 0usize;
     let mut untrusted_lines = 0usize;
     let mut unsigned_lines = 0usize;
     for line in &mut report.lines {
+        if pubkeys.is_empty() && line.signature_status == NoteSignatureStatus::Verified {
+            line.signature_status = NoteSignatureStatus::UntrustedKey;
+        }
+        match line.author_kind.as_str() {
+            "agent" => agent_lines += 1,
+            "human" => human_lines += 1,
+            _ => unknown_lines += 1,
+        }
         match line.signature_status {
             NoteSignatureStatus::Verified => verified_lines += 1,
             NoteSignatureStatus::InvalidSignature => invalid_lines += 1,
             NoteSignatureStatus::UntrustedKey => untrusted_lines += 1,
             NoteSignatureStatus::Unsigned => unsigned_lines += 1,
         }
-        line.text = st.redact(&line.text);
         line.git_author = st.redact(&line.git_author);
         line.prompt_preview = st.redact_opt(line.prompt_preview.take());
-    }
-
-    let truncated = q.start_line.is_none() && report.lines.len() > 1000;
-    if truncated {
-        report.lines.truncate(1000);
     }
 
     Ok(BlameApiPayload {
         repo_root: st.redact(&report.repo_root),
         file: st.redact(&report.file),
-        total_lines: report.total_lines,
+        total_lines,
         shown_lines: report.lines.len(),
         truncated,
-        agent_lines: report.agent_lines,
-        human_lines: report.human_lines,
-        unknown_lines: report.unknown_lines,
+        agent_lines,
+        human_lines,
+        unknown_lines,
         verified_lines,
         invalid_lines,
         untrusted_lines,
