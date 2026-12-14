@@ -291,26 +291,79 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
-    let mut missing = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.exists()
-            && let Ok(canon) = std::fs::canonicalize(p)
-        {
-            let mut out = canon;
-            for part in missing.into_iter().rev() {
-                out.push(part);
+    let is_plain_relative = !path.is_absolute()
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+        );
+    let (mut prefix, mut rooted) = if is_plain_relative {
+        match std::env::current_dir() {
+            Ok(cwd) => (std::fs::canonicalize(&cwd).unwrap_or(cwd), true),
+            Err(_) => (PathBuf::new(), false),
+        }
+    } else {
+        (PathBuf::new(), false)
+    };
+    let mut tail: Vec<std::path::Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(_) => tail.push(comp),
+            std::path::Component::RootDir => {
+                if !rooted && tail.len() == 1 && matches!(tail[0], std::path::Component::Prefix(_))
+                {
+                    let mut cand = PathBuf::new();
+                    cand.push(tail.remove(0).as_os_str());
+                    cand.push(comp.as_os_str());
+                    rooted = true;
+                    prefix = std::fs::canonicalize(&cand).unwrap_or(cand);
+                } else if !rooted && tail.is_empty() {
+                    let cand = PathBuf::from(comp.as_os_str());
+                    rooted = true;
+                    prefix = std::fs::canonicalize(&cand).unwrap_or(cand);
+                } else {
+                    tail.push(comp);
+                }
             }
-            return out;
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if rooted && tail.is_empty() {
+                    let cand = prefix.join("..");
+                    if let Ok(real) = std::fs::canonicalize(&cand) {
+                        prefix = real;
+                    } else {
+                        tail.push(comp);
+                    }
+                } else {
+                    match tail.last() {
+                        Some(std::path::Component::Normal(_)) => {
+                            tail.pop();
+                        }
+                        Some(std::path::Component::RootDir) => {}
+                        _ => tail.push(comp),
+                    }
+                }
+            }
+            std::path::Component::Normal(_) => {
+                if rooted && tail.is_empty() {
+                    let cand = prefix.join(comp.as_os_str());
+                    if let Ok(real) = std::fs::canonicalize(&cand) {
+                        prefix = real;
+                    } else {
+                        tail.push(comp);
+                    }
+                } else {
+                    tail.push(comp);
+                }
+            }
         }
-        if let Some(name) = p.file_name() {
-            missing.push(name.to_os_string());
-        } else {
-            break;
-        }
-        cur = p.parent();
     }
-    path.to_path_buf()
+    if prefix.as_os_str().is_empty() && tail.is_empty() {
+        return PathBuf::from(".");
+    }
+    for comp in tail {
+        prefix.push(comp.as_os_str());
+    }
+    prefix
 }
 
 fn path_dedup_key(path: &Path, platform: HostPlatform) -> String {

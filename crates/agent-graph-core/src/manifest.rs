@@ -381,19 +381,26 @@ pub fn build_plan_with_env(
 
     if limit.is_none() {
         let mut candidates_by_agent: HashMap<String, Vec<CandidateRoot>> = HashMap::new();
+        let mut root_accessible_cache: HashMap<PathBuf, bool> = HashMap::new();
         for (key, entry) in known {
             if agent_set.contains(entry.agent.as_str()) && !plan.seen_paths.contains(key) {
                 if entry.pruned == Some(true) {
                     plan.already_pruned += 1;
                 } else {
                     let root_unavailable = match roots.get(&entry.agent) {
-                        Some(r) => r.exists() && !is_root_accessible(r),
+                        Some(r) => !*root_accessible_cache
+                            .entry(r.clone())
+                            .or_insert_with(|| is_root_accessible(r)),
                         None => {
                             let cands = candidates_by_agent
                                 .entry(entry.agent.clone())
                                 .or_insert_with(|| candidate_roots(&entry.agent, env));
                             containing_candidate_root(cands, Path::new(key), env.platform)
-                                .is_some_and(|owner| !is_root_accessible(&owner))
+                                .is_some_and(|owner| {
+                                    !*root_accessible_cache
+                                        .entry(owner.clone())
+                                        .or_insert_with(|| is_root_accessible(&owner))
+                                })
                         }
                     };
                     if root_unavailable {
