@@ -758,6 +758,19 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
     let stem = strip_transcript_ext(path);
     let session_id = format!("gemini-cli:{stem}");
     let thread_id = value_to_opt_str(obj.get("sessionId"));
+    let project_raw = value_to_opt_str(obj.get("projectRoot"))
+        .or_else(|| value_to_opt_str(obj.get("cwd")))
+        .or_else(|| {
+            let chats_dir = path.parent()?;
+            let proj_root_file = chats_dir.parent()?.join(".project_root");
+            let content = std::fs::read_to_string(proj_root_file).ok()?;
+            content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(ToString::to_string)
+        });
+    let project = project_raw.as_deref().and_then(|c| normalize_path(Some(c)));
     let first_ts = parse_ts(obj.get("startTime"));
     let last_ts = parse_ts(obj.get("lastUpdated"));
     let mut emit = Emit::default();
@@ -868,6 +881,8 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
         }
     }
 
+    resolve_relative(&mut emit, project.as_deref());
+    let project_key = project.as_deref().map(path_key);
     emit.sessions.push(SessionRow {
         session_id,
         thread_id,
@@ -876,8 +891,8 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
         title: None,
         started_at: first_ts,
         ended_at: last_ts,
-        project: None,
-        project_key: None,
+        project: project.clone(),
+        project_key,
         git_branch: None,
         model,
         parent_session_id: None,
@@ -888,7 +903,7 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
         source_pruned: false,
         source_id: None,
         source_kind: None,
-        workspace_original: None,
+        workspace_original: project,
     });
     Ok(emit)
 }
@@ -988,7 +1003,19 @@ fn iter_sub_jsonl(root: &Path, subdirs: &[&str]) -> Vec<PathBuf> {
 fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut emit = Emit::default();
     let stem = strip_transcript_ext(path);
-    let session_id = format!("{agent}:{stem}");
+    let resolved_sid = if agent == AGENT_JUNIE && stem.eq_ignore_ascii_case("events") {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("sessions"))
+            .map(ToString::to_string)
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let session_id = format!("{agent}:{resolved_sid}");
+    let mut thread_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut model: Option<String> = None;
     let mut first_ts = None;
@@ -1025,6 +1052,9 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
                     first_ts = Some(t);
                 }
                 last_ts = Some(t);
+            }
+            if thread_id.is_none() {
+                thread_id = value_to_opt_str(rec.get("sessionId").or_else(|| rec.get("session_id")));
             }
             if cwd.is_none() {
                 cwd = value_to_opt_str(rec.get("cwd"));
@@ -1124,9 +1154,17 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
     let project = cwd.as_deref().and_then(|c| normalize_path(Some(c)));
     resolve_relative(&mut emit, project.as_deref());
     let project_key = project.as_deref().map(path_key);
+    let final_thread_id = if agent == AGENT_JUNIE {
+        thread_id.or_else(|| {
+            (!resolved_sid.eq_ignore_ascii_case("events") && !resolved_sid.is_empty())
+                .then_some(resolved_sid)
+        })
+    } else {
+        thread_id
+    };
     emit.sessions.push(SessionRow {
         session_id,
-        thread_id: None,
+        thread_id: final_thread_id,
         agent: agent.to_string(),
         source_path: path.to_string_lossy().into_owned(),
         title: None,

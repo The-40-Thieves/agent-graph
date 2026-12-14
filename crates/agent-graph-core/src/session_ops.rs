@@ -730,12 +730,44 @@ pub struct ResumePlan {
     pub fallback_hint: Option<String>,
 }
 
+/// Agent identifiers supported by native CLI `resume`.
+pub const SUPPORTED_NATIVE_RESUME_AGENTS: &[&str] = &[
+    "claude_code",
+    "claude_desktop",
+    "codex",
+    "grok",
+    "antigravity",
+    "gemini_cli",
+    "opencode",
+    "copilot",
+    "cursor",
+    "qwen",
+    "droid",
+    "hermes",
+    "muse",
+    "junie",
+];
+
 fn strip_synthetic_prefix(id: &str) -> &str {
     for prefix in [
+        "chat-export:chatgpt:",
+        "chat-export:claude-ai:",
+        "chat-export:takeout:",
+        "chat-export:",
         "codex-state:",
         "codex-history:",
         "codex-catalog:",
         "claude-desktop:",
+        "grok:",
+        "droid:",
+        "opencode:",
+        "copilot:",
+        "gemini-cli:",
+        "hermes:",
+        "muse:",
+        "cursor:",
+        "qwen:",
+        "junie:",
     ] {
         if let Some(rest) = id.strip_prefix(prefix) {
             return rest;
@@ -744,22 +776,92 @@ fn strip_synthetic_prefix(id: &str) -> &str {
     id
 }
 
-fn native_resume_command(agent: &str, native_id: &str) -> anyhow::Result<(&'static str, Vec<String>)> {
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn resolve_junie_dir_id(source_path: &str) -> Option<String> {
+    Path::new(source_path)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("sessions"))
+        .map(ToString::to_string)
+}
+
+fn read_gemini_project_root(source_path: &str) -> Option<String> {
+    let chats_dir = Path::new(source_path).parent()?;
+    let proj_root_file = chats_dir.parent()?.join(".project_root");
+    let raw = std::fs::read_to_string(proj_root_file).ok()?;
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    crate::paths::normalize_path(Some(line)).or_else(|| Some(line.to_string()))
+}
+
+fn resolve_native_resume_id(
+    agent: &str,
+    session_id: &str,
+    thread_id: Option<&str>,
+    source_path: &str,
+) -> Option<String> {
+    let tid = non_empty_trimmed(thread_id);
+    let stripped = non_empty_trimmed(Some(strip_synthetic_prefix(session_id)));
     match agent {
-        "claude_code" => Ok(("claude", vec!["--resume".to_string(), native_id.to_string()])),
-        "codex" => Ok(("codex", vec!["resume".to_string(), native_id.to_string()])),
-        "grok" => Ok(("grok", vec!["--resume".to_string(), native_id.to_string()])),
-        "antigravity" => Ok((
-            "agy",
-            vec!["--conversation".to_string(), native_id.to_string()],
-        )),
+        // Pure Claude Desktop GUI sessions without a linked cliSessionId cannot resume in `claude`.
+        "claude_desktop" => tid.map(ToString::to_string),
+        // Hermes stores its primary session key in `session_id` (`hermes:<hs.id>`), whereas
+        // `thread_id` may be a chat-platform channel/thread identifier.
+        "hermes" => stripped.or(tid).map(ToString::to_string),
+        // Standard Junie transcripts are `<session_id>/events.jsonl`; avoid using generic `events`.
+        "junie" => tid
+            .filter(|id| !id.eq_ignore_ascii_case("events"))
+            .or_else(|| stripped.filter(|id| !id.eq_ignore_ascii_case("events")))
+            .map(ToString::to_string)
+            .or_else(|| resolve_junie_dir_id(source_path)),
+        "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse"
+        | "cursor" | "qwen" => tid.or(stripped).map(ToString::to_string),
+        _ => stripped.or(tid).map(ToString::to_string),
+    }
+}
+
+fn validate_native_resume_id(native_id: &str) -> anyhow::Result<()> {
+    let trimmed = native_id.trim();
+    if trimmed.is_empty() {
+        bail!("session has an empty native resume identifier");
+    }
+    if trimmed.starts_with('-') {
+        bail!("refusing unsafe native resume id starting with '-': '{trimmed}'");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("refusing unsafe native resume id containing control characters");
+    }
+    Ok(())
+}
+
+fn native_resume_command(agent: &str, native_id: &str) -> anyhow::Result<(&'static str, Vec<String>)> {
+    let id = native_id.to_string();
+    match agent {
+        "claude_code" | "claude_desktop" => Ok(("claude", vec!["--resume".to_string(), id])),
+        "codex" => Ok(("codex", vec!["resume".to_string(), id])),
+        "grok" => Ok(("grok", vec!["--resume".to_string(), id])),
+        "antigravity" => Ok(("agy", vec!["--conversation".to_string(), id])),
+        "gemini_cli" => Ok(("gemini", vec!["--resume".to_string(), id])),
+        "opencode" => Ok(("opencode", vec!["--session".to_string(), id])),
+        "copilot" => Ok(("copilot", vec!["--resume".to_string(), id])),
+        "cursor" => Ok(("cursor-agent", vec!["--resume".to_string(), id])),
+        "qwen" => Ok(("qwen", vec!["--resume".to_string(), id])),
+        "droid" => Ok(("droid", vec!["--resume".to_string(), id])),
+        "hermes" => Ok(("hermes", vec!["--resume".to_string(), id])),
+        "muse" => Ok(("muse", vec!["resume".to_string(), id])),
+        "junie" => Ok(("junie", vec!["--session-id".to_string(), id])),
         other => bail!(
-            "native resume is not supported for agent '{other}' (supported: claude_code, codex, grok, antigravity); try `agent-graph transfer` or `agent-graph export`"
+            "native resume is not supported for agent '{other}' (supported: {}); try `agent-graph transfer` or `agent-graph export`",
+            SUPPORTED_NATIVE_RESUME_AGENTS.join(", ")
         ),
     }
 }
 
-/// Build the native CLI resume plan for `session_id`, explicitly reporting pruned sessions.
+/// Build the native CLI resume plan for `session_id`, explicitly reporting pruned or non-CLI sessions.
 pub fn build_resume_plan(
     db_path: &Path,
     out_dir: Option<&Path>,
@@ -774,24 +876,98 @@ pub fn build_resume_plan(
         .transpose()?
         .and_then(|s| s.sessions.get(&meta.session_id).cloned());
 
-    let native_id = match meta.agent.as_str() {
-        "codex" => meta
-            .thread_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| strip_synthetic_prefix(&meta.session_id))
-            .to_string(),
-        _ => strip_synthetic_prefix(&meta.session_id).to_string(),
-    };
-
-    let (program, args) = native_resume_command(&meta.agent, &native_id)?;
-    let cwd = opts
+    let mut cwd = opts
         .cwd_override
         .as_ref()
         .map(|p| p.display().to_string())
         .or_else(|| ann.and_then(|a| a.manual_project))
         .or(meta.workspace_original.clone())
         .or(meta.project.clone());
+    if meta.agent == "gemini_cli" && cwd.is_none() {
+        cwd = read_gemini_project_root(&meta.source_path);
+    }
+
+    if meta.agent == "chat_export" {
+        return Ok(ResumePlan {
+            fallback_hint: Some(format!(
+                "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
+                meta.session_id, meta.session_id, meta.session_id
+            )),
+            pruned_reason: Some(format!(
+                "Static web chat export '{}' (chat_export) has no local CLI harness to resume natively",
+                meta.session_id
+            )),
+            session_id: meta.session_id,
+            native_resume_id: String::new(),
+            agent: meta.agent,
+            resumable: false,
+            cwd,
+            program: String::new(),
+            args: Vec::new(),
+            display_command: String::new(),
+        });
+    }
+
+    if !SUPPORTED_NATIVE_RESUME_AGENTS.contains(&meta.agent.as_str()) {
+        bail!(
+            "native resume is not supported for agent '{}' (supported: {}); try `agent-graph transfer` or `agent-graph export`",
+            meta.agent,
+            SUPPORTED_NATIVE_RESUME_AGENTS.join(", ")
+        );
+    }
+
+    let native_id_opt = resolve_native_resume_id(
+        &meta.agent,
+        &meta.session_id,
+        meta.thread_id.as_deref(),
+        &meta.source_path,
+    );
+    let Some(native_id) = native_id_opt else {
+        if meta.agent == "claude_desktop" {
+            return Ok(ResumePlan {
+                fallback_hint: Some(format!(
+                    "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
+                    meta.session_id, meta.session_id, meta.session_id
+                )),
+                pruned_reason: Some(format!(
+                    "Claude Desktop session '{}' has no linked Claude Code cliSessionId; reopen it in Claude Desktop or transfer its transcript",
+                    meta.session_id
+                )),
+                session_id: meta.session_id,
+                native_resume_id: String::new(),
+                agent: meta.agent,
+                resumable: false,
+                cwd,
+                program: String::new(),
+                args: Vec::new(),
+                display_command: String::new(),
+            });
+        }
+        if meta.agent == "junie" {
+            return Ok(ResumePlan {
+                fallback_hint: Some(format!(
+                    "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to junie --dry-run`.",
+                    meta.session_id, meta.session_id, meta.session_id
+                )),
+                pruned_reason: Some(format!(
+                    "Junie transcript '{}' has no recoverable native session ID (generic filename 'events.jsonl'); re-index from its session directory or transfer its transcript",
+                    meta.session_id
+                )),
+                session_id: meta.session_id,
+                native_resume_id: String::new(),
+                agent: meta.agent,
+                resumable: false,
+                cwd,
+                program: String::new(),
+                args: Vec::new(),
+                display_command: String::new(),
+            });
+        }
+        bail!("session '{}' has an empty native resume identifier", meta.session_id);
+    };
+
+    validate_native_resume_id(&native_id)?;
+    let (program, args) = native_resume_command(&meta.agent, &native_id)?;
 
     let mut pruned_reason = None;
     let mut resumable = true;
@@ -818,6 +994,12 @@ pub fn build_resume_plan(
             "Original transcript '{}' is missing on disk; pruned sessions cannot resume natively in '{}'",
             meta.source_path, meta.agent
         ));
+    } else if meta.agent == "gemini_cli" && cwd.is_none() {
+        resumable = false;
+        pruned_reason = Some(format!(
+            "Gemini CLI sessions are project-directory scoped and no project directory is recorded for '{}'; pass --cwd <project-dir> or set one via `agent-graph tag --project <dir>`",
+            meta.session_id
+        ));
     }
 
     let display_command = if let Some(ref dir) = cwd {
@@ -826,10 +1008,14 @@ pub fn build_resume_plan(
         format!("{program} {}", args.join(" "))
     };
 
+    let transfer_target = match meta.agent.as_str() {
+        "claude_desktop" => "claude_code",
+        other => other,
+    };
     let fallback_hint = if !resumable {
         Some(format!(
             "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to {} --dry-run`.",
-            meta.session_id, meta.session_id, meta.session_id, meta.agent
+            meta.session_id, meta.session_id, meta.session_id, transfer_target
         ))
     } else {
         None
@@ -849,6 +1035,20 @@ pub fn build_resume_plan(
     })
 }
 
+fn spawn_resume_process(program: &str, args: &[String], cwd: Option<&str>) -> std::io::Result<i32> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(Path::new(dir));
+    }
+    let status = cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// Execute a validated [`ResumePlan`] with explicit `Command::new(program).args(&args)` (`shell=False`).
 pub fn execute_resume(plan: &ResumePlan) -> anyhow::Result<i32> {
     if !plan.resumable {
@@ -860,26 +1060,20 @@ pub fn execute_resume(plan: &ResumePlan) -> anyhow::Result<i32> {
             plan.fallback_hint.as_deref().unwrap_or("")
         );
     }
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
-    if let Some(ref dir) = plan.cwd {
-        let p = Path::new(dir);
-        if !p.is_dir() {
-            bail!(
-                "cannot resume '{}' because target directory '{}' is unavailable; pass --cwd <existing-dir> or update it via `agent-graph tag --project`",
-                plan.session_id,
-                dir
-            );
-        }
-        cmd.current_dir(p);
+    if plan.program.trim().is_empty() {
+        bail!("session '{}' has no native resume binary configured", plan.session_id);
     }
-    let status = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("launching '{}'", plan.program))?;
-    Ok(status.code().unwrap_or(1))
+    if let Some(ref dir) = plan.cwd
+        && !Path::new(dir).is_dir()
+    {
+        bail!(
+            "cannot resume '{}' because target directory '{}' is unavailable; pass --cwd <existing-dir> or update it via `agent-graph tag --project`",
+            plan.session_id,
+            dir
+        );
+    }
+    spawn_resume_process(&plan.program, &plan.args, plan.cwd.as_deref())
+        .with_context(|| format!("launching '{}'", plan.program))
 }
 
 // ---------------------------------------------------------------------------

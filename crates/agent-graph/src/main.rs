@@ -153,7 +153,9 @@ enum Commands {
     Blame(BlameCliArgs),
     /// Verify Ed25519 commit provenance signatures and protected-path policies across a PR range.
     VerifyPr(VerifyPrCliArgs),
-    /// Resume a session natively in its original agent and directory (or explain if pruned).
+    /// Resume a session natively across supported harnesses (claude_code, codex, grok,
+    /// antigravity, gemini_cli, opencode, copilot, cursor, qwen, droid, hermes, muse, junie,
+    /// and CLI-backed claude_desktop), or explain when pruned / non-CLI.
     Resume(ResumeArgs),
     /// Experimental cross-agent conversation transfer (compact or strict mode).
     Transfer(TransferArgs),
