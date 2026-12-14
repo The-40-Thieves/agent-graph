@@ -80,14 +80,13 @@ fn decode_file_uri(raw: &str) -> Option<String> {
         };
         return normalize_path(Some(norm));
     }
-    let decoded = percent_decode_str(trimmed).decode_utf8_lossy();
-    let candidate = if decoded.starts_with('/')
-        && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-        && decoded.as_bytes().get(2) == Some(&b':')
+    let candidate = if trimmed.starts_with('/')
+        && trimmed.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && trimmed.as_bytes().get(2) == Some(&b':')
     {
-        &decoded[1..]
+        &trimmed[1..]
     } else {
-        decoded.as_ref()
+        trimmed
     };
     normalize_path(Some(candidate))
 }
@@ -109,7 +108,32 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn apply_vscode_patch(root: &mut Value, k_path: &[Value], val: &Value) {
+const MAX_VSCODE_PATCH_ARRAY_LEN: usize = 65_536;
+
+fn apply_vscode_array_delta(arr: &mut Vec<Value>, val: &Value, insert_idx: Option<usize>) {
+    let items: &[Value] = val.as_array().map_or(std::slice::from_ref(val), Vec::as_slice);
+    if arr.len().saturating_add(items.len()) > MAX_VSCODE_PATCH_ARRAY_LEN {
+        return;
+    }
+    match insert_idx {
+        Some(i) => {
+            if i > MAX_VSCODE_PATCH_ARRAY_LEN {
+                return;
+            }
+            let pos = i.min(arr.len());
+            arr.splice(pos..pos, items.iter().cloned());
+        }
+        None => arr.extend(items.iter().cloned()),
+    }
+}
+
+fn apply_vscode_patch(
+    root: &mut Value,
+    k_path: &[Value],
+    val: &Value,
+    kind: u64,
+    insert_idx: Option<usize>,
+) {
     if k_path.is_empty() {
         return;
     }
@@ -124,7 +148,7 @@ fn apply_vscode_patch(root: &mut Value, k_path: &[Value], val: &Value) {
                     return;
                 };
                 if idx >= arr.len() {
-                    arr.resize_with(idx + 1, || Value::Object(Default::default()));
+                    return;
                 }
                 cur = &mut arr[idx];
             }
@@ -134,27 +158,33 @@ fn apply_vscode_patch(root: &mut Value, k_path: &[Value], val: &Value) {
     let last = &k_path[k_path.len() - 1];
     match (cur, last) {
         (Value::Object(map), Value::String(key)) => {
-            if key == "requests" || key == "response" {
+            if kind == 2 {
                 let entry = map.entry(key.clone()).or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(arr) = entry.as_array_mut() {
-                    if let Some(items) = val.as_array() {
-                        arr.extend(items.iter().cloned());
-                    } else {
-                        arr.push(val.clone());
-                    }
-                    return;
+                if !entry.is_array() {
+                    *entry = Value::Array(Vec::new());
                 }
+                if let Some(arr) = entry.as_array_mut() {
+                    apply_vscode_array_delta(arr, val, insert_idx);
+                }
+            } else {
+                map.insert(key.clone(), val.clone());
             }
-            map.insert(key.clone(), val.clone());
         }
         (Value::Array(arr), Value::Number(num)) => {
             let Some(idx) = num.as_u64().and_then(|u| usize::try_from(u).ok()) else {
                 return;
             };
-            if idx >= arr.len() {
-                arr.resize_with(idx + 1, || Value::Null);
+            if kind == 2 {
+                if idx < arr.len()
+                    && let Some(sub) = arr[idx].as_array_mut()
+                {
+                    apply_vscode_array_delta(sub, val, insert_idx);
+                }
+            } else if idx < arr.len() {
+                arr[idx] = val.clone();
+            } else if idx == arr.len() && arr.len() < MAX_VSCODE_PATCH_ARRAY_LEN {
+                arr.push(val.clone());
             }
-            arr[idx] = val.clone();
         }
         _ => {}
     }
@@ -383,9 +413,24 @@ pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result
                         snap = v.clone();
                     }
                 }
-                Some(1) | Some(2) => {
+                Some(k @ (1 | 2)) => {
                     if let (Some(Value::Array(k_path)), Some(v)) = (obj.get("k"), obj.get("v")) {
-                        apply_vscode_patch(&mut snap, k_path, v);
+                        let insert_idx = if k == 2 {
+                            match obj.get("i") {
+                                None => None,
+                                Some(iv) => {
+                                    let Some(idx) =
+                                        iv.as_u64().and_then(|u| usize::try_from(u).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    Some(idx)
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        apply_vscode_patch(&mut snap, k_path, v, k, insert_idx);
                     }
                 }
                 _ => {

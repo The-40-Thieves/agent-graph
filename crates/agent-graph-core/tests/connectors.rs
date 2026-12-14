@@ -746,7 +746,8 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
                 "response": [
                     { "kind": "markdownContent", "value": "Updating src/lib.rs now." },
                     { "kind": "toolInvocationSerialized", "toolId": "edit_file", "toolCallId": "vt1", "isComplete": true, "isSuccess": true, "invocationMessage": "Edited src/main.rs" },
-                    { "kind": "textEditGroup", "uri": { "path": "/c:/work/vscode_app/src/edit.rs" } }
+                    { "kind": "textEditGroup", "uri": { "path": "/c:/work/vscode_app/src/edit.rs" } },
+                    { "kind": "textEditGroup", "uri": { "path": "/work/vscode_app/src/100%25_rate.rs" } }
                 ],
                 "result": { "metadata": { "promptTokens": 42, "outputTokens": 12 } }
             }]
@@ -757,7 +758,7 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     std::fs::write(
         chat_dir.join("s2.jsonl"),
         format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             serde_json::json!({
                 "kind": 0,
                 "v": { "sessionId": "vs-chat-2", "creationDate": 1795800100000_i64, "requests": [] }
@@ -770,7 +771,28 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
             serde_json::json!({
                 "kind": 2,
                 "k": ["requests", 0, "response"],
+                "v": [{ "kind": "markdownContent", "value": "stale" }]
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 0, "response"],
                 "v": [{ "kind": "markdownContent", "value": "streamed pong" }]
+            }),
+            serde_json::json!({
+                "kind": 2,
+                "k": ["requests", 0, "response"],
+                "i": 0,
+                "v": [{ "kind": "markdownContent", "value": "leading prefix" }]
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 999_999_999_u64, "response"],
+                "v": []
+            }),
+            serde_json::json!({
+                "kind": 1,
+                "k": ["requests", 999_999_999_u64],
+                "v": {}
             })
         ),
     )
@@ -793,10 +815,20 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
             .iter()
             .any(|t| t.path == "C:/work/vscode_app/src/edit.rs" && t.op == "edit")
     );
+    assert!(
+        vs1.file_touches
+            .iter()
+            .any(|t| t.path == "/work/vscode_app/src/100%25_rate.rs" && t.op == "edit")
+    );
     assert!(vs_emits.iter().any(|e| {
         e.sessions[0].session_id == "vscode-copilot:vs-chat-2"
             && e.steps.iter().any(|s| s.text.as_deref() == Some("JSONL ping"))
-            && e.steps.iter().any(|s| s.text.as_deref() == Some("streamed pong"))
+            && e.steps
+                .iter()
+                .any(|s| s.text.as_deref() == Some("leading prefix\nstreamed pong"))
+            && !e.steps
+                .iter()
+                .any(|s| s.text.as_deref().is_some_and(|t| t.contains("stale")))
     }));
     emits.extend(vs_emits);
 
