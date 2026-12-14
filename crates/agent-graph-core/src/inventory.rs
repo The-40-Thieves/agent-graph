@@ -1750,16 +1750,55 @@ pub fn set_lesson_state(
     Ok(rec)
 }
 
-fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool {
+fn canonical_pair_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(norm) = normalize_path(Some(raw)) {
+        keys.push(path_key(&norm));
+    } else {
+        let trimmed = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            keys.push(trimmed);
+        }
+    }
+    let canon = normalized_canon(Path::new(raw)).1;
+    if !canon.is_empty() && !keys.iter().any(|k| k == &canon) {
+        keys.push(canon);
+    }
+    keys
+}
+
+fn path_matches_project_filter(
+    candidate: Option<&str>,
+    filter: Option<&str>,
+    symmetric: bool,
+) -> bool {
     let Some(flt) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let Some(rp) = rec_proj.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(rp) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let fk = flt.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    let rk = rp.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    rk == fk || rk.starts_with(&format!("{fk}/")) || fk.starts_with(&format!("{rk}/"))
+    let f_keys = canonical_pair_keys(flt);
+    let r_keys = canonical_pair_keys(rp);
+    for fk in &f_keys {
+        for rk in &r_keys {
+            if rk == fk
+                || rk.starts_with(&format!("{fk}/"))
+                || (symmetric && fk.starts_with(&format!("{rk}/")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn project_matches_filter(rec_proj: Option<&str>, filter: Option<&str>) -> bool {
+    path_matches_project_filter(rec_proj, filter, true)
 }
 
 /// Overlay persisted lesson lifecycle states (`candidate`/`verified`/`deprecated`), inject stored
@@ -1934,9 +1973,6 @@ fn mine_session_lessons(
     } else {
         "AND coalesce(s.source_pruned, FALSE) = FALSE"
     };
-    let proj_norm = project_filter.and_then(|p| normalize_path(Some(p))).map(|p| path_key(&p));
-
-    // Find sessions with failed tool calls that also have assistant resolution steps.
     let sql = format!(
         "SELECT s.session_id, coalesce(s.agent, ''), s.project, s.title, s.ended_at::VARCHAR \
          FROM sessions s \
@@ -1960,15 +1996,8 @@ fn mine_session_lessons(
         let title: Option<String> = r.get(3)?;
         let ended_at: Option<String> = r.get(4)?;
 
-        if let Some(ref pkey) = proj_norm {
-            let spk = project
-                .as_deref()
-                .and_then(|p| normalize_path(Some(p)))
-                .map(|p| path_key(&p))
-                .unwrap_or_default();
-            if !spk.starts_with(pkey) {
-                continue;
-            }
+        if !path_matches_project_filter(project.as_deref(), project_filter, false) {
+            continue;
         }
 
         let fail_tool: Option<(String, Option<String>, i64)> = con
@@ -2364,13 +2393,16 @@ pub fn build_task_brief(
 
     let proj_norm = project.map(|p| normalized_canon(p).0);
     let proj_key = project.map(|p| normalized_canon(p).1);
+    let proj_key_raw = project.map(|p| normalized_raw(p).1);
 
     let filter_mem = |items: Vec<MemoryEntry>, cap: usize| -> Vec<MemoryEntry> {
         items
             .into_iter()
             .filter(|m| {
                 if let Some(ref pk) = proj_key {
-                    m.project_key.as_deref().is_none_or(|mk| mk == pk.as_str())
+                    m.project_key.as_deref().is_none_or(|mk| {
+                        mk == pk.as_str() || proj_key_raw.as_deref() == Some(mk)
+                    })
                 } else {
                     true
                 }
@@ -2385,12 +2417,13 @@ pub fn build_task_brief(
     {
         if let Some(f) = file {
             let fk = normalized_raw(f).1;
+            let fk_canon = normalized_canon(f).1;
             if let Ok(mut stmt) = con.prepare(
                 "SELECT DISTINCT s.session_id, coalesce(s.agent, ''), s.title, s.ended_at::VARCHAR \
                  FROM file_touches ft JOIN sessions s ON s.session_id = ft.session_id \
-                 WHERE ft.path_key = ? \
+                 WHERE ft.path_key = ? OR ft.path_key = ? \
                  ORDER BY s.ended_at DESC NULLS LAST LIMIT 8",
-            ) && let Ok(mut rows) = stmt.query([fk])
+            ) && let Ok(mut rows) = stmt.query([fk.as_str(), fk_canon.as_str()])
             {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
@@ -2413,10 +2446,10 @@ pub fn build_task_brief(
             && let Some(ref pk) = proj_key
             && let Ok(mut stmt) = con.prepare(
                 "SELECT session_id, coalesce(agent, ''), title, ended_at::VARCHAR \
-                 FROM sessions WHERE project_key = ? \
+                 FROM sessions WHERE project_key = ? OR project_key = ? \
                  ORDER BY ended_at DESC NULLS LAST LIMIT 8",
             )
-            && let Ok(mut rows) = stmt.query([pk.as_str()])
+            && let Ok(mut rows) = stmt.query([pk.as_str(), proj_key_raw.as_deref().unwrap_or(pk.as_str())])
         {
             while let Ok(Some(r)) = rows.next() {
                 if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
@@ -2605,80 +2638,17 @@ fn push_budget_line(buf: &mut String, line: &str, max_tokens: usize, truncated: 
     }
 }
 
-/// Build a token-budgeted pre-task / `SessionStart` context brief combining verified lessons,
-/// live git branch/commits/hot files, recent sessions, candidate lessons, and memories.
-pub fn build_budgeted_task_brief(
-    out_dir: &Path,
-    opts: &TaskBriefOptions,
-) -> anyhow::Result<BudgetedTaskBrief> {
-    let db_path = out_dir.join("agentgraph.duckdb");
-    let proj_opt = opts.repo.as_deref();
-    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
-
-    if opts.include_deprecated {
-        let proj_norm = proj_opt.map(|p| normalized_canon(p).0);
-        let extra_roots: Vec<PathBuf> = proj_opt.into_iter().map(Path::to_path_buf).collect();
-        let lessons_cfg = LessonsMineConfig {
-            repos: extra_roots,
-            tickets_json: None,
-            limit: 16,
-            project_filter: proj_norm.clone(),
-        };
-        let mined = mine_lessons(&db_path, &lessons_cfg)?;
-        report.relevant_lessons =
-            apply_lesson_lifecycle(out_dir, mined.candidates, proj_norm.as_deref(), true)?;
-    }
-
-    let (git_branch, recent_commits, hot_files) = if opts.include_live_git_context {
-        if let Some(repo) = proj_opt {
-            collect_live_git_context(repo)
-        } else {
-            (None, Vec::new(), Vec::new())
-        }
-    } else {
-        (None, Vec::new(), Vec::new())
-    };
-
-    // Rank lessons within each lifecycle tier by overlap with task/file/hot_files.
-    let mut query_terms: HashSet<String> = HashSet::new();
-    if let Some(ref t) = opts.task {
-        for tok in t.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    if let Some(ref f) = opts.file
-        && let Some(name) = f.file_name().and_then(|n| n.to_str())
-    {
-        for tok in name.split(|c: char| !c.is_alphanumeric()) {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    for hf in &hot_files {
-        for tok in hf.split(['/', '.', '_', '-']) {
-            if tok.len() >= 3 {
-                query_terms.insert(tok.to_ascii_lowercase());
-            }
-        }
-    }
-    report.relevant_lessons.sort_by(|a, b| {
-        let tier = a
-            .lifecycle_state
-            .tier_rank()
-            .cmp(&b.lifecycle_state.tier_rank());
-        if tier != std::cmp::Ordering::Equal {
-            return tier;
-        }
-        let hay_a = format!("{} {} {}", a.title, a.lesson, a.files.join(" "));
-        let hay_b = format!("{} {} {}", b.title, b.lesson, b.files.join(" "));
-        keyword_overlap_score(&hay_b, &query_terms)
-            .cmp(&keyword_overlap_score(&hay_a, &query_terms))
-    });
-
-    let max_tokens = opts.budget_tokens;
+/// Render a pre-task brief into token-budgeted Markdown and return
+/// `(prompt_markdown, estimated_tokens, truncated)`.
+#[must_use]
+pub fn render_budgeted_brief_markdown(
+    report: &TaskBriefReport,
+    git_branch: Option<&str>,
+    recent_commits: &[String],
+    hot_files: &[String],
+    budget_tokens: usize,
+) -> (String, usize, bool) {
+    let max_tokens = budget_tokens;
     let mut buf = String::new();
     let mut truncated = false;
 
@@ -2689,11 +2659,11 @@ pub fn build_budgeted_task_brief(
         }
         if let Some(ref p) = report.project {
             let mut meta = format!("repo: {p}");
-            if let Some(ref br) = git_branch {
+            if let Some(br) = git_branch {
                 meta.push_str(&format!(" | branch: {br}"));
             }
             let _ = push_budget_line(&mut buf, &meta, max_tokens, &mut truncated);
-        } else if let Some(ref br) = git_branch {
+        } else if let Some(br) = git_branch {
             let _ = push_budget_line(&mut buf, &format!("branch: {br}"), max_tokens, &mut truncated);
         }
         if let Some(ref f) = report.file {
@@ -2836,6 +2806,90 @@ pub fn build_budgeted_task_brief(
     }
 
     let estimated_tokens = estimate_brief_tokens(&buf);
+    (buf, estimated_tokens, truncated)
+}
+
+/// Build a token-budgeted pre-task / `SessionStart` context brief combining verified lessons,
+/// live git branch/commits/hot files, recent sessions, candidate lessons, and memories.
+pub fn build_budgeted_task_brief(
+    out_dir: &Path,
+    opts: &TaskBriefOptions,
+) -> anyhow::Result<BudgetedTaskBrief> {
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let proj_opt = opts.repo.as_deref();
+    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
+
+    if opts.include_deprecated {
+        let proj_norm = proj_opt.map(|p| normalized_canon(p).0);
+        let extra_roots: Vec<PathBuf> = proj_opt.into_iter().map(Path::to_path_buf).collect();
+        let lessons_cfg = LessonsMineConfig {
+            repos: extra_roots,
+            tickets_json: None,
+            limit: 16,
+            project_filter: proj_norm.clone(),
+        };
+        let mined = mine_lessons(&db_path, &lessons_cfg)?;
+        report.relevant_lessons =
+            apply_lesson_lifecycle(out_dir, mined.candidates, proj_norm.as_deref(), true)?;
+    }
+
+    let (git_branch, recent_commits, hot_files) = if opts.include_live_git_context {
+        if let Some(repo) = proj_opt {
+            collect_live_git_context(repo)
+        } else {
+            (None, Vec::new(), Vec::new())
+        }
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
+
+    // Rank lessons within each lifecycle tier by overlap with task/file/hot_files.
+    let mut query_terms: HashSet<String> = HashSet::new();
+    if let Some(ref t) = opts.task {
+        for tok in t.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(ref f) = opts.file
+        && let Some(name) = f.file_name().and_then(|n| n.to_str())
+    {
+        for tok in name.split(|c: char| !c.is_alphanumeric()) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    for hf in &hot_files {
+        for tok in hf.split(['/', '.', '_', '-']) {
+            if tok.len() >= 3 {
+                query_terms.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    report.relevant_lessons.sort_by(|a, b| {
+        let tier = a
+            .lifecycle_state
+            .tier_rank()
+            .cmp(&b.lifecycle_state.tier_rank());
+        if tier != std::cmp::Ordering::Equal {
+            return tier;
+        }
+        let hay_a = format!("{} {} {}", a.title, a.lesson, a.files.join(" "));
+        let hay_b = format!("{} {} {}", b.title, b.lesson, b.files.join(" "));
+        keyword_overlap_score(&hay_b, &query_terms)
+            .cmp(&keyword_overlap_score(&hay_a, &query_terms))
+    });
+
+    let max_tokens = opts.budget_tokens;
+    let (buf, estimated_tokens, truncated) = render_budgeted_brief_markdown(
+        &report,
+        git_branch.as_deref(),
+        &recent_commits,
+        &hot_files,
+        max_tokens,
+    );
     Ok(BudgetedTaskBrief {
         report,
         budget_tokens: max_tokens,

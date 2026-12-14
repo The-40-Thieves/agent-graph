@@ -4,7 +4,6 @@
 //! and step context expansion.
 
 use crate::paths::normalize_path;
-use crate::redact::{RedactionMode, redact_text_for_mode};
 use crate::store::{con_has_provenance, is_schema_v1, open_duckdb_readonly_resilient};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -671,9 +670,16 @@ pub fn redact_home_paths(text: &str) -> String {
     home_path_regex().replace_all(&out, "~").into_owned()
 }
 
-fn sanitize_text(text: &str, redact_secrets: bool, hide_home: bool) -> String {
+fn sanitize_text_counted(
+    text: &str,
+    redact_secrets: bool,
+    hide_home: bool,
+    hits: &mut usize,
+) -> String {
     let step1 = if redact_secrets {
-        redact_text_for_mode(text, RedactionMode::Full)
+        let (cleaned, report) = crate::redact::redact(text);
+        *hits += report.values().sum::<usize>();
+        cleaned
     } else {
         text.to_string()
     };
@@ -682,6 +688,11 @@ fn sanitize_text(text: &str, redact_secrets: bool, hide_home: bool) -> String {
     } else {
         step1
     }
+}
+
+fn sanitize_text(text: &str, redact_secrets: bool, hide_home: bool) -> String {
+    let mut hits = 0usize;
+    sanitize_text_counted(text, redact_secrets, hide_home, &mut hits)
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +997,22 @@ impl Default for TransferOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHandoffOutput {
+    pub source_session_id: String,
+    pub source_agent: String,
+    pub target_agent: String,
+    pub mode: TransferMode,
+    pub steps_included: usize,
+    pub tool_notes_included: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cwd: Option<String>,
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_packet: Option<HandoffPacket>,
+    pub redaction_hits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferResult {
     pub source_session_id: String,
     pub source_agent: String,
@@ -1023,20 +1050,21 @@ fn render_transfer_markdown(
     steps: &[ExportedStep],
     ann: Option<&SessionAnnotation>,
     opts: &TransferOptions,
-) -> (String, usize, usize) {
+) -> (String, usize, usize, usize) {
     let hide_home = opts.redact_home_paths;
     let red_sec = opts.redact_secrets;
+    let mut redaction_hits = 0usize;
 
     let mut md = String::new();
     let title = meta
         .title
         .as_deref()
-        .map(|t| sanitize_text(t, red_sec, hide_home))
+        .map(|t| sanitize_text_counted(t, red_sec, hide_home, &mut redaction_hits))
         .unwrap_or_else(|| meta.session_id.clone());
     let proj = ann
         .and_then(|a| a.manual_project.as_deref())
         .or(meta.project.as_deref())
-        .map(|p| sanitize_text(p, red_sec, hide_home));
+        .map(|p| sanitize_text_counted(p, red_sec, hide_home, &mut redaction_hits));
 
     md.push_str(&format!(
         "# Cross-Agent Session Handoff ({} -> {}, mode: {})\n\n",
@@ -1051,7 +1079,10 @@ fn render_transfer_markdown(
         md.push_str(&format!("- **Project**: `{p}`\n"));
     }
     if let Some(m) = meta.model.as_deref() {
-        md.push_str(&format!("- **Original model**: `{}`\n", sanitize_text(m, red_sec, hide_home)));
+        md.push_str(&format!(
+            "- **Original model**: `{}`\n",
+            sanitize_text_counted(m, red_sec, hide_home, &mut redaction_hits)
+        ));
     }
     if let Some(a) = ann
         && !a.tags.is_empty()
@@ -1059,7 +1090,7 @@ fn render_transfer_markdown(
         let sanitized_tags: Vec<String> = a
             .tags
             .iter()
-            .map(|t| sanitize_text(t, red_sec, hide_home))
+            .map(|t| sanitize_text_counted(t, red_sec, hide_home, &mut redaction_hits))
             .collect();
         md.push_str(&format!("- **Tags**: {}\n", sanitized_tags.join(", ")));
     }
@@ -1075,7 +1106,7 @@ fn render_transfer_markdown(
         let body = st
             .text
             .as_deref()
-            .map(|t| sanitize_text(t.trim(), red_sec, hide_home))
+            .map(|t| sanitize_text_counted(t.trim(), red_sec, hide_home, &mut redaction_hits))
             .unwrap_or_default();
 
         if opts.mode == TransferMode::Compact && body.is_empty() {
@@ -1107,7 +1138,14 @@ fn render_transfer_markdown(
                 let preview = tc
                     .arg_preview
                     .as_deref()
-                    .map(|p| sanitize_text(&p.replace('\n', " "), red_sec, hide_home))
+                    .map(|p| {
+                        sanitize_text_counted(
+                            &p.replace('\n', " "),
+                            red_sec,
+                            hide_home,
+                            &mut redaction_hits,
+                        )
+                    })
                     .unwrap_or_default();
                 let short = if preview.chars().count() > 220 {
                     let s: String = preview.chars().take(220).collect();
@@ -1121,7 +1159,7 @@ fn render_transfer_markdown(
                 ));
             }
             for ft in &st.file_touches {
-                let p = sanitize_text(&ft.path, red_sec, hide_home);
+                let p = sanitize_text_counted(&ft.path, red_sec, hide_home, &mut redaction_hits);
                 md.push_str(&format!("- `[file:{} {} ({})]`\n", ft.op, p, ft.fidelity));
             }
             if !st.tool_calls.is_empty() || !st.file_touches.is_empty() {
@@ -1130,7 +1168,7 @@ fn render_transfer_markdown(
         }
     }
 
-    (md, included, tool_notes)
+    (md, included, tool_notes, redaction_hits)
 }
 
 fn target_launch_command(target_agent: &str, handoff_path: &Path) -> Option<(String, Vec<String>)> {
@@ -1155,11 +1193,61 @@ fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+fn strip_win_verbatim_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn canonicalize_if_exists(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p)
+        .ok()
+        .map(|c| strip_win_verbatim_path(&c))
+}
+
+fn path_in_authorized_roots(roots: &[PathBuf], candidate: &str) -> bool {
+    let cand_trimmed = candidate.trim();
+    if cand_trimmed.is_empty() {
+        return false;
+    }
+    let cand_raw = Path::new(cand_trimmed);
+    let cand_canon = canonicalize_if_exists(cand_raw);
+    for root_raw in roots {
+        let root_canon = canonicalize_if_exists(root_raw);
+        if crate::host::path_within_root(root_raw, cand_raw).is_some() {
+            return true;
+        }
+        if let Some(ref rc) = root_canon {
+            if crate::host::path_within_root(rc, cand_raw).is_some() {
+                return true;
+            }
+            if let Some(ref cc) = cand_canon
+                && crate::host::path_within_root(rc, cc).is_some()
+            {
+                return true;
+            }
+        }
+        if let Some(ref cc) = cand_canon
+            && crate::host::path_within_root(root_raw, cc).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn load_verified_lessons_from_out_dir(
     out_dir: &Path,
     project_opt: Option<&str>,
     red_sec: bool,
     hide_home: bool,
+    authorized_roots: Option<&[PathBuf]>,
+    redaction_hits: &mut usize,
 ) -> Vec<String> {
     let state_path = out_dir.join("lessons-state.json");
     if !state_path.is_file() {
@@ -1185,8 +1273,21 @@ fn load_verified_lessons_from_out_dir(
         if rec.get("state").and_then(|v| v.as_str()) != Some("verified") {
             continue;
         }
-        if let (Some(fk), Some(rp)) = (&proj_key, rec.get("project").and_then(|v| v.as_str()))
-        {
+        let rec_project = rec.get("project").and_then(|v| v.as_str());
+        if let Some(roots) = authorized_roots {
+            let Some(rp) = rec_project.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !path_in_authorized_roots(roots, rp) {
+                continue;
+            }
+            if let Some(proj) = project_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                let proj_root = [PathBuf::from(proj)];
+                if !path_in_authorized_roots(&proj_root, rp) {
+                    continue;
+                }
+            }
+        } else if let (Some(fk), Some(rp)) = (&proj_key, rec_project) {
             let rk = rp
                 .replace('\\', "/")
                 .trim_end_matches('/')
@@ -1209,10 +1310,11 @@ fn load_verified_lessons_from_out_dir(
             .and_then(|v| v.as_str())
             .or_else(|| rec.get("note").and_then(|v| v.as_str()))
             .unwrap_or(title);
-        let formatted = sanitize_text(
+        let formatted = sanitize_text_counted(
             &format!("{}: {}", title.trim(), truncate_chars_with_ellipsis(lesson.trim(), 180)),
             red_sec,
             hide_home,
+            redaction_hits,
         );
         if !formatted.trim().is_empty() {
             out.push(formatted);
@@ -1230,34 +1332,41 @@ fn build_handoff_packet(
     store: &AnnotationsStore,
     out_dir: &Path,
     opts: &TransferOptions,
-) -> (HandoffPacket, String, usize, usize) {
+    authorized_roots: Option<&[PathBuf]>,
+) -> (HandoffPacket, String, usize, usize, usize) {
     let hide_home = opts.redact_home_paths;
     let red_sec = opts.redact_secrets;
+    let mut redaction_hits = 0usize;
     let ann = store.sessions.get(&meta.session_id);
 
     let title = meta
         .title
         .as_deref()
-        .map(|t| sanitize_text(t, red_sec, hide_home))
+        .map(|t| sanitize_text_counted(t, red_sec, hide_home, &mut redaction_hits))
         .unwrap_or_else(|| meta.session_id.clone());
     let raw_proj = ann
         .and_then(|a| a.manual_project.as_deref())
         .or(meta.project.as_deref());
-    let project = raw_proj.map(|p| sanitize_text(p, red_sec, hide_home));
+    let project = raw_proj.map(|p| sanitize_text_counted(p, red_sec, hide_home, &mut redaction_hits));
     let model = meta
         .model
         .as_deref()
-        .map(|m| sanitize_text(m, red_sec, hide_home));
+        .map(|m| sanitize_text_counted(m, red_sec, hide_home, &mut redaction_hits));
     let git_branch = meta
         .git_branch
         .as_deref()
-        .map(|b| sanitize_text(b, red_sec, hide_home));
+        .map(|b| sanitize_text_counted(b, red_sec, hide_home, &mut redaction_hits));
 
     let objective = steps
         .iter()
         .find(|st| st.role == "user" && st.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
         .and_then(|st| st.text.as_deref())
-        .map(|t| truncate_chars_with_ellipsis(&sanitize_text(t.trim(), red_sec, hide_home), 400))
+        .map(|t| {
+            truncate_chars_with_ellipsis(
+                &sanitize_text_counted(t.trim(), red_sec, hide_home, &mut redaction_hits),
+                400,
+            )
+        })
         .unwrap_or_else(|| title.clone());
 
     let tail_start = steps.len().saturating_sub(opts.max_steps);
@@ -1272,7 +1381,12 @@ fn build_handoff_packet(
                 && st.text.as_deref().is_some_and(|t| !t.trim().is_empty())
         })
         .and_then(|st| st.text.as_deref())
-        .map(|t| truncate_chars_with_ellipsis(&sanitize_text(t.trim(), red_sec, hide_home), 500))
+        .map(|t| {
+            truncate_chars_with_ellipsis(
+                &sanitize_text_counted(t.trim(), red_sec, hide_home, &mut redaction_hits),
+                500,
+            )
+        })
         .unwrap_or_else(|| objective.clone());
 
     let mut files_map: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
@@ -1281,7 +1395,7 @@ fn build_handoff_packet(
 
     for st in &tail_steps {
         for ft in &st.file_touches {
-            let p = sanitize_text(ft.path.trim(), red_sec, hide_home);
+            let p = sanitize_text_counted(ft.path.trim(), red_sec, hide_home, &mut redaction_hits);
             if !p.is_empty() {
                 let entry = files_map.entry(p).or_insert_with(|| (BTreeSet::new(), 0));
                 if !ft.op.trim().is_empty() {
@@ -1296,11 +1410,18 @@ fn build_handoff_packet(
                 let preview = tc
                     .arg_preview
                     .as_deref()
-                    .map(|p| sanitize_text(&p.replace('\n', " "), red_sec, hide_home))
+                    .map(|p| {
+                        sanitize_text_counted(
+                            &p.replace('\n', " "),
+                            red_sec,
+                            hide_home,
+                            &mut redaction_hits,
+                        )
+                    })
                     .unwrap_or_default();
                 failed_notes.push(HandoffFailureNote {
                     seq: st.seq,
-                    tool: sanitize_text(&tc.raw_tool, red_sec, hide_home),
+                    tool: sanitize_text_counted(&tc.raw_tool, red_sec, hide_home, &mut redaction_hits),
                     summary: truncate_chars_with_ellipsis(preview.trim(), 220),
                 });
             }
@@ -1322,7 +1443,12 @@ fn build_handoff_packet(
         && let Some(ref note) = a.note
         && !note.trim().is_empty()
     {
-        decisions.push(sanitize_text(note.trim(), red_sec, hide_home));
+        decisions.push(sanitize_text_counted(
+            note.trim(),
+            red_sec,
+            hide_home,
+            &mut redaction_hits,
+        ));
     }
     for b in store
         .bookmarks
@@ -1333,14 +1459,20 @@ fn build_handoff_packet(
             Some(seq) => format!("seq={seq}: {}", b.note.trim()),
             None => b.note.trim().to_string(),
         };
-        let sanitized = sanitize_text(&label, red_sec, hide_home);
+        let sanitized = sanitize_text_counted(&label, red_sec, hide_home, &mut redaction_hits);
         if !sanitized.trim().is_empty() {
             decisions.push(sanitized);
         }
     }
 
-    let verified_lessons =
-        load_verified_lessons_from_out_dir(out_dir, raw_proj, red_sec, hide_home);
+    let verified_lessons = load_verified_lessons_from_out_dir(
+        out_dir,
+        raw_proj,
+        red_sec,
+        hide_home,
+        authorized_roots,
+        &mut redaction_hits,
+    );
 
     let mut chat_turns: Vec<HandoffTurn> = tail_steps
         .iter()
@@ -1354,7 +1486,12 @@ fn build_handoff_packet(
             role: st.role.clone(),
             ts: st.ts.clone(),
             text: truncate_chars_with_ellipsis(
-                &sanitize_text(st.text.as_deref().unwrap_or_default().trim(), red_sec, hide_home),
+                &sanitize_text_counted(
+                    st.text.as_deref().unwrap_or_default().trim(),
+                    red_sec,
+                    hide_home,
+                    &mut redaction_hits,
+                ),
                 800,
             ),
         })
@@ -1369,7 +1506,7 @@ fn build_handoff_packet(
         .map(|a| {
             a.tags
                 .iter()
-                .map(|t| sanitize_text(t, red_sec, hide_home))
+                .map(|t| sanitize_text_counted(t, red_sec, hide_home, &mut redaction_hits))
                 .collect()
         })
         .unwrap_or_default();
@@ -1465,7 +1602,56 @@ fn build_handoff_packet(
         }
     }
 
-    (packet, md, included, tool_notes)
+    (packet, md, included, tool_notes, redaction_hits)
+}
+
+/// Build an in-memory, strictly read-only cross-agent handoff packet or transcript without writing files.
+pub fn build_session_handoff(
+    db_path: &Path,
+    out_dir: &Path,
+    session_id: &str,
+    opts: &TransferOptions,
+    authorized_roots: Option<&[PathBuf]>,
+) -> anyhow::Result<SessionHandoffOutput> {
+    let con = open_db_readonly(db_path)?;
+    let meta = resolve_session_meta(&con, db_path, session_id)?;
+    let store = load_annotations(out_dir)?;
+    let ann = store.sessions.get(&meta.session_id);
+    let steps = load_session_steps_and_details(&con, db_path, &meta.session_id, None, None)?;
+
+    let (markdown, included, tool_notes, packet_opt, redaction_hits) =
+        if opts.mode == TransferMode::Packet {
+            let (pkt, md, inc, tn, hits) = build_handoff_packet(
+                &meta,
+                &steps,
+                &store,
+                out_dir,
+                opts,
+                authorized_roots,
+            );
+            (md, inc, tn, Some(pkt), hits)
+        } else {
+            let (md, inc, tn, hits) = render_transfer_markdown(&meta, &steps, ann, opts);
+            (md, inc, tn, None, hits)
+        };
+
+    let target_cwd = ann
+        .and_then(|a| a.manual_project.clone())
+        .or(meta.workspace_original.clone())
+        .or(meta.project.clone());
+
+    Ok(SessionHandoffOutput {
+        source_session_id: meta.session_id,
+        source_agent: meta.agent,
+        target_agent: opts.target_agent.clone(),
+        mode: opts.mode,
+        steps_included: included,
+        tool_notes_included: tool_notes,
+        target_cwd,
+        markdown,
+        handoff_packet: packet_opt,
+        redaction_hits,
+    })
 }
 
 /// Prepare (and optionally launch) an experimental cross-agent handoff transcript.
@@ -1475,22 +1661,10 @@ pub fn transfer_session(
     session_id: &str,
     opts: &TransferOptions,
 ) -> anyhow::Result<TransferResult> {
-    let con = open_db_readonly(db_path)?;
-    let meta = resolve_session_meta(&con, db_path, session_id)?;
-    let store = load_annotations(out_dir)?;
-    let ann = store.sessions.get(&meta.session_id);
-    let steps = load_session_steps_and_details(&con, db_path, &meta.session_id, None, None)?;
-
-    let (markdown, included, tool_notes, packet_opt) = if opts.mode == TransferMode::Packet {
-        let (pkt, md, inc, tn) = build_handoff_packet(&meta, &steps, &store, out_dir, opts);
-        (md, inc, tn, Some(pkt))
-    } else {
-        let (md, inc, tn) = render_transfer_markdown(&meta, &steps, ann, opts);
-        (md, inc, tn, None)
-    };
+    let handoff = build_session_handoff(db_path, out_dir, session_id, opts, None)?;
 
     let dest = opts.output_path.clone().unwrap_or_else(|| {
-        let safe_sid = sanitize_filename_component(&meta.session_id);
+        let safe_sid = sanitize_filename_component(&handoff.source_session_id);
         let safe_tgt = sanitize_filename_component(&opts.target_agent);
         out_dir
             .join("transfers")
@@ -1501,7 +1675,7 @@ pub fn transfer_session(
     } else {
         std::env::current_dir()?.join(dest)
     };
-    if let Some(ref pkt) = packet_opt
+    if let Some(ref pkt) = handoff.handoff_packet
         && dest
             .extension()
             .and_then(|e| e.to_str())
@@ -1509,11 +1683,11 @@ pub fn transfer_session(
     {
         atomic_write_bytes(&dest, serde_json::to_string_pretty(pkt)?.as_bytes())?;
     } else {
-        atomic_write_bytes(&dest, markdown.as_bytes())?;
+        atomic_write_bytes(&dest, handoff.markdown.as_bytes())?;
     }
     let canonical_dest = std::fs::canonicalize(&dest).unwrap_or(dest);
 
-    let packet_path = if let Some(ref pkt) = packet_opt {
+    let packet_path = if let Some(ref pkt) = handoff.handoff_packet {
         if canonical_dest
             .extension()
             .and_then(|e| e.to_str())
@@ -1530,11 +1704,6 @@ pub fn transfer_session(
         None
     };
 
-    let target_cwd = ann
-        .and_then(|a| a.manual_project.clone())
-        .or(meta.workspace_original.clone())
-        .or(meta.project.clone());
-
     let (launch_program, launch_args) =
         match target_launch_command(&opts.target_agent, &canonical_dest) {
             Some((p, a)) => (Some(p), a),
@@ -1546,12 +1715,12 @@ pub fn transfer_session(
     } else if let Some(ref prog) = launch_program {
         let mut cmd = Command::new(prog);
         cmd.args(&launch_args);
-        if let Some(ref dir) = target_cwd {
+        if let Some(ref dir) = handoff.target_cwd {
             let p = Path::new(dir);
             if !p.is_dir() {
                 bail!(
                     "cannot transfer '{}' because target directory '{}' is unavailable",
-                    meta.session_id,
+                    handoff.source_session_id,
                     dir
                 );
             }
@@ -1569,21 +1738,21 @@ pub fn transfer_session(
     };
 
     Ok(TransferResult {
-        source_session_id: meta.session_id,
-        source_agent: meta.agent,
-        target_agent: opts.target_agent.clone(),
-        mode: opts.mode,
+        source_session_id: handoff.source_session_id,
+        source_agent: handoff.source_agent,
+        target_agent: handoff.target_agent,
+        mode: handoff.mode,
         dry_run: opts.dry_run,
         experimental: true,
-        steps_included: included,
-        tool_notes_included: tool_notes,
+        steps_included: handoff.steps_included,
+        tool_notes_included: handoff.tool_notes_included,
         transcript_path: canonical_dest.display().to_string(),
-        target_cwd,
+        target_cwd: handoff.target_cwd,
         launch_program,
         launch_args,
         executed_exit_code,
         packet_path,
-        handoff_packet: packet_opt,
+        handoff_packet: handoff.handoff_packet,
     })
 }
 

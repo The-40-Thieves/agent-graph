@@ -1,15 +1,27 @@
 //! Transport-agnostic MCP service surface with repo-root isolation, advisory trust tiers,
 //! token budgets, field projection, structured errors, redaction metadata, and compaction slices.
 
+use crate::adapters::ALL_AGENTS;
+use crate::discovery::{HostEnv, discover_all_vendors};
+use crate::git_anchor::run_git;
+use crate::git_hooks::{
+    NoteSignatureStatus, VerifyPrOptions, blame_file, verify_pr_range,
+};
 use crate::host::{
     AnalyticsFilter, CallerIdentity, FileHistoryQuery, HostContext, PackRequest, RegisteredRoot,
     SessionFilter, SessionSummaryRecord, StepRecord, path_within_root,
 };
+use crate::inventory::{
+    LessonLifecycleState, LessonSourceKind, LessonsMineConfig, PlurCandidate, TaskBriefOptions,
+    apply_lesson_lifecycle, build_budgeted_task_brief, load_lesson_states, mine_lessons,
+    render_budgeted_brief_markdown, set_lesson_state,
+};
 use crate::manifest::load_manifest;
-use crate::paths::path_key;
+use crate::paths::{normalize_path, path_key};
 use crate::search::{
     RelatedSessionsQuery, SearchHit, SearchQuery, compute_aggregations,
 };
+use crate::session_ops::{TransferMode, TransferOptions, build_session_handoff};
 use crate::store::current_fingerprint;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -235,7 +247,7 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 11] = [
+const COLLECTION_KEYS: [&str; 15] = [
     "projects",
     "sessions",
     "steps",
@@ -247,9 +259,13 @@ const COLLECTION_KEYS: [&str; 11] = [
     "top_tools",
     "roots",
     "tools",
+    "candidates",
+    "lines",
+    "commits",
+    "vendors",
 ];
 
-const SHRINKABLE_STRING_KEYS: [&str; 7] = [
+const SHRINKABLE_STRING_KEYS: [&str; 12] = [
     "markdown",
     "text",
     "content",
@@ -257,6 +273,11 @@ const SHRINKABLE_STRING_KEYS: [&str; 7] = [
     "summary",
     "path",
     "description",
+    "prompt_markdown",
+    "lesson",
+    "prompt_preview",
+    "objective",
+    "current_state",
 ];
 
 /// Keep only requested keys inside collection items (or top-level object when no collection exists).
@@ -490,7 +511,7 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
 }
 
 // ---------------------------------------------------------------------------
-// Request DTOs for the 10 MCP Tools
+// Request DTOs for the 16 MCP Tools
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -680,6 +701,118 @@ pub struct GetMemoryRequest {
     pub include_rules: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BriefRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub include_deprecated: bool,
+    #[serde(default)]
+    pub include_live_git_context: Option<bool>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LessonsRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub include_deprecated: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlameRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub start_line: Option<u32>,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    #[serde(default)]
+    pub pubkeys: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_signed: bool,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifyPrRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub pubkeys: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_signed_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandoffRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub session_id: String,
+    #[serde(default)]
+    pub target_agent: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub redact_home_paths: Option<bool>,
+    #[serde(default)]
+    pub include_markdown: Option<bool>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoverRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_missing: bool,
     #[serde(default)]
     pub budget: BudgetOptions,
 }
@@ -887,7 +1020,7 @@ impl McpService {
         let Some(ref proj) = sess.project else {
             return Ok(false);
         };
-        if Self::path_matching_root(roots, proj).is_none() {
+        if Self::path_matching_root_canon(roots, proj).is_none() {
             return Ok(false);
         }
         for p in self.ctx.store.session_paths(&sess.session_id)? {
@@ -895,7 +1028,7 @@ impl McpService {
             if trimmed.is_empty() {
                 continue;
             }
-            if Self::path_matching_root(roots, trimmed).is_none() {
+            if Self::path_matching_root_canon(roots, trimmed).is_none() {
                 return Ok(false);
             }
         }
@@ -906,6 +1039,163 @@ impl McpService {
         let out = self.ctx.redactor.redact_text(raw);
         *total_hits += out.total_hits;
         out.text
+    }
+
+    fn redact_str_or_pre(&self, raw: &str, total_hits: &mut usize) -> String {
+        let pre = raw.matches("[REDACTED:").count();
+        let cleaned = self.redact_str(raw, total_hits);
+        *total_hits += pre;
+        cleaned
+    }
+
+    fn caller_can_write(caller: &CallerIdentity) -> bool {
+        caller
+            .scopes
+            .iter()
+            .any(|s| matches!(s.as_str(), "*" | "write" | "admin" | "lessons:write"))
+    }
+
+    fn caller_can_discover(caller: &CallerIdentity) -> bool {
+        caller.auth_kind == "local"
+            || caller
+                .scopes
+                .iter()
+                .any(|s| matches!(s.as_str(), "*" | "admin" | "host:discover"))
+    }
+
+    fn require_out_dir(&self) -> Result<&Path, StructuredError> {
+        self.out_dir.as_deref().ok_or_else(|| {
+            StructuredError::new(
+                "store_unavailable",
+                "agent-graph output directory is not configured for this MCP host",
+                Some("Configure out_dir when launching agent-graph-mcp."),
+                false,
+            )
+        })
+    }
+
+    fn resolve_single_root(
+        &self,
+        caller: &CallerIdentity,
+        requested_root_id: Option<&str>,
+    ) -> Result<RegisteredRoot, StructuredError> {
+        let roots = self.resolve_allowed_roots(caller, requested_root_id)?;
+        if roots.len() == 1 {
+            return Ok(roots.into_iter().next().expect("checked len == 1"));
+        }
+        Err(StructuredError::new(
+            "invalid_argument",
+            format!(
+                "multiple authorized roots available ({}); specify root_id explicitly",
+                roots
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("Pass root_id from graph_status."),
+            false,
+        ))
+    }
+
+    fn strip_verbatim(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            p.to_path_buf()
+        }
+    }
+
+    fn path_matching_root_canon<'a>(
+        roots: &'a [RegisteredRoot],
+        candidate: &str,
+    ) -> Option<&'a RegisteredRoot> {
+        let cand_raw = Path::new(candidate);
+        let cand_canon = std::fs::canonicalize(cand_raw)
+            .ok()
+            .map(|p| Self::strip_verbatim(&p));
+        for r in roots {
+            let root_raw = Path::new(&r.path);
+            let root_canon = std::fs::canonicalize(root_raw)
+                .ok()
+                .map(|p| Self::strip_verbatim(&p));
+            if path_within_root(root_raw, cand_raw).is_some() {
+                return Some(r);
+            }
+            if let Some(ref rc) = root_canon {
+                if path_within_root(rc, cand_raw).is_some() {
+                    return Some(r);
+                }
+                if let Some(ref cc) = cand_canon
+                    && path_within_root(rc, cc).is_some()
+                {
+                    return Some(r);
+                }
+            }
+            if let Some(ref cc) = cand_canon
+                && path_within_root(root_raw, cc).is_some()
+            {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    fn is_safe_git_ref(raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > 256 || s.starts_with('-') {
+            return false;
+        }
+        if s.contains("..") || s.contains("@{") || s.contains('\0') {
+            return false;
+        }
+        !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+
+    fn root_contains_git_toplevel(root: &RegisteredRoot) -> Result<Option<PathBuf>, StructuredError> {
+        let top_raw = match run_git(Path::new(&root.path), &["rev-parse", "--show-toplevel"]) {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let top = PathBuf::from(top_raw.trim());
+        let top_canon = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        let top_stripped = Self::strip_verbatim(&top_canon);
+        let top_str = top_stripped.to_string_lossy();
+        if Self::path_matching_root_canon(std::slice::from_ref(root), &top_str).is_some() {
+            Ok(Some(top))
+        } else {
+            Err(StructuredError::new(
+                "forbidden",
+                format!(
+                    "registered root '{}' is a subdirectory of an enclosing git repository; git-wide inspection is not authorized",
+                    root.id
+                ),
+                Some("Register the git repository root directory to authorize repository-wide git operations."),
+                false,
+            ))
+        }
+    }
+
+    fn redact_json_strings_in_place(&self, val: &mut Value, total_hits: &mut usize) {
+        match val {
+            Value::String(s) => {
+                *s = self.redact_str(s, total_hits);
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    self.redact_json_strings_in_place(item, total_hits);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    self.redact_json_strings_in_place(v, total_hits);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -953,7 +1243,13 @@ impl McpService {
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
                 {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
                 {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots with by_source & source_id filtering."},
-                {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."}
+                {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."},
+                {"name": "brief", "description": "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root."},
+                {"name": "lessons", "description": "Mine and list redacted experiential lessons inside authorized roots, or update lesson lifecycle state (verify/deprecate/candidate) with write scope."},
+                {"name": "blame", "description": "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root."},
+                {"name": "verify_pr", "description": "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root."},
+                {"name": "handoff", "description": "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session."},
+                {"name": "discover", "description": "Auto-detect installed vendor agent session directories and file counts on the host (requires local caller or host:discover/admin scope)."}
             ]
         });
         self.finish_ok("describe_surface", &caller, None, 0, data, &req.budget)
@@ -3052,5 +3348,1292 @@ impl McpService {
             &req.budget,
         );
         Self::merge_extra_truncation(resp, extra_truncated)
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. brief
+    // -----------------------------------------------------------------------
+
+    pub fn brief(&self, req: &BriefRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("brief", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let out_dir = match self.require_out_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                return self.finish_err("brief", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        let (root, resolved_file) = if let Some(ref raw_file) = req.file {
+            let resolved = match self
+                .ctx
+                .roots
+                .resolve_path(&caller, raw_file, req.root_id.as_deref())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let kind = if msg.contains("unknown registered root") {
+                        "root_not_found"
+                    } else if msg.contains("empty") {
+                        "invalid_argument"
+                    } else {
+                        "forbidden"
+                    };
+                    return self.finish_err(
+                        "brief",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        StructuredError::new(
+                            kind,
+                            msg,
+                            Some("Supply a file path inside an authorized registered root."),
+                            false,
+                        ),
+                        &req.budget,
+                    );
+                }
+            };
+            let roots = match self.resolve_allowed_roots(&caller, Some(&resolved.root_id)) {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.finish_err(
+                        "brief",
+                        &caller.subject,
+                        Some(resolved.root_id),
+                        e,
+                        &req.budget,
+                    );
+                }
+            };
+            let root = roots.into_iter().next().expect("resolved root exists");
+            (root, Some(PathBuf::from(resolved.canonical_path)))
+        } else {
+            let root = match self.resolve_single_root(&caller, req.root_id.as_deref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.finish_err(
+                        "brief",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        e,
+                        &req.budget,
+                    );
+                }
+            };
+            (root, None)
+        };
+
+        let brief_budget = req.budget.effective_max_tokens();
+        let git_root_authorized = matches!(Self::root_contains_git_toplevel(&root), Ok(Some(_)));
+        let mut built = match build_budgeted_task_brief(
+            out_dir,
+            &TaskBriefOptions {
+                repo: Some(PathBuf::from(&root.path)),
+                file: resolved_file,
+                task: req.task.clone(),
+                budget_tokens: brief_budget,
+                include_deprecated: req.include_deprecated,
+                include_live_git_context: req.include_live_git_context.unwrap_or(true)
+                    && git_root_authorized,
+            },
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err("brief", &caller.subject, Some(root.id), se, &req.budget);
+            }
+        };
+
+        let allowed_slice = [root.clone()];
+        let db_available = self.ctx.store.list_projects(None, 1).is_ok();
+        built
+            .report
+            .instruction_files
+            .retain(|m| Self::path_matching_root_canon(&allowed_slice, &m.path).is_some());
+        built
+            .report
+            .agent_memories
+            .retain(|m| Self::path_matching_root_canon(&allowed_slice, &m.path).is_some());
+        built.report.recent_sessions.retain(|s| {
+            if !db_available {
+                return false;
+            }
+            self.ctx
+                .store
+                .get_session(&s.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|sess| self.session_allowed(&allowed_slice, &sess).unwrap_or(false))
+        });
+        built.report.relevant_lessons.retain(|c| {
+            if !git_root_authorized && c.source_kind == LessonSourceKind::GitCommit {
+                return false;
+            }
+            let project_ok = c
+                .project
+                .as_deref()
+                .is_some_and(|p| Self::path_matching_root_canon(&allowed_slice, p).is_some());
+            if !project_ok {
+                return false;
+            }
+            if let Some(ref sid) = c.session_id {
+                return db_available
+                    && self
+                        .ctx
+                        .store
+                        .get_session(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|sess| {
+                            self.session_allowed(&allowed_slice, &sess).unwrap_or(false)
+                        });
+            }
+            true
+        });
+
+        let mut redaction_hits = 0usize;
+        if let Some(ref mut task) = built.report.task {
+            *task = self.redact_str(task, &mut redaction_hits);
+        }
+        if let Some(ref mut proj) = built.report.project {
+            *proj = self.redact_str(proj, &mut redaction_hits);
+        }
+        if let Some(ref mut f) = built.report.file {
+            *f = self.redact_str(f, &mut redaction_hits);
+        }
+        for m in built
+            .report
+            .instruction_files
+            .iter_mut()
+            .chain(built.report.agent_memories.iter_mut())
+        {
+            m.path = self.redact_str(&m.path, &mut redaction_hits);
+            m.preview = self.redact_str_or_pre(&m.preview, &mut redaction_hits);
+            if let Some(ref mut proj) = m.project {
+                *proj = self.redact_str(proj, &mut redaction_hits);
+            }
+        }
+        for s in &mut built.report.recent_sessions {
+            if let Some(ref mut t) = s.title {
+                *t = self.redact_str_or_pre(t, &mut redaction_hits);
+            }
+        }
+        for l in &mut built.report.relevant_lessons {
+            l.title = self.redact_str_or_pre(&l.title, &mut redaction_hits);
+            l.lesson = self.redact_str_or_pre(&l.lesson, &mut redaction_hits);
+            if let Some(ref mut note) = l.state_note {
+                *note = self.redact_str_or_pre(note, &mut redaction_hits);
+            }
+            if let Some(ref mut proj) = l.project {
+                *proj = self.redact_str(proj, &mut redaction_hits);
+            }
+        }
+        for c in &mut built.recent_commits {
+            *c = self.redact_str(c, &mut redaction_hits);
+        }
+        for hf in &mut built.hot_files {
+            *hf = self.redact_str(hf, &mut redaction_hits);
+        }
+        if let Some(ref mut br) = built.git_branch {
+            *br = self.redact_str(br, &mut redaction_hits);
+        }
+
+        let (rendered_md, _est_md_tokens, md_truncated) = render_budgeted_brief_markdown(
+            &built.report,
+            built.git_branch.as_deref(),
+            &built.recent_commits,
+            &built.hot_files,
+            brief_budget,
+        );
+        let red_md = self.redact_str(&rendered_md, &mut redaction_hits);
+
+        let data = json!({
+            "root_id": root.id,
+            "generated_at": built.report.generated_at,
+            "project": built.report.project,
+            "file": built.report.file,
+            "task": built.report.task,
+            "git_branch": built.git_branch,
+            "recent_commits": built.recent_commits,
+            "hot_files": built.hot_files,
+            "instruction_files": built.report.instruction_files,
+            "agent_memories": built.report.agent_memories,
+            "recent_sessions": built.report.recent_sessions,
+            "relevant_lessons": built.report.relevant_lessons,
+            "brief_truncated": md_truncated,
+            "prompt_markdown": red_md,
+        });
+
+        let mut extra_truncated = BTreeSet::new();
+        if md_truncated {
+            extra_truncated.insert("prompt_markdown".to_string());
+        }
+        let resp = self.finish_ok(
+            "brief",
+            &caller,
+            Some(root.id),
+            redaction_hits,
+            data,
+            &req.budget,
+        );
+        Self::merge_extra_truncation(resp, extra_truncated)
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. lessons
+    // -----------------------------------------------------------------------
+
+    fn collect_authorized_lessons(
+        &self,
+        out_dir: &Path,
+        roots: &[RegisteredRoot],
+        include_deprecated: bool,
+        limit: usize,
+    ) -> anyhow::Result<Vec<PlurCandidate>> {
+        let db_path = out_dir.join("agentgraph.duckdb");
+        let db_available = self.ctx.store.list_projects(None, 1).is_ok();
+        let mut dedup: std::collections::BTreeMap<String, PlurCandidate> =
+            std::collections::BTreeMap::new();
+
+        for root in roots {
+            let root_norm = normalize_path(Some(&root.path)).unwrap_or_else(|| root.path.clone());
+            let git_root_authorized = matches!(Self::root_contains_git_toplevel(root), Ok(Some(_)));
+            let repos = if git_root_authorized {
+                vec![PathBuf::from(&root.path)]
+            } else {
+                Vec::new()
+            };
+            let cfg = LessonsMineConfig {
+                repos,
+                tickets_json: None,
+                limit,
+                project_filter: Some(root_norm.clone()),
+            };
+            let mined = mine_lessons(&db_path, &cfg)?;
+            let with_state = apply_lesson_lifecycle(
+                out_dir,
+                mined.candidates,
+                Some(&root_norm),
+                include_deprecated,
+            )?;
+            for cand in with_state {
+                let project_ok = cand
+                    .project
+                    .as_deref()
+                    .is_some_and(|p| Self::path_matching_root_canon(roots, p).is_some());
+                if !project_ok {
+                    continue;
+                }
+                if let Some(ref sid) = cand.session_id {
+                    let sess_ok = db_available
+                        && self
+                            .ctx
+                            .store
+                            .get_session(sid)?
+                            .is_some_and(|sess| self.session_allowed(roots, &sess).unwrap_or(false));
+                    if !sess_ok {
+                        continue;
+                    }
+                }
+                dedup.entry(cand.candidate_id.clone()).or_insert(cand);
+            }
+        }
+
+        let mut list: Vec<PlurCandidate> = dedup.into_values().collect();
+        list.sort_by(|a, b| {
+            let rank = |s: LessonLifecycleState| match s {
+                LessonLifecycleState::Verified => 0u8,
+                LessonLifecycleState::Candidate => 1u8,
+                LessonLifecycleState::Deprecated => 2u8,
+            };
+            rank(a.lifecycle_state)
+                .cmp(&rank(b.lifecycle_state))
+                .then_with(|| b.ts.cmp(&a.ts))
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+        });
+        Ok(list)
+    }
+
+    pub fn lessons(&self, req: &LessonsRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("lessons", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let out_dir = match self.require_out_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                return self.finish_err("lessons", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err("lessons", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        let action = req
+            .action
+            .as_deref()
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "verify" | "deprecate" | "candidate" => {
+                if !Self::caller_can_write(&caller) {
+                    return self.finish_err(
+                        "lessons",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        StructuredError::new(
+                            "forbidden",
+                            format!(
+                                "caller '{}' lacks write scope for lesson lifecycle updates",
+                                caller.subject
+                            ),
+                            Some("Grant 'write', 'lessons:write', 'admin', or '*' scope."),
+                            false,
+                        ),
+                        &req.budget,
+                    );
+                }
+
+                let cid = req.candidate_id.as_deref().map(str::trim).unwrap_or("");
+                if cid.is_empty() {
+                    return self.finish_err(
+                        "lessons",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        StructuredError::new(
+                            "invalid_argument",
+                            "candidate_id must not be empty for lifecycle update",
+                            Some("Pass a non-empty candidate_id returned by lessons(action=\"list\")."),
+                            false,
+                        ),
+                        &req.budget,
+                    );
+                }
+
+                let target_state = if action == "verify" {
+                    LessonLifecycleState::Verified
+                } else if action == "deprecate" {
+                    LessonLifecycleState::Deprecated
+                } else {
+                    LessonLifecycleState::Candidate
+                };
+
+                let store = match load_lesson_states(out_dir) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return self.finish_err(
+                            "lessons",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            StructuredError::new(
+                                "internal",
+                                format!("failed loading lesson lifecycle state: {e}"),
+                                None,
+                                true,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                };
+
+                let mined = match self.collect_authorized_lessons(out_dir, &roots, true, 200) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "lessons",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
+                    }
+                };
+                let matched_candidate = mined.into_iter().find(|c| c.candidate_id == cid);
+
+                let mut redaction_hits = 0usize;
+                let red_note = req
+                    .note
+                    .as_deref()
+                    .map(|n| self.redact_str(n.trim(), &mut redaction_hits))
+                    .filter(|n| !n.is_empty());
+
+                let mut resolved_root_id = req.root_id.clone();
+                let mut snapshot = matched_candidate;
+
+                if let Some(existing) = store.states.get(cid) {
+                    let matched_root = existing
+                        .project
+                        .as_deref()
+                        .and_then(|p| Self::path_matching_root_canon(&roots, p));
+                    let Some(mr) = matched_root else {
+                        return self.finish_err(
+                            "lessons",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            StructuredError::new(
+                                "forbidden",
+                                format!(
+                                    "caller '{}' is not authorized to modify lesson '{}'",
+                                    caller.subject, cid
+                                ),
+                                Some("Select a lesson belonging to an authorized registered root."),
+                                false,
+                            ),
+                            &req.budget,
+                        );
+                    };
+                    if resolved_root_id.is_none() {
+                        resolved_root_id = Some(mr.id.clone());
+                    }
+                } else if let Some(ref snap) = snapshot {
+                    if resolved_root_id.is_none()
+                        && let Some(ref proj) = snap.project
+                        && let Some(mr) = Self::path_matching_root_canon(&roots, proj)
+                    {
+                        resolved_root_id = Some(mr.id.clone());
+                    }
+                } else {
+                    let anchor_root = match self.resolve_single_root(&caller, req.root_id.as_deref()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return self.finish_err(
+                                "lessons",
+                                &caller.subject,
+                                req.root_id.clone(),
+                                e,
+                                &req.budget,
+                            );
+                        }
+                    };
+                    resolved_root_id = Some(anchor_root.id.clone());
+                    let anchor_proj = normalize_path(Some(&anchor_root.path))
+                        .unwrap_or_else(|| anchor_root.path.clone());
+                    snapshot = Some(PlurCandidate {
+                        candidate_id: cid.to_string(),
+                        plane: "experiential".to_string(),
+                        status: target_state.as_str().to_string(),
+                        source_kind: LessonSourceKind::SessionRecovery,
+                        title: format!("Lesson {cid}"),
+                        lesson: red_note
+                            .clone()
+                            .unwrap_or_else(|| format!("Lifecycle state recorded for {cid}")),
+                        project: Some(anchor_proj),
+                        agent: None,
+                        session_id: None,
+                        commit_sha: None,
+                        ticket_id: None,
+                        files: Vec::new(),
+                        ts: None,
+                        lifecycle_state: target_state,
+                        state_note: red_note.clone(),
+                        state_updated_at: None,
+                    });
+                }
+
+                let mut rec = match set_lesson_state(
+                    out_dir,
+                    cid,
+                    target_state,
+                    red_note.as_deref(),
+                    Some(&caller.subject),
+                    snapshot.as_ref(),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return self.finish_err(
+                            "lessons",
+                            &caller.subject,
+                            resolved_root_id,
+                            StructuredError::new(
+                                "internal",
+                                format!("failed updating lesson state: {e}"),
+                                None,
+                                true,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                };
+                if let Some(ref mut title) = rec.title {
+                    *title = self.redact_str_or_pre(title, &mut redaction_hits);
+                }
+                if let Some(ref mut lesson) = rec.lesson {
+                    *lesson = self.redact_str_or_pre(lesson, &mut redaction_hits);
+                }
+                if let Some(ref mut note) = rec.note {
+                    *note = self.redact_str(note, &mut redaction_hits);
+                }
+
+                self.finish_ok(
+                    "lessons",
+                    &caller,
+                    resolved_root_id,
+                    redaction_hits,
+                    json!({
+                        "action": action,
+                        "updated": rec,
+                    }),
+                    &req.budget,
+                )
+            }
+            "list" => {
+                let state_filter = match req.state.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => match LessonLifecycleState::parse(raw) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            return self.finish_err(
+                                "lessons",
+                                &caller.subject,
+                                req.root_id.clone(),
+                                StructuredError::new(
+                                    "invalid_argument",
+                                    e.to_string(),
+                                    Some("Expected state: candidate, verified, or deprecated."),
+                                    false,
+                                ),
+                                &req.budget,
+                            );
+                        }
+                    },
+                    _ => None,
+                };
+                let limit = req.limit.unwrap_or(50).clamp(1, 200);
+                let include_deprecated = req.include_deprecated
+                    || state_filter == Some(LessonLifecycleState::Deprecated);
+
+                let mut list = match self.collect_authorized_lessons(
+                    out_dir,
+                    &roots,
+                    include_deprecated,
+                    limit,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let se = self.map_store_error(e);
+                        return self.finish_err(
+                            "lessons",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
+                    }
+                };
+
+                if let Some(st) = state_filter {
+                    list.retain(|c| c.lifecycle_state == st);
+                }
+                list.truncate(limit);
+
+                let mut redaction_hits = 0usize;
+                for c in &mut list {
+                    c.title = self.redact_str_or_pre(&c.title, &mut redaction_hits);
+                    c.lesson = self.redact_str_or_pre(&c.lesson, &mut redaction_hits);
+                    if let Some(ref mut note) = c.state_note {
+                        *note = self.redact_str_or_pre(note, &mut redaction_hits);
+                    }
+                    if let Some(ref mut proj) = c.project {
+                        *proj = self.redact_str(proj, &mut redaction_hits);
+                    }
+                }
+
+                let data = json!({
+                    "action": "list",
+                    "include_deprecated": include_deprecated,
+                    "count": list.len(),
+                    "candidates": list,
+                });
+                self.finish_ok(
+                    "lessons",
+                    &caller,
+                    req.root_id.clone(),
+                    redaction_hits,
+                    data,
+                    &req.budget,
+                )
+            }
+            other => self.finish_err(
+                "lessons",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    format!("unsupported lessons action '{other}'"),
+                    Some("Expected action: 'list', 'verify', 'deprecate', or 'candidate'."),
+                    false,
+                ),
+                &req.budget,
+            ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 13. blame
+    // -----------------------------------------------------------------------
+
+    pub fn blame(&self, req: &BlameRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("blame", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        if let Some(0) = req.start_line {
+            return self.finish_err(
+                "blame",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "start_line must be >= 1",
+                    Some("Line numbers are 1-based."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+        if let Some(0) = req.end_line {
+            return self.finish_err(
+                "blame",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "end_line must be >= 1",
+                    Some("Line numbers are 1-based."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+        if let (Some(s), Some(e)) = (req.start_line, req.end_line)
+            && s > e
+        {
+            return self.finish_err(
+                "blame",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    format!("invalid line range {s}..{e} (start_line > end_line)"),
+                    Some("Provide start_line <= end_line."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let resolved = match self
+            .ctx
+            .roots
+            .resolve_path(&caller, &req.path, req.root_id.as_deref())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let kind = if msg.contains("unknown registered root") {
+                    "root_not_found"
+                } else if msg.contains("empty") {
+                    "invalid_argument"
+                } else {
+                    "forbidden"
+                };
+                return self.finish_err(
+                    "blame",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        kind,
+                        msg,
+                        Some("Supply a file path inside an authorized registered root."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let roots = match self.resolve_allowed_roots(&caller, Some(&resolved.root_id)) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err(
+                    "blame",
+                    &caller.subject,
+                    Some(resolved.root_id),
+                    e,
+                    &req.budget,
+                );
+            }
+        };
+        let root = roots.into_iter().next().expect("resolved root exists");
+
+        let top_raw = match run_git(Path::new(&root.path), &["rev-parse", "--show-toplevel"]) {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => {
+                return self.finish_err(
+                    "blame",
+                    &caller.subject,
+                    Some(root.id.clone()),
+                    StructuredError::new(
+                        "invalid_argument",
+                        format!("registered root '{}' is not inside a git repository", root.id),
+                        Some("Use blame on a root backed by a git working tree."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+        let top = PathBuf::from(top_raw.trim());
+        let canon_top = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        let stripped_top = Self::strip_verbatim(&canon_top);
+        let git_rel_path = path_within_root(&stripped_top, Path::new(&resolved.canonical_path))
+            .unwrap_or_else(|| resolved.relative_path.clone());
+        if git_rel_path.is_empty() || git_rel_path == "." {
+            return self.finish_err(
+                "blame",
+                &caller.subject,
+                Some(root.id),
+                StructuredError::new(
+                    "invalid_argument",
+                    "path must reference a tracked file, not the repository root",
+                    Some("Pass a file path relative to the authorized root."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let db_path = self.out_dir.as_deref().map(|d| d.join("agentgraph.duckdb"));
+        let pubkeys = req.pubkeys.clone().unwrap_or_default();
+        let mut report = match blame_file(
+            &top,
+            &git_rel_path,
+            req.start_line,
+            req.end_line,
+            db_path.as_deref(),
+            &pubkeys,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let kind = if msg.contains("not inside a git repository") {
+                    "invalid_argument"
+                } else if msg.contains("git blame failed") {
+                    "not_found"
+                } else {
+                    "internal"
+                };
+                return self.finish_err(
+                    "blame",
+                    &caller.subject,
+                    Some(root.id),
+                    StructuredError::new(
+                        kind,
+                        msg,
+                        Some("Ensure the file is tracked by git and the line range is valid."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let allowed_slice = [root.clone()];
+        let mut session_cache = std::collections::HashMap::<String, bool>::new();
+        let mut redaction_hits = 0usize;
+        report.repo_root = self.redact_str(&report.repo_root, &mut redaction_hits);
+
+        for line in &mut report.lines {
+            if let Some(ref sid) = line.session_id {
+                let sess_ok = if let Some(&cached) = session_cache.get(sid) {
+                    cached
+                } else {
+                    let ok = self
+                        .ctx
+                        .store
+                        .get_session(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|sess| {
+                            self.session_allowed(&allowed_slice, &sess).unwrap_or(false)
+                        });
+                    session_cache.insert(sid.clone(), ok);
+                    ok
+                };
+                if !sess_ok {
+                    line.session_id = None;
+                    line.prompt_preview = None;
+                }
+            }
+            line.text = self.redact_str(&line.text, &mut redaction_hits);
+            if let Some(ref mut preview) = line.prompt_preview {
+                *preview = self.redact_str(preview, &mut redaction_hits);
+            }
+        }
+
+        let unsigned_agent_lines = report
+            .lines
+            .iter()
+            .filter(|l| l.author_kind == "agent" && l.signature_status != NoteSignatureStatus::Verified)
+            .count();
+        let passed_signed_check = !req.require_signed || unsigned_agent_lines == 0;
+
+        let data = json!({
+            "root_id": root.id,
+            "repo_root": report.repo_root,
+            "file": report.file,
+            "total_lines": report.total_lines,
+            "agent_lines": report.agent_lines,
+            "human_lines": report.human_lines,
+            "unknown_lines": report.unknown_lines,
+            "unsigned_agent_lines": unsigned_agent_lines,
+            "require_signed": req.require_signed,
+            "passed_signed_check": passed_signed_check,
+            "lines": report.lines,
+        });
+        self.finish_ok(
+            "blame",
+            &caller,
+            Some(root.id),
+            redaction_hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 14. verify_pr
+    // -----------------------------------------------------------------------
+
+    pub fn verify_pr(&self, req: &VerifyPrRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("verify_pr", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let root = match self.resolve_single_root(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err("verify_pr", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        let base = req.base.as_deref().unwrap_or("origin/main").trim();
+        let head = req.head.as_deref().unwrap_or("HEAD").trim();
+        if !Self::is_safe_git_ref(base) || !Self::is_safe_git_ref(head) {
+            return self.finish_err(
+                "verify_pr",
+                &caller.subject,
+                Some(root.id),
+                StructuredError::new(
+                    "invalid_argument",
+                    "invalid or unsafe git base/head ref",
+                    Some("Pass valid git refs without leading '-', whitespace, '..' or '@{'."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        match Self::root_contains_git_toplevel(&root) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return self.finish_err(
+                    "verify_pr",
+                    &caller.subject,
+                    Some(root.id.clone()),
+                    StructuredError::new(
+                        "invalid_argument",
+                        format!("registered root '{}' is not inside a git repository", root.id),
+                        Some("Use verify_pr on a root backed by a git repository."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            Err(e) => {
+                return self.finish_err("verify_pr", &caller.subject, Some(root.id), e, &req.budget);
+            }
+        }
+
+        let opts = VerifyPrOptions {
+            trusted_pubkeys_b64: req.pubkeys.clone().unwrap_or_default(),
+            require_signed_paths: req.require_signed_paths.clone().unwrap_or_default(),
+            strict: req.strict,
+        };
+        let mut report = match verify_pr_range(Path::new(&root.path), base, head, &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let kind = if msg.contains("invalid path glob")
+                    || msg.contains("not inside a git repository")
+                    || msg.contains("failed inspecting git range")
+                {
+                    "invalid_argument"
+                } else {
+                    "internal"
+                };
+                return self.finish_err(
+                    "verify_pr",
+                    &caller.subject,
+                    Some(root.id),
+                    StructuredError::new(
+                        kind,
+                        msg,
+                        Some("Ensure base and head refs exist inside the authorized git root."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let mut redaction_hits = 0usize;
+        report.repo_root = self.redact_str(&report.repo_root, &mut redaction_hits);
+        for v in &mut report.policy_violations {
+            *v = self.redact_str(v, &mut redaction_hits);
+        }
+        for c in &mut report.commits {
+            c.subject = self.redact_str(&c.subject, &mut redaction_hits);
+        }
+
+        let data = json!({
+            "root_id": root.id,
+            "repo_root": report.repo_root,
+            "base_ref": report.base_ref,
+            "head_ref": report.head_ref,
+            "passed": report.passed,
+            "total_commits": report.total_commits,
+            "verified_commits": report.verified_commits,
+            "unsigned_commits": report.unsigned_commits,
+            "invalid_signatures": report.invalid_signatures,
+            "untrusted_keys": report.untrusted_keys,
+            "agent_lines": report.agent_lines,
+            "human_lines": report.human_lines,
+            "ai_ratio": report.ai_ratio,
+            "policy_violations": report.policy_violations,
+            "commits": report.commits,
+        });
+        self.finish_ok(
+            "verify_pr",
+            &caller,
+            Some(root.id),
+            redaction_hits,
+            data,
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 15. handoff
+    // -----------------------------------------------------------------------
+
+    pub fn handoff(&self, req: &HandoffRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.finish_err("handoff", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let out_dir = match self.require_out_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
+        };
+
+        let sid = req.session_id.trim();
+        if sid.is_empty() {
+            return self.finish_err(
+                "handoff",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "session_id must not be empty",
+                    Some("Pass a session_id obtained from list_sessions or search."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let mode = match TransferMode::parse(req.mode.as_deref().unwrap_or("packet")) {
+            Ok(m) => m,
+            Err(msg) => {
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        "invalid_argument",
+                        msg,
+                        Some("Supported modes: 'packet', 'compact', 'strict'."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+        };
+
+        let sess = match self.ctx.store.get_session(sid) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        "not_found",
+                        format!("session '{sid}' not found"),
+                        Some("List available sessions with list_sessions."),
+                        false,
+                    ),
+                    &req.budget,
+                );
+            }
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), se, &req.budget);
+            }
+        };
+
+        let allowed = match self.session_allowed(&roots, &sess) {
+            Ok(v) => v,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), se, &req.budget);
+            }
+        };
+        if !allowed {
+            return self.finish_err(
+                "handoff",
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "forbidden",
+                    format!(
+                        "session '{}' is outside caller '{}''s authorized roots",
+                        sess.session_id, caller.subject
+                    ),
+                    Some("Only sessions whose project and file touches stay inside authorized roots may be exported."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let matched_root_id = sess
+            .project
+            .as_deref()
+            .and_then(|p| Self::path_matching_root_canon(&roots, p))
+            .map(|r| r.id.clone());
+
+        let target_agent = req
+            .target_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("generic")
+            .to_string();
+
+        let opts = TransferOptions {
+            target_agent,
+            mode,
+            dry_run: true,
+            redact_secrets: true,
+            redact_home_paths: req.redact_home_paths.unwrap_or(true),
+            output_path: None,
+            max_steps: req.max_steps.unwrap_or(200).clamp(1, 1000),
+        };
+
+        let authorized_root_paths: Vec<PathBuf> =
+            roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+        let handoff = match build_session_handoff(
+            &out_dir.join("agentgraph.duckdb"),
+            out_dir,
+            &sess.session_id,
+            &opts,
+            Some(&authorized_root_paths),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    matched_root_id,
+                    se,
+                    &req.budget,
+                );
+            }
+        };
+
+        let mut redaction_hits = handoff.redaction_hits;
+        let include_markdown = req.include_markdown.unwrap_or(true);
+        let mut pkt_val = handoff
+            .handoff_packet
+            .map(|p| serde_json::to_value(p).unwrap_or(Value::Null));
+        if let Some(ref mut v) = pkt_val {
+            self.redact_json_strings_in_place(v, &mut redaction_hits);
+        }
+
+        let mut payload = Map::new();
+        payload.insert("session_id".to_string(), json!(handoff.source_session_id));
+        payload.insert("root_id".to_string(), json!(matched_root_id));
+        payload.insert("source_agent".to_string(), json!(handoff.source_agent));
+        payload.insert("target_agent".to_string(), json!(handoff.target_agent));
+        payload.insert("mode".to_string(), json!(handoff.mode.as_str()));
+        payload.insert("steps_included".to_string(), json!(handoff.steps_included));
+        payload.insert(
+            "tool_notes_included".to_string(),
+            json!(handoff.tool_notes_included),
+        );
+        if let Some(v) = pkt_val {
+            payload.insert("handoff_packet".to_string(), v);
+        }
+        if include_markdown {
+            let red_md = self.redact_str(&handoff.markdown, &mut redaction_hits);
+            payload.insert("markdown".to_string(), Value::String(red_md));
+        }
+
+        self.finish_ok(
+            "handoff",
+            &caller,
+            matched_root_id,
+            redaction_hits,
+            Value::Object(payload),
+            &req.budget,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 16. discover
+    // -----------------------------------------------------------------------
+
+    pub fn discover(&self, req: &DiscoverRequest) -> ToolResponse {
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err("discover", "anonymous", None, e, &req.budget),
+        };
+        if !Self::caller_can_discover(&caller) {
+            return self.finish_err(
+                "discover",
+                &caller.subject,
+                None,
+                StructuredError::new(
+                    "forbidden",
+                    format!(
+                        "caller '{}' is not authorized to probe host vendor session directories",
+                        caller.subject
+                    ),
+                    Some("Host discovery is available to local callers or credentials with 'host:discover', 'admin', or '*' scope."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+
+        let selected_agents: Vec<String> = match req.agents {
+            Some(ref list) if !list.is_empty() => {
+                let mut out = Vec::with_capacity(list.len());
+                for raw in list {
+                    let trimmed = raw.trim().to_ascii_lowercase();
+                    if let Some(canon) = ALL_AGENTS.iter().find(|&&a| a == trimmed) {
+                        if !out.iter().any(|existing| existing == canon) {
+                            out.push((*canon).to_string());
+                        }
+                    } else {
+                        return self.finish_err(
+                            "discover",
+                            &caller.subject,
+                            None,
+                            StructuredError::new(
+                                "invalid_argument",
+                                format!("unknown agent '{raw}' in discover request"),
+                                Some(&format!("Supported agents: {}", ALL_AGENTS.join(", "))),
+                                false,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                }
+                out
+            }
+            _ => ALL_AGENTS.iter().map(|a| (*a).to_string()).collect(),
+        };
+
+        let env = HostEnv::from_system();
+        let report = discover_all_vendors(&selected_agents, &std::collections::BTreeMap::new(), &env);
+        let mut redaction_hits = 0usize;
+        let home_str = self.redact_str(&report.home_dir.to_string_lossy(), &mut redaction_hits);
+
+        let vendors: Vec<Value> = report
+            .vendors
+            .into_iter()
+            .filter(|v| req.include_missing || v.detected)
+            .map(|v| {
+                let active_roots: Vec<String> = v
+                    .active_roots
+                    .into_iter()
+                    .map(|p| self.redact_str(&p.to_string_lossy(), &mut redaction_hits))
+                    .collect();
+                let probed: Vec<Value> = v
+                    .probed
+                    .into_iter()
+                    .filter(|p| req.include_missing || p.exists)
+                    .map(|p| {
+                        json!({
+                            "path": self.redact_str(&p.path.to_string_lossy(), &mut redaction_hits),
+                            "source": p.source.as_str(),
+                            "detail": p.detail,
+                            "exists": p.exists,
+                            "file_count": p.file_count,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "agent": v.agent,
+                    "detected": v.detected,
+                    "total_files": v.total_files,
+                    "active_roots": active_roots,
+                    "probed": probed,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "platform": report.platform.as_str(),
+            "home_dir": home_str,
+            "include_missing": req.include_missing,
+            "detected_vendors": report.detected_vendors,
+            "total_vendors": report.total_vendors,
+            "total_files": report.total_files,
+            "vendors": vendors,
+        });
+
+        self.finish_ok("discover", &caller, None, redaction_hits, data, &req.budget)
     }
 }
