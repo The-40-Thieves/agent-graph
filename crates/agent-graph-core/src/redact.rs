@@ -335,49 +335,54 @@ pub fn redact_lines_for_mode(lines: &[String], mode: RedactionMode) -> Vec<Strin
     }
     multiline_masks.sort_by_key(|(s, e, _)| (*s, *e));
 
-    lines
-        .iter()
-        .enumerate()
-        .map(|(idx, raw_line)| {
-            let (ls, le) = line_spans[idx];
-            let mut masked = String::new();
-            let mut cursor = ls;
-            let mut touched = false;
-            for &(ms, me, ref marker) in &multiline_masks {
-                if me <= ls || ms >= le {
-                    // Check for empty intermediate lines strictly inside a multiline secret span.
-                    if ls == le && ms < ls && ls < me {
-                        masked = marker.clone();
-                        touched = true;
-                        break;
-                    }
-                    continue;
-                }
-                let ov_start = ms.max(ls);
-                let ov_end = me.min(le);
-                if ov_end < cursor {
-                    continue;
-                }
-                if ov_start > cursor {
-                    masked.push_str(&joined[cursor..ov_start]);
-                }
-                if ov_end >= cursor {
-                    masked.push_str(marker);
-                    cursor = ov_end;
-                    touched = true;
-                }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut mask_idx = 0usize;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let (ls, le) = line_spans[idx];
+        while mask_idx < multiline_masks.len() && multiline_masks[mask_idx].1 <= ls {
+            mask_idx += 1;
+        }
+        let mut masked = String::new();
+        let mut cursor = ls;
+        let mut touched = false;
+        for &(ms, me, ref marker) in &multiline_masks[mask_idx..] {
+            if ms > le || (ms == le && ls < le) {
+                break;
             }
-            let combined = if touched {
-                if cursor < le && ls < le {
-                    masked.push_str(&joined[cursor..le]);
+            if me <= ls || ms >= le {
+                // Check for empty intermediate lines strictly inside a multiline secret span.
+                if ls == le && ms < ls && ls < me {
+                    masked = marker.clone();
+                    touched = true;
+                    break;
                 }
-                masked
-            } else {
-                raw_line.clone()
-            };
-            redact_text_for_mode(&combined, RedactionMode::Full)
-        })
-        .collect()
+                continue;
+            }
+            let ov_start = ms.max(ls);
+            let ov_end = me.min(le);
+            if ov_end < cursor {
+                continue;
+            }
+            if ov_start > cursor {
+                masked.push_str(&joined[cursor..ov_start]);
+            }
+            if ov_end >= cursor {
+                masked.push_str(marker);
+                cursor = ov_end;
+                touched = true;
+            }
+        }
+        let combined = if touched {
+            if cursor < le && ls < le {
+                masked.push_str(&joined[cursor..le]);
+            }
+            masked
+        } else {
+            raw_line.clone()
+        };
+        out.push(redact_text_for_mode(&combined, RedactionMode::Full));
+    }
+    out
 }
 
 /// Enforce `mode` across every persisted text field in `emit` (`sessions.title`, `steps.text`,

@@ -2219,38 +2219,77 @@ pub fn query_blame_ui(
         pubkeys.push(local_pk);
     }
 
-    // Blame full file first under RedactionMode::Full so multiline secrets (e.g., PEM
-    // private keys) are redacted even when a request slices into the middle of a block.
-    let (fetch_start, fetch_end) = if st.redaction == RedactionMode::Full {
-        (None, None)
+    const MAX_BLAME_REDACT_BYTES: u64 = 16 * 1024 * 1024;
+    let file_scan = if std::fs::metadata(&target_file)
+        .ok()
+        .is_some_and(|m| m.len() <= MAX_BLAME_REDACT_BYTES)
+        && let Ok(raw) = std::fs::read_to_string(&target_file)
+    {
+        let raw_lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+        let line_count = raw_lines.len();
+        let clean = if st.redaction == RedactionMode::Full {
+            Some(redact_lines_for_mode(&raw_lines, RedactionMode::Full))
+        } else {
+            None
+        };
+        Some((line_count, clean))
     } else {
-        (eff_start, eff_end)
+        None
     };
+
+    let file_line_count_opt = file_scan.as_ref().map(|(c, _)| *c);
+    if let Some(file_line_count) = file_line_count_opt
+        && (file_line_count == 0 || eff_start.is_some_and(|s| s as usize > file_line_count))
+    {
+        return Ok(BlameApiPayload {
+            repo_root: st.redact(&top.display().to_string()),
+            file: st.redact(&git_rel),
+            total_lines: 0,
+            shown_lines: 0,
+            truncated: false,
+            agent_lines: 0,
+            human_lines: 0,
+            unknown_lines: 0,
+            verified_lines: 0,
+            invalid_lines: 0,
+            untrusted_lines: 0,
+            unsigned_lines: 0,
+            lines: Vec::new(),
+        });
+    }
+
+    let (blame_start, blame_end) = match (eff_start, eff_end, file_line_count_opt) {
+        (Some(s), Some(e), Some(fc)) => (Some(s), Some(e.min(fc as u32))),
+        (Some(s), Some(e), None) => (Some(s), Some(e)),
+        (None, None, Some(fc)) if fc > 1000 => (Some(1), Some(1000)),
+        _ => (eff_start, eff_end),
+    };
+
     let mut report = blame_file(
         &top,
         &git_rel,
-        fetch_start,
-        fetch_end,
+        blame_start,
+        blame_end,
         Some(&st.db_path),
         &pubkeys,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     if st.redaction == RedactionMode::Full {
-        let raw_texts: Vec<String> = report.lines.iter().map(|l| l.text.clone()).collect();
-        let clean_texts = redact_lines_for_mode(&raw_texts, RedactionMode::Full);
-        for (line, clean) in report.lines.iter_mut().zip(clean_texts) {
-            line.text = clean;
+        if let Some((_, Some(ref clean_lines))) = file_scan {
+            for line in &mut report.lines {
+                line.text = clean_lines
+                    .get(line.line_number.saturating_sub(1) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| st.redact(&line.text));
+            }
+        } else {
+            let raw_texts: Vec<String> = report.lines.iter().map(|l| l.text.clone()).collect();
+            let clean_texts = redact_lines_for_mode(&raw_texts, RedactionMode::Full);
+            for (line, clean) in report.lines.iter_mut().zip(clean_texts) {
+                line.text = clean;
+            }
         }
-        if let (Some(s), Some(e)) = (eff_start, eff_end) {
-            report.lines.retain(|l| l.line_number >= s && l.line_number <= e);
-        }
-    }
-
-    let total_lines = report.lines.len();
-    let truncated = report.lines.len() > 1000;
-    if truncated {
-        report.lines.truncate(1000);
     }
 
     let mut agent_lines = 0usize;
@@ -2275,6 +2314,18 @@ pub fn query_blame_ui(
             NoteSignatureStatus::UntrustedKey => untrusted_lines += 1,
             NoteSignatureStatus::Unsigned => unsigned_lines += 1,
         }
+    }
+
+    let total_lines = if eff_start.is_none() && eff_end.is_none() {
+        file_line_count_opt.unwrap_or(report.lines.len())
+    } else {
+        report.lines.len()
+    };
+    let truncated = report.lines.len() > 1000 || total_lines > report.lines.len();
+    if report.lines.len() > 1000 {
+        report.lines.truncate(1000);
+    }
+    for line in &mut report.lines {
         line.git_author = st.redact(&line.git_author);
         line.prompt_preview = st.redact_opt(line.prompt_preview.take());
     }
