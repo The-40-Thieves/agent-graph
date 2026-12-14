@@ -1,9 +1,9 @@
 use agent_graph_core::adapters::{
     AGENT_ANTIGRAVITY, AGENT_CHAT_EXPORT, AGENT_CLAUDE, AGENT_CLAUDE_DESKTOP, AGENT_CODEX,
     AGENT_COPILOT, AGENT_CURSOR, AGENT_DROID, AGENT_GEMINI_CLI, AGENT_GROK, AGENT_HERMES,
-    AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN,
+    AGENT_JUNIE, AGENT_MUSE, AGENT_OPENCODE, AGENT_QWEN, parse_agent_file,
 };
-use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
+use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, TextMode, ToolCallRow};
 use agent_graph_core::paths::path_key;
 use agent_graph_core::session_ops::{
     AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
@@ -367,6 +367,7 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
     ] {
         let plan = build_resume_plan(&db_path, Some(&out_dir), sid, &opts).unwrap();
         assert!(!plan.resumable);
+        assert!(plan.native_resume_id.is_empty());
         assert!(plan.program.is_empty());
         assert!(plan.args.is_empty());
         assert!(plan.pruned_reason.as_deref().unwrap_or("").contains(msg_needle));
@@ -378,6 +379,150 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
     assert!(build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:bad-flag", &opts).is_err());
     assert!(build_resume_plan(&db_path, Some(&out_dir), "codex:bad-ctrl", &opts).is_err());
     assert!(build_resume_plan(&db_path, Some(&out_dir), "mystery-1", &opts).is_err());
+}
+
+#[test]
+fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binary() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let proj_dir = tmp.path().join("gemini_proj");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // 1. Standard Junie layout: sessions/<session_id>/events.jsonl
+    let junie_sess_dir = tmp.path().join("junie").join("sessions").join("session-251209-172932-1ze8");
+    std::fs::create_dir_all(&junie_sess_dir).unwrap();
+    let junie_events = junie_sess_dir.join("events.jsonl");
+    std::fs::write(
+        &junie_events,
+        "{\"timestamp\":\"2026-12-14T10:00:00Z\",\"role\":\"user\",\"content\":\"hello junie\"}\n",
+    )
+    .unwrap();
+    let junie_emit = parse_agent_file(AGENT_JUNIE, &junie_events, TextMode::Raw).unwrap();
+    assert_eq!(junie_emit.sessions[0].session_id, "junie:session-251209-172932-1ze8");
+    assert_eq!(
+        junie_emit.sessions[0].thread_id.as_deref(),
+        Some("session-251209-172932-1ze8")
+    );
+
+    // 2. Legacy Junie row with generic `junie:events` in a valid session dir vs flat sessions/events.jsonl
+    let legacy_junie_dir = tmp.path().join("legacy_junie").join("sessions").join("session-legacy-99");
+    std::fs::create_dir_all(&legacy_junie_dir).unwrap();
+    let legacy_events = legacy_junie_dir.join("events.jsonl");
+    std::fs::write(&legacy_events, "{}\n").unwrap();
+
+    let flat_junie_dir = tmp.path().join("flat_junie").join("sessions");
+    std::fs::create_dir_all(&flat_junie_dir).unwrap();
+    let flat_events = flat_junie_dir.join("events.jsonl");
+    std::fs::write(&flat_events, "{}\n").unwrap();
+
+    // 3. Gemini CLI with .project_root vs without any project root
+    let gem_with_root_dir = tmp.path().join("gemini").join("hash_with_root");
+    std::fs::create_dir_all(gem_with_root_dir.join("chats")).unwrap();
+    std::fs::write(gem_with_root_dir.join(".project_root"), format!("{}\n", proj_dir.display())).unwrap();
+    let gem_chat_with = gem_with_root_dir.join("chats").join("session-with.json");
+    std::fs::write(
+        &gem_chat_with,
+        serde_json::json!({
+            "sessionId": "gem-with-root-id",
+            "startTime": "2026-12-14T10:00:00Z",
+            "lastUpdated": "2026-12-14T10:01:00Z",
+            "messages": [{"type": "user", "content": "hi"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gem_emit_with = parse_agent_file(AGENT_GEMINI_CLI, &gem_chat_with, TextMode::Raw).unwrap();
+    assert!(gem_emit_with.sessions[0].project.is_some());
+
+    let gem_no_root_chats = tmp.path().join("gemini").join("hash_no_root").join("chats");
+    std::fs::create_dir_all(&gem_no_root_chats).unwrap();
+    let gem_chat_without = gem_no_root_chats.join("session-no-root.json");
+    std::fs::write(
+        &gem_chat_without,
+        serde_json::json!({
+            "sessionId": "gem-no-root-id",
+            "startTime": "2026-12-14T10:00:00Z",
+            "lastUpdated": "2026-12-14T10:01:00Z",
+            "messages": [{"type": "user", "content": "hi"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gem_emit_without = parse_agent_file(AGENT_GEMINI_CLI, &gem_chat_without, TextMode::Raw).unwrap();
+    assert!(gem_emit_without.sessions[0].project.is_none());
+
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    let legacy_s = mk_resume_session(
+        "junie:events",
+        None,
+        AGENT_JUNIE,
+        &legacy_events.display().to_string(),
+        &proj_dir.display().to_string(),
+        ts,
+        false,
+        None,
+    );
+
+    let extra_emit = Emit {
+        sessions: vec![legacy_s],
+        ..Default::default()
+    };
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[junie_emit, gem_emit_with, gem_emit_without, extra_emit], false).unwrap();
+
+    let opts = ResumeOptions::default();
+    let p_junie = build_resume_plan(&db_path, Some(&out_dir), "junie:session-251209-172932-1ze8", &opts).unwrap();
+    assert!(p_junie.resumable);
+    assert_eq!(p_junie.program, "junie");
+    assert_eq!(p_junie.args, vec!["--session-id", "session-251209-172932-1ze8"]);
+
+    let p_legacy = build_resume_plan(&db_path, Some(&out_dir), "junie:events", &opts).unwrap();
+    assert!(p_legacy.resumable);
+    assert_eq!(p_legacy.args, vec!["--session-id", "session-legacy-99"]);
+
+    // Verify Gemini with .project_root resumes cleanly; Gemini without project requires --cwd.
+    let p_gem_with = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-with", &opts).unwrap();
+    assert!(p_gem_with.resumable);
+    assert!(p_gem_with.cwd.is_some());
+    assert_eq!(p_gem_with.args, vec!["--resume", "gem-with-root-id"]);
+
+    let p_gem_without = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-no-root", &opts).unwrap();
+    assert!(!p_gem_without.resumable);
+    assert!(p_gem_without.pruned_reason.as_deref().unwrap_or("").contains("--cwd"));
+
+    let opts_with_cwd = ResumeOptions {
+        verify_local_file: true,
+        cwd_override: Some(proj_dir.clone()),
+    };
+    let p_gem_override =
+        build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-no-root", &opts_with_cwd).unwrap();
+    assert!(p_gem_override.resumable);
+    assert_eq!(p_gem_override.args, vec!["--resume", "gem-no-root-id"]);
+
+    // Flat sessions/events.jsonl without a session subdirectory must not emit `junie --session-id events`.
+    let flat_db = out_dir.join("flat_junie.duckdb");
+    let flat_emit = Emit {
+        sessions: vec![mk_resume_session(
+            "junie:events",
+            None,
+            AGENT_JUNIE,
+            &flat_events.display().to_string(),
+            &proj_dir.display().to_string(),
+            ts,
+            false,
+            None,
+        )],
+        ..Default::default()
+    };
+    load_full(&flat_db, &[flat_emit], false).unwrap();
+    let p_flat = build_resume_plan(&flat_db, Some(&out_dir), "junie:events", &opts).unwrap();
+    assert!(!p_flat.resumable);
+    assert!(p_flat.native_resume_id.is_empty());
+    assert!(p_flat.program.is_empty());
 }
 
 #[test]

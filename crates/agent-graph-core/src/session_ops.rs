@@ -780,10 +780,29 @@ fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
+fn resolve_junie_dir_id(source_path: &str) -> Option<String> {
+    Path::new(source_path)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("sessions"))
+        .map(ToString::to_string)
+}
+
+fn read_gemini_project_root(source_path: &str) -> Option<String> {
+    let chats_dir = Path::new(source_path).parent()?;
+    let proj_root_file = chats_dir.parent()?.join(".project_root");
+    let raw = std::fs::read_to_string(proj_root_file).ok()?;
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    crate::paths::normalize_path(Some(line)).or_else(|| Some(line.to_string()))
+}
+
 fn resolve_native_resume_id(
     agent: &str,
     session_id: &str,
     thread_id: Option<&str>,
+    source_path: &str,
 ) -> Option<String> {
     let tid = non_empty_trimmed(thread_id);
     let stripped = non_empty_trimmed(Some(strip_synthetic_prefix(session_id)));
@@ -793,8 +812,14 @@ fn resolve_native_resume_id(
         // Hermes stores its primary session key in `session_id` (`hermes:<hs.id>`), whereas
         // `thread_id` may be a chat-platform channel/thread identifier.
         "hermes" => stripped.or(tid).map(ToString::to_string),
+        // Standard Junie transcripts are `<session_id>/events.jsonl`; avoid using generic `events`.
+        "junie" => tid
+            .filter(|id| !id.eq_ignore_ascii_case("events"))
+            .or_else(|| stripped.filter(|id| !id.eq_ignore_ascii_case("events")))
+            .map(ToString::to_string)
+            .or_else(|| resolve_junie_dir_id(source_path)),
         "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse"
-        | "cursor" | "qwen" | "junie" => tid.or(stripped).map(ToString::to_string),
+        | "cursor" | "qwen" => tid.or(stripped).map(ToString::to_string),
         _ => stripped.or(tid).map(ToString::to_string),
     }
 }
@@ -851,16 +876,18 @@ pub fn build_resume_plan(
         .transpose()?
         .and_then(|s| s.sessions.get(&meta.session_id).cloned());
 
-    let cwd = opts
+    let mut cwd = opts
         .cwd_override
         .as_ref()
         .map(|p| p.display().to_string())
         .or_else(|| ann.and_then(|a| a.manual_project))
         .or(meta.workspace_original.clone())
         .or(meta.project.clone());
+    if meta.agent == "gemini_cli" && cwd.is_none() {
+        cwd = read_gemini_project_root(&meta.source_path);
+    }
 
     if meta.agent == "chat_export" {
-        let fallback_native = strip_synthetic_prefix(&meta.session_id).trim().to_string();
         return Ok(ResumePlan {
             fallback_hint: Some(format!(
                 "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
@@ -871,7 +898,7 @@ pub fn build_resume_plan(
                 meta.session_id
             )),
             session_id: meta.session_id,
-            native_resume_id: fallback_native,
+            native_resume_id: String::new(),
             agent: meta.agent,
             resumable: false,
             cwd,
@@ -893,10 +920,10 @@ pub fn build_resume_plan(
         &meta.agent,
         &meta.session_id,
         meta.thread_id.as_deref(),
+        &meta.source_path,
     );
     let Some(native_id) = native_id_opt else {
         if meta.agent == "claude_desktop" {
-            let fallback_native = strip_synthetic_prefix(&meta.session_id).trim().to_string();
             return Ok(ResumePlan {
                 fallback_hint: Some(format!(
                     "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to claude_code --dry-run`.",
@@ -907,7 +934,27 @@ pub fn build_resume_plan(
                     meta.session_id
                 )),
                 session_id: meta.session_id,
-                native_resume_id: fallback_native,
+                native_resume_id: String::new(),
+                agent: meta.agent,
+                resumable: false,
+                cwd,
+                program: String::new(),
+                args: Vec::new(),
+                display_command: String::new(),
+            });
+        }
+        if meta.agent == "junie" {
+            return Ok(ResumePlan {
+                fallback_hint: Some(format!(
+                    "Session '{}' is archived in DuckDB/mirror. Run `agent-graph export --session-id {}` or `agent-graph transfer --session-id {} --to junie --dry-run`.",
+                    meta.session_id, meta.session_id, meta.session_id
+                )),
+                pruned_reason: Some(format!(
+                    "Junie transcript '{}' has no recoverable native session ID (generic filename 'events.jsonl'); re-index from its session directory or transfer its transcript",
+                    meta.session_id
+                )),
+                session_id: meta.session_id,
+                native_resume_id: String::new(),
                 agent: meta.agent,
                 resumable: false,
                 cwd,
@@ -946,6 +993,12 @@ pub fn build_resume_plan(
         pruned_reason = Some(format!(
             "Original transcript '{}' is missing on disk; pruned sessions cannot resume natively in '{}'",
             meta.source_path, meta.agent
+        ));
+    } else if meta.agent == "gemini_cli" && cwd.is_none() {
+        resumable = false;
+        pruned_reason = Some(format!(
+            "Gemini CLI sessions are project-directory scoped and no project directory is recorded for '{}'; pass --cwd <project-dir> or set one via `agent-graph tag --project <dir>`",
+            meta.session_id
         ));
     }
 
@@ -1019,19 +1072,8 @@ pub fn execute_resume(plan: &ResumePlan) -> anyhow::Result<i32> {
             dir
         );
     }
-    match spawn_resume_process(&plan.program, &plan.args, plan.cwd.as_deref()) {
-        Ok(code) => Ok(code),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && plan.agent == "cursor"
-                && plan.program == "cursor-agent" =>
-        {
-            spawn_resume_process("agent", &plan.args, plan.cwd.as_deref()).with_context(|| {
-                "launching Cursor CLI (tried 'cursor-agent' and fallback 'agent')".to_string()
-            })
-        }
-        Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("launching '{}'", plan.program)),
-    }
+    spawn_resume_process(&plan.program, &plan.args, plan.cwd.as_deref())
+        .with_context(|| format!("launching '{}'", plan.program))
 }
 
 // ---------------------------------------------------------------------------
