@@ -62,6 +62,12 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --workspace
 
+      - name: Check license and notice
+        if: runner.os == 'Linux'
+        run: |
+          node --test scripts/check-license-coherence.test.mjs
+          node scripts/check-license-coherence.mjs
+
       - name: Test (Windows)
         if: runner.os == 'Windows'
         run: cargo test --workspace -j 2
