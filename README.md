@@ -2,6 +2,8 @@
 
 Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Droid, Claude Desktop, OpenCode, GitHub Copilot CLI, Gemini CLI, Cursor, Qwen Code, Junie, VS Code Copilot Chat, Cline / Roo Code / Kilo Code, Windsurf, Aider, Zed, and chat export transcripts into one queryable graph, so you can ask questions that span every harness — above all *"what has ever happened to this file, by any agent?"*, which no single vendor's history can answer.
 
+[Project page](https://the40thieves.dev/agent-graph/) · [Demo](https://the40thieves.dev/agent-graph/#demo) · [Install](https://the40thieves.dev/agent-graph/#install) · [Issues](https://github.com/The-40-Thieves/agent-graph/issues)
+
 ## Install
 
 Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA256SUMS.txt`), and package manager manifests (`agent-graph.rb` for Homebrew, `agent-graph.json` for Scoop) are published on [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`):
