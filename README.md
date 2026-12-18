@@ -63,6 +63,12 @@ Useful `extract` flags:
 --report                # re-print stats from an existing database
 ```
 
+### Keeping project facts current
+
+[The project page](https://the40thieves.dev/agent-graph/) reads [hub.json](hub.json) from the default branch. The [guides](https://docs.the40thieves.dev/agent-graph) cover setup and file history.
+
+When the adapter registry or MCP router changes, run `cargo test -p agent-graph-mcp refresh_hub_claim -- --ignored --nocapture` to measure the compiled registries and update the claim and UTC date. Count each ID in `ALL_AGENTS` once, including shared adapters. Count each registered MCP tool once. Review the numbers and tool names under **Run it**, then run `cargo test -p agent-graph-mcp` and commit both files together. The regular test suite rejects drift. Keep the tagline, documentation URL and install command under manual review.
+
 ## Schema
 
 Four tables, one shared shape across all agents, plus two views.

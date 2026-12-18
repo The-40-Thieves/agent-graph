@@ -1,0 +1,13 @@
+{
+  "tagline": "Trace a file across coding sessions. Search one history for changes made by Claude Code, Codex, Cursor and other agents.",
+  "claim": {
+    "text": "Agent Graph supports 20 harness adapters and exposes 16 tools through its MCP server.",
+    "source": "https://github.com/The-40-Thieves/agent-graph#run-it",
+    "measured_on": "2026-12-18"
+  },
+  "install": {
+    "shell": "cargo install --git https://github.com/The-40-Thieves/agent-graph.git agent-graph --locked"
+  },
+  "docs_url": "https://docs.the40thieves.dev/agent-graph",
+  "listed": true
+}
