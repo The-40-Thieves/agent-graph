@@ -540,6 +540,23 @@ pub struct FileTouchRecord {
     pub ok: Option<bool>,
 }
 
+/// One repository file a session touched, folded to its repo key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTouchRecord {
+    /// The repository root and the file's path in it, lower-cased: the same
+    /// for a worktree and its main checkout.
+    pub repo_key: String,
+    /// The repository the file belongs to, a worktree folded to its main
+    /// checkout.
+    pub repo_root: Option<String>,
+    /// The file's path inside its repository, `/`-separated.
+    pub repo_path: Option<String>,
+    /// `repo` or `ephemeral`, from the latest touch.
+    pub touch_scope: Option<String>,
+    /// The latest touch.
+    pub last_touched: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchStepsQuery {
     pub query: String,
@@ -713,6 +730,13 @@ pub trait Store: Send + Sync {
         _card: &str,
     ) -> anyhow::Result<Vec<crate::cards::CardLink>> {
         bail!("Store::card_sessions not implemented")
+    }
+
+    /// The repository files one session touched, observed only, one per
+    /// repo key, most recently touched first. Touches outside any
+    /// repository have no key and are left out.
+    fn session_repo_touches(&self, _session_id: &str) -> anyhow::Result<Vec<RepoTouchRecord>> {
+        bail!("Store::session_repo_touches not implemented")
     }
 }
 
@@ -926,6 +950,46 @@ impl Store for LocalDuckDbStore {
             .collect();
         links.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
         Ok(links)
+    }
+
+    fn session_repo_touches(&self, session_id: &str) -> anyhow::Result<Vec<RepoTouchRecord>> {
+        let con = self.open_ro()?;
+        // A store built before touches had repo keys has none to give.
+        let has_key: i64 = con.query_row(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_name = 'file_touches' AND column_name = 'repo_key'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_key == 0 {
+            return Ok(Vec::new());
+        }
+        // Root, path and scope all come from the latest touch of each key,
+        // so they describe one touch: a file edited in a worktree and then
+        // in the main checkout is a `repo` touch now, and paths that differ
+        // only in case report the latest spelling. A touch with no time
+        // counts as the oldest; ties go to the smallest path and root.
+        let mut stmt = con.prepare(
+            "SELECT repo_key, repo_root, repo_path, touch_scope, ts::VARCHAR \
+             FROM file_touches \
+             WHERE session_id = ? AND fidelity = 'observed' AND repo_key IS NOT NULL \
+             QUALIFY row_number() OVER ( \
+                 PARTITION BY repo_key \
+                 ORDER BY ts DESC NULLS LAST, repo_path ASC, repo_root ASC) = 1 \
+             ORDER BY ts DESC NULLS LAST, repo_key ASC",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(RepoTouchRecord {
+                repo_key: r.get(0)?,
+                repo_root: r.get(1)?,
+                repo_path: r.get(2)?,
+                touch_scope: r.get(3)?,
+                last_touched: r.get(4)?,
+            });
+        }
+        Ok(out)
     }
 
     fn counts(&self) -> anyhow::Result<TableCounts> {

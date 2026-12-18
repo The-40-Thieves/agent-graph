@@ -26,7 +26,7 @@ use crate::store::current_fingerprint;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,11 @@ pub const MAX_MAX_TOKENS: usize = 32_000;
 pub const DEFAULT_TOOL_PAYLOAD_CHARS: usize = 400;
 pub const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_MEMORY_READ_BYTES: u64 = 1024 * 1024;
+/// The most files `card_touches` returns.
+pub const MAX_CARD_TOUCH_FILES: usize = 5000;
+
+/// A card link the caller may see, its session, and the root it matched.
+type VisibleCardSession = (crate::cards::CardLink, SessionSummaryRecord, Option<String>);
 
 // ---------------------------------------------------------------------------
 // Contract Types: Trust Tier, Structured Error, Token Budget, Response Envelope
@@ -247,11 +252,12 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 15] = [
+const COLLECTION_KEYS: [&str; 16] = [
     "projects",
     "sessions",
     "steps",
     "touches",
+    "files",
     "hits",
     "memories",
     "by_agent",
@@ -596,6 +602,22 @@ pub struct CardSessionsRequest {
     pub card: String,
     #[serde(default)]
     pub board: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardTouchesRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub card: String,
+    #[serde(default)]
+    pub board: Option<String>,
+    /// The most sessions to read, 1 to 100; 100 when left out.
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
@@ -1255,6 +1277,7 @@ impl McpService {
                 {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier and source_id provenance/filtering."},
                 {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination), with the board cards it worked on."},
                 {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log."},
+                {"name": "card_touches", "description": "Repository files the sessions linked to a caravanserai board card touched (observed only), as repo keys that match across a worktree and its main checkout."},
                 {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
                 {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
@@ -1700,77 +1723,21 @@ impl McpService {
             Ok(c) => c,
             Err(e) => return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget),
         };
-        let bad_board = req
-            .board
-            .as_deref()
-            .is_some_and(|b| !crate::cards::valid_id(b));
-        if !crate::cards::valid_id(&req.card) || bad_board {
-            return self.finish_err(
-                TOOL,
-                &caller.subject,
-                req.root_id.clone(),
-                StructuredError::new(
-                    "invalid_argument",
-                    "card and board must be 1 to 128 characters from [A-Za-z0-9._:-]",
-                    Some("Pass the card ID as the board shows it."),
-                    false,
-                ),
-                &req.budget,
-            );
+        if let Some(e) = Self::card_args_error(req.board.as_deref(), &req.card) {
+            return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
         }
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
             Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
         };
-        // Read every link, then keep the ones in the caller's roots, so a
-        // limit counts only sessions the caller may see. Links whose
-        // project is outside every root go before any per-session read.
-        let links = match self
-            .ctx
-            .store
-            .card_sessions(req.board.as_deref(), &req.card)
-        {
-            Ok(l) => l,
-            Err(e) => {
-                let se = self.map_store_error(e);
-                return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
-            }
-        };
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit) {
+            Ok(v) => v,
+            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+        };
         let mut redaction_hits = 0usize;
         let mut out = Vec::new();
-        let candidates = links.into_iter().filter(|l| {
-            l.project
-                .as_deref()
-                .is_some_and(|p| Self::path_matching_root_canon(&roots, p).is_some())
-        });
-        for link in candidates {
-            if out.len() >= limit {
-                break;
-            }
-            let sess = match self.ctx.store.get_session(&link.session_id) {
-                Ok(Some(s)) => s,
-                Ok(None) => continue,
-                Err(e) => {
-                    let se = self.map_store_error(e);
-                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
-                }
-            };
-            match self.session_allowed(&roots, &sess) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    let se = self.map_store_error(e);
-                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
-                }
-            }
-            // The same match the access check made, so an included session
-            // always names its root.
-            let root_id = sess
-                .project
-                .as_deref()
-                .and_then(|p| Self::path_matching_root_canon(&roots, p))
-                .map(|r| r.id.clone());
+        for (link, sess, root_id) in visible {
             let title = sess
                 .title
                 .as_deref()
@@ -1794,6 +1761,188 @@ impl McpService {
             "sessions": out,
         });
         self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget)
+    }
+
+    /// The repository files the sessions linked to a card touched, as keys
+    /// that are the same in a worktree and in its main checkout. Only
+    /// observed touches with a repo key count. The sessions are the ones
+    /// `card_sessions` would list for the caller.
+    pub fn card_touches(&self, req: &CardTouchesRequest) -> ToolResponse {
+        const TOOL: &str = "card_touches";
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget),
+        };
+        if let Some(e) = Self::card_args_error(req.board.as_deref(), &req.card) {
+            return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
+        }
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+        };
+        let limit = req.limit.unwrap_or(100).clamp(1, 100);
+        // One more than the limit, to tell a cut list from a full one: files
+        // only older sessions touched would otherwise go missing unflagged.
+        let mut visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit + 1) {
+            Ok(v) => v,
+            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+        };
+        // A cut list is flagged in meta.truncated, as the token budget flags
+        // its own cuts, so a caller checking overlap knows it saw only part.
+        let mut extra = BTreeSet::new();
+        if visible.len() > limit {
+            visible.truncate(limit);
+            extra.insert("sessions".to_string());
+        }
+        let mut sessions = Vec::new();
+        let mut files: BTreeMap<String, crate::host::RepoTouchRecord> = BTreeMap::new();
+        // Whether each repository is inside the caller's roots. A worktree
+        // folds to its main checkout, which may sit outside them; its key
+        // would name that checkout, so it is left out like any other path
+        // outside the roots.
+        let mut in_roots: BTreeMap<String, bool> = BTreeMap::new();
+        for (link, sess, _) in visible {
+            let touches = match self.ctx.store.session_repo_touches(&sess.session_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
+                }
+            };
+            for t in touches {
+                let Some(repo_root) = t.repo_root.as_deref() else {
+                    continue;
+                };
+                let inside = *in_roots
+                    .entry(repo_root.to_string())
+                    .or_insert_with(|| Self::path_matching_root_canon(&roots, repo_root).is_some());
+                if !inside {
+                    continue;
+                }
+                match files.get(&t.repo_key) {
+                    Some(seen) if seen.last_touched >= t.last_touched => {}
+                    _ => {
+                        files.insert(t.repo_key.clone(), t);
+                    }
+                }
+            }
+            sessions.push(json!({
+                "session_id": sess.session_id,
+                "agent": link.agent,
+                "steps": sess.n_steps,
+                "last_seen": link.last_seen,
+            }));
+        }
+        let mut files: Vec<_> = files.into_values().collect();
+        files.sort_by(|a, b| {
+            b.last_touched
+                .cmp(&a.last_touched)
+                .then_with(|| a.repo_key.cmp(&b.repo_key))
+        });
+        if files.len() > MAX_CARD_TOUCH_FILES {
+            files.truncate(MAX_CARD_TOUCH_FILES);
+            extra.insert("files".to_string());
+        }
+        // Paths are redacted as file_history redacts them. The key is
+        // lower-cased, which hides secrets from patterns that need their
+        // case, so it is rebuilt from the redacted root and path when either
+        // held one. A key that held a secret no longer matches its file;
+        // meta.redacted says so.
+        let mut redaction_hits = 0usize;
+        let files: Vec<Value> = files
+            .into_iter()
+            .map(|t| {
+                let before = redaction_hits;
+                let root = t.repo_root.as_deref().map(|r| self.redact_str(r, &mut redaction_hits));
+                let path = t.repo_path.as_deref().map(|p| self.redact_str(p, &mut redaction_hits));
+                let key = match (&root, &path) {
+                    (Some(r), Some(p)) if redaction_hits > before => path_key(&format!("{r}::{p}")),
+                    _ => self.redact_str(&t.repo_key, &mut redaction_hits),
+                };
+                json!({
+                    "repo_key": key,
+                    "repo_path": path,
+                    "touch_scope": t.touch_scope,
+                    "last_touched": t.last_touched,
+                })
+            })
+            .collect();
+        let data = json!({
+            "card": req.card,
+            "board": req.board,
+            "sessions": sessions,
+            "files": files,
+        });
+        let resp = self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget);
+        Self::merge_extra_truncation(resp, extra)
+    }
+
+    /// Refuses a card or board ID outside the board's ID grammar.
+    fn card_args_error(board: Option<&str>, card: &str) -> Option<StructuredError> {
+        let bad_board = board.is_some_and(|b| !crate::cards::valid_id(b));
+        if crate::cards::valid_id(card) && !bad_board {
+            return None;
+        }
+        Some(StructuredError::new(
+            "invalid_argument",
+            "card and board must be 1 to 128 characters from [A-Za-z0-9._:-]",
+            Some("Pass the card ID as the board shows it."),
+            false,
+        ))
+    }
+
+    /// Up to `limit` sessions that worked on a card and that the caller may
+    /// see, most recently seen first, each with its link and the root it
+    /// matched.
+    fn visible_card_sessions(
+        &self,
+        roots: &[RegisteredRoot],
+        board: Option<&str>,
+        card: &str,
+        limit: usize,
+    ) -> Result<Vec<VisibleCardSession>, StructuredError> {
+        // Read every link, then keep the ones in the caller's roots, so a
+        // limit counts only sessions the caller may see. Links whose
+        // project is outside every root go before any per-session read.
+        let links = self
+            .ctx
+            .store
+            .card_sessions(board, card)
+            .map_err(|e| self.map_store_error(e))?;
+        let mut out = Vec::new();
+        let candidates = links.into_iter().filter(|l| {
+            l.project
+                .as_deref()
+                .is_some_and(|p| Self::path_matching_root_canon(roots, p).is_some())
+        });
+        for link in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            let sess = self
+                .ctx
+                .store
+                .get_session(&link.session_id)
+                .map_err(|e| self.map_store_error(e))?;
+            let Some(sess) = sess else {
+                continue;
+            };
+            let allowed = self
+                .session_allowed(roots, &sess)
+                .map_err(|e| self.map_store_error(e))?;
+            if !allowed {
+                continue;
+            }
+            // The same match the access check made, so an included session
+            // always names its root.
+            let root_id = sess
+                .project
+                .as_deref()
+                .and_then(|p| Self::path_matching_root_canon(roots, p))
+                .map(|r| r.id.clone());
+            out.push((link, sess, root_id));
+        }
+        Ok(out)
     }
 
     pub fn get_session(&self, req: &GetSessionRequest) -> ToolResponse {
