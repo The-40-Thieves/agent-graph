@@ -140,6 +140,7 @@ fn build_session_edit_emit(
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(commit_dt),
+            ..Default::default()
         }],
         ..Default::default()
     }

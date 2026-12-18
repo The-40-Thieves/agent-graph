@@ -92,6 +92,13 @@ sessions ──< steps ──< tool_calls ──< file_touches
   diverge: anchoring a relative `Edit` path to an assumed cwd leaves a row that
   is `tool_arg` and `inferred` at once, and a single column has to lie about
   one of those.
+  `touch_scope` says where the touch happened: `repo` (a repository's own
+  checkout), `ephemeral` (a git worktree, a Codex worktree or dated workspace,
+  a temp directory) or `other`. `repo_root`, `repo_path` and `repo_key`
+  name the repository and the file in it, with a worktree folded to its main
+  checkout, so the same file touched in a worktree and in the checkout shares
+  a `repo_key`. When `path` was rewritten, `path_original` keeps the path
+  as recorded.
 - **file_history** / **session_summary** — views that pre-join the context you
   almost always want.
 

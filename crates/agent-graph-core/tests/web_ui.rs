@@ -247,6 +247,7 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(sess_ts),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -565,6 +566,7 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(sess_ts),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-b".to_string()),
@@ -577,6 +579,7 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(sess_ts),
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -767,6 +770,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
             collection_method: "tool_arg".to_string(),
             fidelity: "exact".to_string(),
             ts: Some(sess_ts + chrono::Duration::seconds(8)),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1347,6 +1351,7 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(sess_ts),
+            ..Default::default()
         }],
         ..Default::default()
     };

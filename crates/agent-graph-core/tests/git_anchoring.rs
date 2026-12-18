@@ -234,6 +234,7 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(feat_dt),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-rev-1".to_string()),
@@ -246,6 +247,7 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(feat_dt),
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -620,6 +622,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s1_ts),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-a".to_string()),
@@ -632,6 +635,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s2_ts),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -644,6 +648,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s2_ts),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -656,6 +661,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s2_ts),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-big".to_string()),
@@ -668,6 +674,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s3_ts),
+                ..Default::default()
             },
         ],
         ..Default::default()

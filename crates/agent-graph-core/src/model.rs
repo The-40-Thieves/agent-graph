@@ -169,7 +169,7 @@ pub struct ToolCallRow {
 }
 
 /// One row in the `file_touches` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTouchRow {
     pub call_id: Option<String>,
     pub step_id: Option<String>,
@@ -181,7 +181,33 @@ pub struct FileTouchRow {
     pub collection_method: String,
     pub fidelity: String,
     pub ts: Option<NaiveDateTime>,
+    /// Where the touch happened: [`TOUCH_SCOPE_REPO`] (a repository's own
+    /// checkout), [`TOUCH_SCOPE_EPHEMERAL`] (a worktree, a Codex workspace or
+    /// a temp directory) or [`TOUCH_SCOPE_OTHER`]. Set by provenance.
+    #[serde(default)]
+    pub touch_scope: Option<String>,
+    /// The repository the file belongs to, a worktree folded to its main
+    /// checkout. None outside a repository.
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    /// The file's path inside `repo_root`, `/`-separated.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// `repo_root` and `repo_path` as one lower-cased key, the same for a
+    /// file touched in a worktree and in the main checkout.
+    #[serde(default)]
+    pub repo_key: Option<String>,
+    /// The path as recorded, when provenance rewrote `path`.
+    #[serde(default)]
+    pub path_original: Option<String>,
 }
+
+/// A touch in a repository's own checkout.
+pub const TOUCH_SCOPE_REPO: &str = "repo";
+/// A touch in a worktree, a Codex workspace or a temp directory.
+pub const TOUCH_SCOPE_EPHEMERAL: &str = "ephemeral";
+/// A touch outside any repository or ephemeral root.
+pub const TOUCH_SCOPE_OTHER: &str = "other";
 
 /// Everything extracted from a single transcript file.
 #[derive(Debug, Clone, Default)]

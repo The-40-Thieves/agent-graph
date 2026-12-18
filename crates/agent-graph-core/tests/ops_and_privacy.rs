@@ -223,6 +223,7 @@ fn export_and_pack_redaction_is_independent_of_storage_policy() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(now),
+            ..Default::default()
         }],
         redactions: BTreeMap::new(),
         secret_findings: Vec::new(),

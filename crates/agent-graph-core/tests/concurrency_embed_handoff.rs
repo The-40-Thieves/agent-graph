@@ -363,6 +363,7 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(ts),
+            ..Default::default()
         }],
         ..Default::default()
     };

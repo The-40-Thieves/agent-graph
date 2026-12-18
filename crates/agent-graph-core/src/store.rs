@@ -330,7 +330,7 @@ pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'stat
         ("arg_preview", "VARCHAR"),
     ]);
 
-    let file_touches = BTreeMap::from([
+    let mut file_touches = BTreeMap::from([
         ("call_id", "VARCHAR"),
         ("step_id", "VARCHAR"),
         ("session_id", "VARCHAR"),
@@ -342,6 +342,11 @@ pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'stat
         ("fidelity", "VARCHAR"),
         ("ts", "VARCHAR"),
     ]);
+    if !schema_v1 {
+        for (col, ty) in TOUCH_SCOPE_COLUMNS {
+            file_touches.insert(col, ty);
+        }
+    }
 
     BTreeMap::from([
         ("sessions", sessions),
@@ -349,6 +354,76 @@ pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'stat
         ("tool_calls", tool_calls),
         ("file_touches", file_touches),
     ])
+}
+
+/// The `file_touches` columns provenance fills: where a touch happened and
+/// the repository it belongs to. Not in the v1 parity layout.
+const TOUCH_SCOPE_COLUMNS: [(&str, &str); 5] = [
+    ("touch_scope", "VARCHAR"),
+    ("repo_root", "VARCHAR"),
+    ("repo_path", "VARCHAR"),
+    ("repo_key", "VARCHAR"),
+    ("path_original", "VARCHAR"),
+];
+
+/// Add any [`TOUCH_SCOPE_COLUMNS`] an older `file_touches` table lacks, and
+/// the index on `repo_key`.
+fn ensure_touch_scope_columns(con: &Connection) -> anyhow::Result<()> {
+    for (col, ty) in TOUCH_SCOPE_COLUMNS {
+        let count: i64 = con.query_row(
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'file_touches' AND column_name = ?",
+            [col],
+            |r| r.get(0),
+        )?;
+        if count == 0 {
+            con.execute_batch(&format!("ALTER TABLE file_touches ADD COLUMN {col} {ty}"))?;
+        }
+    }
+    con.execute_batch("CREATE INDEX IF NOT EXISTS idx_touch_repo_key ON file_touches(repo_key)")?;
+    Ok(())
+}
+
+/// Classify stored touches that have no `touch_scope` yet, from their
+/// stored `path`. Path mappings from the provenance config are not applied,
+/// and `path_original` stays empty: the recorded path was already rewritten.
+fn backfill_touch_scope(con: &Connection) -> anyhow::Result<()> {
+    let paths: Vec<String> = {
+        let mut stmt = con.prepare(
+            "SELECT DISTINCT path FROM file_touches WHERE touch_scope IS NULL AND path IS NOT NULL",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+    con.execute_batch(
+        "CREATE TEMP TABLE _touch_scope (path VARCHAR, touch_scope VARCHAR, \
+         repo_root VARCHAR, repo_path VARCHAR, repo_key VARCHAR)",
+    )?;
+    {
+        let mut cache = HashMap::new();
+        let mut app = con.appender("_touch_scope")?;
+        for path in paths {
+            let t = crate::provenance::classify_stored_touch(&path, &mut cache);
+            app.append_row(params![
+                path,
+                t.touch_scope,
+                t.repo_root,
+                t.repo_path,
+                t.repo_key
+            ])?;
+        }
+        app.flush()?;
+    }
+    con.execute_batch(
+        "UPDATE file_touches SET touch_scope = t.touch_scope, repo_root = t.repo_root, \
+             repo_path = t.repo_path, repo_key = t.repo_key \
+         FROM _touch_scope t \
+         WHERE file_touches.path = t.path AND file_touches.touch_scope IS NULL; \
+         DROP TABLE _touch_scope;",
+    )?;
+    Ok(())
 }
 
 /// Fingerprint for the active schema mode.
@@ -367,6 +442,11 @@ fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
         ""
     } else {
         ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT,\n            cost_usd DOUBLE,\n            cost_source VARCHAR"
+    };
+    let touches_extra = if schema_v1 {
+        ""
+    } else {
+        ",\n            touch_scope VARCHAR,\n            repo_root VARCHAR,\n            repo_path VARCHAR,\n            repo_key VARCHAR,\n            path_original VARCHAR"
     };
 
     let sql = format!(
@@ -427,7 +507,7 @@ fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
             op VARCHAR,
             collection_method VARCHAR,
             fidelity VARCHAR,
-            ts TIMESTAMP
+            ts TIMESTAMP{touches_extra}
         );
         "
     );
@@ -449,7 +529,8 @@ fn create_indexes_and_views(con: &Connection, schema_v1: bool) -> anyhow::Result
     let source_idx = if schema_v1 {
         ""
     } else {
-        "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source_id);"
+        "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source_id);
+        CREATE INDEX IF NOT EXISTS idx_touch_repo_key ON file_touches(repo_key);"
     };
     let sql = format!(
         r"
@@ -690,11 +771,11 @@ fn append_tool_call_row(
     Ok(())
 }
 
-fn append_file_touches(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
+fn append_file_touches(con: &Connection, emits: &[Emit], schema_v1: bool) -> anyhow::Result<()> {
     let mut app = con.appender("file_touches")?;
     for emit in emits {
         for r in &emit.file_touches {
-            append_file_touch_row(&mut app, r)?;
+            append_file_touch_row(&mut app, r, schema_v1)?;
         }
     }
     app.flush()?;
@@ -704,8 +785,9 @@ fn append_file_touches(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
 fn append_file_touch_row(
     app: &mut duckdb::Appender<'_>,
     r: &FileTouchRow,
+    schema_v1: bool,
 ) -> anyhow::Result<()> {
-    let vals = [
+    let mut vals = vec![
         opt_str_value(r.call_id.as_deref()),
         opt_str_value(r.step_id.as_deref()),
         DuckValue::Text(r.session_id.clone()),
@@ -717,6 +799,13 @@ fn append_file_touch_row(
         DuckValue::Text(r.fidelity.clone()),
         ts_value(r.ts),
     ];
+    if !schema_v1 {
+        vals.push(opt_str_value(r.touch_scope.as_deref()));
+        vals.push(opt_str_value(r.repo_root.as_deref()));
+        vals.push(opt_str_value(r.repo_path.as_deref()));
+        vals.push(opt_str_value(r.repo_key.as_deref()));
+        vals.push(opt_str_value(r.path_original.as_deref()));
+    }
     app.append_row(duckdb::appender_params_from_iter(vals))?;
     Ok(())
 }
@@ -963,7 +1052,7 @@ impl FullStreamLoader {
             &self.extra_models,
         )?;
         append_tool_calls(con, emits)?;
-        append_file_touches(con, emits)?;
+        append_file_touches(con, emits, self.schema_v1)?;
         Ok(())
     }
 
@@ -1082,6 +1171,7 @@ impl IncrementalStreamLoader {
             false
         } else {
             ensure_step_cost_columns(&con)?;
+            ensure_touch_scope_columns(&con)?;
             con_has_provenance(&con)?
         };
         let mut extra_models = HashMap::new();
@@ -1151,7 +1241,7 @@ impl IncrementalStreamLoader {
                 &self.extra_models,
             )?;
             append_tool_calls(con, emits)?;
-            append_file_touches(con, emits)?;
+            append_file_touches(con, emits, self.schema_v1)?;
         }
         Ok(())
     }
@@ -1417,6 +1507,8 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
             con.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {col} {ty}"))?;
         }
     }
+    ensure_touch_scope_columns(&con)?;
+    backfill_touch_scope(&con)?;
     create_indexes_and_views(&con, false)?;
     assert_unique_keys(&con)?;
     con.execute_batch("COMMIT")?;
