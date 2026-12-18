@@ -703,13 +703,13 @@ pub trait Store: Send + Sync {
         bail!("Store::session_cards not implemented")
     }
 
-    /// The sessions that worked on one card, most recently seen first. With
+    /// Every session that worked on one card, most recently seen first. With
     /// `board`, only links naming that board count; without it, every board.
+    /// There is no limit here: the caller filters by root first, then cuts.
     fn card_sessions(
         &self,
         _board: Option<&str>,
         _card: &str,
-        _limit: usize,
     ) -> anyhow::Result<Vec<crate::cards::CardLink>> {
         bail!("Store::card_sessions not implemented")
     }
@@ -746,7 +746,9 @@ impl LocalDuckDbStore {
         let mut args: Vec<DuckValue> = Vec::new();
         let mut branch = |table: &str, body: &str, base: &str| {
             let mut sql = format!(
-                "SELECT session_id, agent, '{table}', {body}, {raw}, ts::VARCHAR \
+                "SELECT session_id, agent, '{table}', {body}, {raw}, ts::VARCHAR, \
+                        (SELECT s.project FROM sessions s \
+                         WHERE s.session_id = {table}.session_id LIMIT 1) \
                  FROM {table} WHERE {base} AND {body} IS NOT NULL",
                 raw = if table == "steps" { "NULL" } else { "raw_tool" },
             );
@@ -781,6 +783,7 @@ impl LocalDuckDbStore {
             let body: String = r.get(3)?;
             let raw_tool: Option<String> = r.get(4)?;
             let ts: Option<String> = r.get(5)?;
+            let project: Option<String> = r.get(6)?;
             let (found, method) = if table == "steps" {
                 (wake_header(&body), crate::cards::METHOD_HEADER)
             } else {
@@ -797,6 +800,7 @@ impl LocalDuckDbStore {
                     card,
                     method,
                     ts,
+                    project,
                 });
             }
         }
@@ -832,7 +836,6 @@ impl Store for LocalDuckDbStore {
         &self,
         board: Option<&str>,
         card: &str,
-        limit: usize,
     ) -> anyhow::Result<Vec<crate::cards::CardLink>> {
         if !crate::cards::valid_id(card) {
             bail!("invalid card id");
@@ -840,11 +843,15 @@ impl Store for LocalDuckDbStore {
         let mentions = self
             .card_mentions(None, Some(card))?
             .into_iter()
-            .filter(|m| m.card == card && board.is_none_or(|b| m.board.as_deref() == Some(b)))
+            .filter(|m| m.card == card)
             .collect();
-        let mut links = crate::cards::aggregate(mentions);
+        // Filter by board after folding, so a mention without a board that
+        // joined its session's one board link counts for that board.
+        let mut links: Vec<_> = crate::cards::aggregate(mentions)
+            .into_iter()
+            .filter(|l| board.is_none_or(|b| l.board.as_deref() == Some(b)))
+            .collect();
         links.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-        links.truncate(usize::try_from(clamp_limit(limit)).unwrap_or(1000));
         Ok(links)
     }
 

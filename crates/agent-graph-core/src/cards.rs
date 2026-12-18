@@ -54,23 +54,66 @@ pub fn wake_header(text: &str) -> Option<(Option<String>, String)> {
     Some((board, card))
 }
 
-/// Whether a tool call's raw name is one of the board's tools.
+/// The board's tools that act on a card.
+const CARD_TOOLS: [&str; 4] = ["claim", "heartbeat", "transition", "link"];
+
+/// Whether a tool call's raw name is one of the board's card tools: a name
+/// whose last segment is a card tool and whose earlier segments name the
+/// caravanserai server, as in `mcp__caravanserai__claim` or
+/// `caravanserai.transition`.
 #[must_use]
 pub fn is_board_tool(raw_tool: &str) -> bool {
-    raw_tool.to_ascii_lowercase().contains("caravanserai")
+    let lower = raw_tool.to_ascii_lowercase();
+    let segments: Vec<&str> = lower
+        .split(['_', '.', '/', ':'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segments.split_last() {
+        Some((last, rest)) => CARD_TOOLS.contains(last) && rest.contains(&"caravanserai"),
+        None => false,
+    }
 }
 
 /// The board and card a board tool call names, read from its stored
-/// argument preview (a JSON object with `card_id` and `board`).
+/// argument preview (a JSON object with `card_id` and `board`). The text
+/// policy cuts long previews, which leaves the JSON unclosed; then the two
+/// fields are read straight from the text.
 #[must_use]
 pub fn tool_card(raw_tool: &str, arg_preview: &str) -> Option<(Option<String>, String)> {
     if !is_board_tool(raw_tool) {
         return None;
     }
-    let args: Value = serde_json::from_str(arg_preview).ok()?;
-    let card = id(args.get("card_id")?.as_str()?)?;
-    let board = args.get("board").and_then(Value::as_str).and_then(id);
+    if let Ok(args) = serde_json::from_str::<Value>(arg_preview) {
+        let card = id(args.get("card_id")?.as_str()?)?;
+        let board = args.get("board").and_then(Value::as_str).and_then(id);
+        return Some((board, card));
+    }
+    let card = id(&string_field(arg_preview, "card_id")?)?;
+    let board = string_field(arg_preview, "board").and_then(|b| id(&b));
     Some((board, card))
+}
+
+/// The string value of `"key": "value"` in JSON text that may be cut short.
+/// A key that is itself quoted inside another string (`\"key\"`) does not
+/// count, and a value with an escape or no closing quote gives `None`.
+fn string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(at) = text[from..].find(&needle) {
+        let start = from + at;
+        from = start + needle.len();
+        if text[..start].ends_with('\\') {
+            continue;
+        }
+        let rest = text[from..].trim_start().strip_prefix(':')?;
+        let rest = rest.trim_start().strip_prefix('"')?;
+        let end = rest.find(['"', '\\'])?;
+        if rest[end..].starts_with('\\') {
+            return None;
+        }
+        return Some(rest[..end].to_string());
+    }
+    None
 }
 
 /// One stored row that names a card.
@@ -82,6 +125,9 @@ pub struct CardMention {
     pub card: String,
     pub method: &'static str,
     pub ts: Option<String>,
+    /// The session's project, for filtering links by root before any
+    /// further reads.
+    pub project: Option<String>,
 }
 
 /// A session's link to one card, from every row of the session that names it.
@@ -89,6 +135,10 @@ pub struct CardMention {
 pub struct CardLink {
     pub session_id: String,
     pub agent: String,
+    /// The session's project. Not serialized: callers redact and show it
+    /// with the session, not with the link.
+    #[serde(skip)]
+    pub project: Option<String>,
     pub board: Option<String>,
     pub card: String,
     /// The collection methods that found it, sorted: `header`, `tool_arg`.
@@ -100,15 +150,39 @@ pub struct CardLink {
 }
 
 /// Fold mentions into one link per session, board and card, sorted by
-/// session, board and card.
+/// session, board and card. A mention that names no board joins the
+/// session's link to that card when exactly one board names it; with none
+/// or several, it stays a link of its own.
 #[must_use]
-pub fn aggregate(mentions: Vec<CardMention>) -> Vec<CardLink> {
+pub fn aggregate(mut mentions: Vec<CardMention>) -> Vec<CardLink> {
+    let mut boards: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for m in &mentions {
+        if let Some(b) = m.board.as_deref() {
+            let seen = boards.entry((&m.session_id, &m.card)).or_default();
+            if !seen.contains(&b) {
+                seen.push(b);
+            }
+        }
+    }
+    let sole: BTreeMap<(String, String), String> = boards
+        .into_iter()
+        .filter_map(|((s, c), b)| {
+            (b.len() == 1).then(|| ((s.to_string(), c.to_string()), b[0].to_string()))
+        })
+        .collect();
+    for m in &mut mentions {
+        if m.board.is_none() {
+            m.board = sole.get(&(m.session_id.clone(), m.card.clone())).cloned();
+        }
+    }
+
     let mut links: BTreeMap<(String, Option<String>, String), CardLink> = BTreeMap::new();
     for m in mentions {
         let key = (m.session_id.clone(), m.board.clone(), m.card.clone());
         let link = links.entry(key).or_insert_with(|| CardLink {
             session_id: m.session_id,
             agent: m.agent,
+            project: m.project,
             board: m.board,
             card: m.card,
             methods: Vec::new(),
@@ -234,6 +308,7 @@ mod tests {
             card: card.to_string(),
             method,
             ts: Some(ts.to_string()),
+            project: None,
         };
         let links = aggregate(vec![
             m("s1", "THE-1", METHOD_TOOL_ARG, "2026-12-18 10:05:00"),
@@ -257,6 +332,76 @@ mod tests {
         assert_eq!(l.first_seen.as_deref(), Some("2026-12-18 10:00:00"));
         assert_eq!(l.last_seen.as_deref(), Some("2026-12-18 10:09:00"));
         assert_eq!(links[2].card, "THE-2");
+    }
+
+    #[test]
+    fn a_preview_cut_by_the_text_policy_still_names_its_card() {
+        // The text policy keeps the first 2,000 characters of a tool's
+        // arguments, which leaves the JSON unclosed.
+        let full = format!(
+            r#"{{"board": "{BOARD}", "card_id": "THE-9", "note": "{}"}}"#,
+            "x".repeat(3000)
+        );
+        let cut: String = full.chars().take(2000).collect();
+        assert_eq!(
+            tool_card("mcp__caravanserai__transition", &cut),
+            Some((Some(BOARD.to_string()), "THE-9".to_string()))
+        );
+        // A card_id quoted inside another argument's string is not one.
+        let quoted = format!(
+            r#"{{"note": "set \"card_id\": \"THE-3\" then {}"#,
+            "x".repeat(50)
+        );
+        assert_eq!(tool_card("mcp__caravanserai__link", &quoted), None);
+    }
+
+    #[test]
+    fn only_the_boards_card_tools_count() {
+        for tool in [
+            "mcp__caravanserai__claim",
+            "mcp__caravanserai__heartbeat",
+            "caravanserai.transition",
+            "Caravanserai/link",
+        ] {
+            assert!(is_board_tool(tool), "{tool}");
+        }
+        for tool in [
+            "mcp__caravanserai__read_card",
+            "mcp__caravanserai__inbox",
+            "caravanserai_claim_report",
+            "mcp__other__claim",
+        ] {
+            assert!(!is_board_tool(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_mention_without_a_board_joins_the_one_board_link_it_matches() {
+        let m = |board: Option<&str>, ts: &str| CardMention {
+            session_id: "s1".to_string(),
+            agent: "claude".to_string(),
+            board: board.map(str::to_string),
+            card: "THE-1".to_string(),
+            method: METHOD_HEADER,
+            ts: Some(ts.to_string()),
+            project: None,
+        };
+        let links = aggregate(vec![
+            m(None, "2026-12-18 10:00:00"),
+            m(Some(BOARD), "2026-12-18 10:05:00"),
+        ]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].board.as_deref(), Some(BOARD));
+        assert_eq!(links[0].mentions, 2);
+        assert_eq!(links[0].first_seen.as_deref(), Some("2026-12-18 10:00:00"));
+
+        // With two boards it is unclear which one it means, so it stays apart.
+        let links = aggregate(vec![
+            m(None, "2026-12-18 10:00:00"),
+            m(Some(BOARD), "2026-12-18 10:05:00"),
+            m(Some("other"), "2026-12-18 10:06:00"),
+        ]);
+        assert_eq!(links.len(), 3);
     }
 
     #[test]

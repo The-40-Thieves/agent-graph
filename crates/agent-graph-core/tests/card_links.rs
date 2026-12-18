@@ -84,8 +84,9 @@ fn call(session_id: &str, n: i64, raw_tool: &str, args: &str, at: i64) -> ToolCa
 
 /// Root A holds `s-a1` (header and tool call on board b1), `s-a2` (the same
 /// card ID on board b2), and `s-a3` (the header text quoted mid-message, which
-/// is not a link). Root B holds `s-b1`, a link to the same card.
-fn seed(tmp: &Path) -> McpService {
+/// is not a link). Root B holds `s-b1`, a link to the same card, and `extra_b`
+/// more sessions in root B that claim the card later than any in root A.
+fn seed(tmp: &Path, extra_b: usize) -> McpService {
     let out_dir = tmp.join("ag_out");
     let repo_a = tmp.join("repo");
     let repo_b = tmp.join("repo2");
@@ -95,6 +96,7 @@ fn seed(tmp: &Path) -> McpService {
     let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
     let proj_b = normalize_path(Some(&repo_b.to_string_lossy())).unwrap();
 
+    let extra: Vec<String> = (0..extra_b).map(|i| format!("s-bx{i}")).collect();
     let header = "caravanserai-card: C-1\ncaravanserai-board: b1\n\nPick up the card.";
     let emit = Emit {
         sessions: vec![
@@ -102,7 +104,10 @@ fn seed(tmp: &Path) -> McpService {
             session("s-a2", &proj_a),
             session("s-a3", &proj_a),
             session("s-b1", &proj_b),
-        ],
+        ]
+        .into_iter()
+        .chain(extra.iter().map(|id| session(id, &proj_b)))
+        .collect(),
         steps: vec![
             user_step("s-a1", 0, header, 1),
             user_step("s-a3", 0, "see caravanserai-card: C-1 for context", 1),
@@ -124,7 +129,18 @@ fn seed(tmp: &Path) -> McpService {
                 9,
             ),
             call("s-a3", 1, "Bash", r#"{"card_id":"C-1"}"#, 2),
-        ],
+        ]
+        .into_iter()
+        .chain(extra.iter().map(|id| {
+            call(
+                id,
+                1,
+                "mcp__caravanserai__claim",
+                r#"{"board":"b1","card_id":"C-1"}"#,
+                20,
+            )
+        }))
+        .collect(),
         file_touches: Vec::new(),
         redactions: BTreeMap::new(),
         secret_findings: Vec::new(),
@@ -190,7 +206,7 @@ fn sessions_of(data: &Value) -> Vec<String> {
 #[test]
 fn card_sessions_lists_only_links_in_the_callers_roots() {
     let tmp = TempDir::new().unwrap();
-    let svc = seed(tmp.path());
+    let svc = seed(tmp.path(), 0);
 
     let all = svc.card_sessions(&CardSessionsRequest {
         credential: cred("alice"),
@@ -213,9 +229,25 @@ fn card_sessions_lists_only_links_in_the_callers_roots() {
 }
 
 #[test]
+fn links_in_other_roots_do_not_crowd_out_the_callers_own() {
+    // More than 1,000 newer links sit in bob's root; alice's older ones
+    // must still come back.
+    let tmp = TempDir::new().unwrap();
+    let svc = seed(tmp.path(), 1001);
+
+    let resp = svc.card_sessions(&CardSessionsRequest {
+        credential: cred("alice"),
+        card: "C-1".to_string(),
+        ..Default::default()
+    });
+    assert!(resp.ok, "{:?}", resp.error);
+    assert_eq!(sessions_of(resp.data.as_ref().unwrap()), ["s-a2", "s-a1"]);
+}
+
+#[test]
 fn card_sessions_with_a_board_keeps_that_boards_links() {
     let tmp = TempDir::new().unwrap();
-    let svc = seed(tmp.path());
+    let svc = seed(tmp.path(), 0);
 
     let resp = svc.card_sessions(&CardSessionsRequest {
         credential: cred("alice"),
@@ -236,7 +268,7 @@ fn card_sessions_with_a_board_keeps_that_boards_links() {
 #[test]
 fn card_sessions_refuses_an_id_outside_the_grammar() {
     let tmp = TempDir::new().unwrap();
-    let svc = seed(tmp.path());
+    let svc = seed(tmp.path(), 0);
 
     let resp = svc.card_sessions(&CardSessionsRequest {
         credential: cred("alice"),
@@ -250,7 +282,7 @@ fn card_sessions_refuses_an_id_outside_the_grammar() {
 #[test]
 fn get_session_names_the_cards_a_session_worked_on() {
     let tmp = TempDir::new().unwrap();
-    let svc = seed(tmp.path());
+    let svc = seed(tmp.path(), 0);
 
     let resp = svc.get_session(&GetSessionRequest {
         credential: cred("alice"),

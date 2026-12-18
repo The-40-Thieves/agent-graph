@@ -1723,11 +1723,12 @@ impl McpService {
             Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
         };
         // Read every link, then keep the ones in the caller's roots, so a
-        // limit counts only sessions the caller may see.
+        // limit counts only sessions the caller may see. Links whose
+        // project is outside every root go before any per-session read.
         let links = match self
             .ctx
             .store
-            .card_sessions(req.board.as_deref(), &req.card, 1000)
+            .card_sessions(req.board.as_deref(), &req.card)
         {
             Ok(l) => l,
             Err(e) => {
@@ -1738,7 +1739,12 @@ impl McpService {
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
         let mut redaction_hits = 0usize;
         let mut out = Vec::new();
-        for link in links {
+        let candidates = links.into_iter().filter(|l| {
+            l.project
+                .as_deref()
+                .is_some_and(|p| Self::path_matching_root_canon(&roots, p).is_some())
+        });
+        for link in candidates {
             if out.len() >= limit {
                 break;
             }
