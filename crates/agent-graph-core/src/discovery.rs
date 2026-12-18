@@ -38,6 +38,7 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "OPENCODE_DATA_DIR",
     "OPENCODE_HOME",
     "COPILOT_HOME",
+    "CARAVANSERAI_EVENT_LOG",
     "CURSOR_HOME",
     "QWEN_HOME",
     "JUNIE_HOME",
@@ -191,7 +192,7 @@ impl HostEnv {
             .map(|v| self.expand_home(v))
     }
 
-    fn env_paths(&self, key: &str) -> Vec<PathBuf> {
+    pub(crate) fn env_paths(&self, key: &str) -> Vec<PathBuf> {
         let Some(raw) = self.vars.get(key).map(String::as_str).map(str::trim) else {
             return Vec::new();
         };

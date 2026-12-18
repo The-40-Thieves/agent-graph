@@ -719,12 +719,74 @@ pub trait Store: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalDuckDbStore {
     pub db_path: PathBuf,
+    /// Where the caravanserai daemon's event logs are read for card links:
+    /// files or directories ([`crate::board_events::files`]). None by
+    /// default.
+    pub event_logs: Vec<PathBuf>,
 }
 
 impl LocalDuckDbStore {
     #[must_use]
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            event_logs: Vec::new(),
+        }
+    }
+
+    /// The same store, reading card links from the event logs under
+    /// `roots` as well.
+    #[must_use]
+    pub fn with_event_logs(mut self, roots: Vec<PathBuf>) -> Self {
+        self.event_logs = roots;
+        self
+    }
+
+    /// Card mentions from the event logs, for sessions this store holds:
+    /// the session's agent and project come from its stored row, and a line
+    /// naming a session not stored is skipped.
+    fn event_mentions(
+        &self,
+        con: &Connection,
+        session_id: Option<&str>,
+        card: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::cards::CardMention>> {
+        if self.event_logs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let links = crate::board_events::read(&self.event_logs, session_id, card);
+        if links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<&str> = links.iter().map(|l| l.session_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let marks = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT session_id, any_value(agent), any_value(project) FROM sessions \
+             WHERE session_id IN ({marks}) GROUP BY session_id"
+        );
+        let mut stmt = con.prepare(&sql)?;
+        let mut rows = stmt.query(duckdb::params_from_iter(ids))?;
+        let mut known: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            known.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+        }
+        Ok(links
+            .into_iter()
+            .filter_map(|l| {
+                let (agent, project) = known.get(&l.session_id)?.clone();
+                Some(crate::cards::CardMention {
+                    session_id: l.session_id,
+                    agent,
+                    board: l.board,
+                    card: l.card,
+                    method: crate::cards::METHOD_EVENT_LOG,
+                    ts: l.ts,
+                    project,
+                })
+            })
+            .collect())
     }
 
     fn open_ro(&self) -> anyhow::Result<Connection> {
@@ -804,6 +866,9 @@ impl LocalDuckDbStore {
                 });
             }
         }
+        drop(rows);
+        drop(stmt);
+        out.extend(self.event_mentions(&con, session_id, needle)?);
         Ok(out)
     }
 }
@@ -2088,7 +2153,14 @@ impl HostContext {
         Ok(Self {
             identity: Arc::new(LocalIdentity::default()),
             roots: Arc::new(roots),
-            store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
+            store: Arc::new(
+                LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb")).with_event_logs(
+                    crate::board_events::roots(&crate::discovery::HostEnv::from_system())
+                        .into_iter()
+                        .map(|r| r.path)
+                        .collect(),
+                ),
+            ),
             signer: Arc::new(NoopSigner),
             redactor: Arc::new(BuiltinRedactionPolicy),
             embedder: Arc::new(NoopEmbedder),

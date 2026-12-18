@@ -4752,6 +4752,23 @@ impl McpService {
             })
             .collect();
 
+        // Where card links are read from the caravanserai daemon's event
+        // logs: each root, whether it exists, and its log files.
+        let event_logs: Vec<Value> = crate::board_events::roots(&env)
+            .into_iter()
+            .filter_map(|r| {
+                let exists = r.path.exists();
+                (req.include_missing || exists).then(|| {
+                    json!({
+                        "path": self.redact_str(&r.path.to_string_lossy(), &mut redaction_hits),
+                        "source": r.source,
+                        "exists": exists,
+                        "file_count": crate::board_events::files(&r.path).len(),
+                    })
+                })
+            })
+            .collect();
+
         let data = json!({
             "platform": report.platform.as_str(),
             "home_dir": home_str,
@@ -4760,6 +4777,7 @@ impl McpService {
             "total_vendors": report.total_vendors,
             "total_files": report.total_files,
             "vendors": vendors,
+            "caravanserai_event_logs": event_logs,
         });
 
         self.finish_ok("discover", &caller, None, redaction_hits, data, &req.budget)

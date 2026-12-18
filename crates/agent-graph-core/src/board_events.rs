@@ -1,0 +1,272 @@
+//! The caravanserai daemon's event log, read for card links.
+//!
+//! The daemon can write one JSON line per board event it saw or made
+//! (`events.jsonl`, rotated by size to `events.1.jsonl`, `events.2.jsonl`
+//! and on). A line that names a `session` and a `card` links that session
+//! to the card: a write the session committed through the daemon (`sent`),
+//! or a pickup the daemon released because the session lost the card
+//! (`released`). Lines with no session (`delivered`) name no stored session
+//! and are skipped. The files are read at query time, like the other card
+//! links, so no table is added and rotated files are seen as they appear.
+//!
+//! Where the files are: each path in `CARAVANSERAI_EVENT_LOG` (a file or a
+//! directory; several are split like `PATH`), then the default directory,
+//! `caravanserai` under the platform's state directory
+//! (`$XDG_STATE_HOME`, `~/Library/Application Support`, `%LOCALAPPDATA%`).
+
+use crate::discovery::{HostEnv, HostPlatform};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+/// The variable naming event log files or directories.
+pub const EVENT_LOG_ENV: &str = "CARAVANSERAI_EVENT_LOG";
+
+/// The live file's name in a directory root.
+const DEFAULT_FILE: &str = "events.jsonl";
+
+/// A place event logs are looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventLogRoot {
+    pub path: PathBuf,
+    /// `env` (from [`EVENT_LOG_ENV`]) or `default`.
+    pub source: String,
+}
+
+/// The default directory: `caravanserai` under the platform's state
+/// directory.
+#[must_use]
+pub fn default_dir(env: &HostEnv) -> PathBuf {
+    let base = match env.platform {
+        HostPlatform::Linux => env.xdg_state_home(),
+        HostPlatform::MacOs => env.macos_app_support(),
+        HostPlatform::Windows => env.windows_local_appdata(),
+    };
+    base.join("caravanserai")
+}
+
+/// Where to look, in order: [`EVENT_LOG_ENV`], then [`default_dir`].
+#[must_use]
+pub fn roots(env: &HostEnv) -> Vec<EventLogRoot> {
+    let mut out: Vec<EventLogRoot> = env
+        .env_paths(EVENT_LOG_ENV)
+        .into_iter()
+        .map(|path| EventLogRoot {
+            path,
+            source: "env".to_string(),
+        })
+        .collect();
+    let default = default_dir(env);
+    if !out.iter().any(|r| r.path == default) {
+        out.push(EventLogRoot {
+            path: default,
+            source: "default".to_string(),
+        });
+    }
+    out
+}
+
+/// Whether `name` is the live file `<stem>.<ext>` or a rotated one,
+/// `<stem>.<n>.<ext>`.
+fn is_log_name(name: &str, stem: &str, ext: &str) -> bool {
+    if ext.is_empty() {
+        // `<stem>` and `<stem>.<n>`.
+        return name == stem
+            || name
+                .strip_prefix(stem)
+                .and_then(|r| r.strip_prefix('.'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_suffix(ext)) else {
+        return false;
+    };
+    let Some(mid) = rest.strip_prefix('.') else {
+        return false;
+    };
+    // `.` alone (the live file, as `<stem>.<ext>` leaves one dot), or
+    // `.<digits>.`.
+    mid.is_empty()
+        || mid
+            .strip_suffix('.')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The log files under `root`: a directory's `events.jsonl` and its rotated
+/// files, or a file and its rotated siblings. Sorted, oldest rotation last.
+/// A missing root has none.
+#[must_use]
+pub fn files(root: &Path) -> Vec<PathBuf> {
+    let (dir, name) = if root.is_dir() {
+        (root.to_path_buf(), DEFAULT_FILE.to_string())
+    } else {
+        match (root.parent(), root.file_name()) {
+            (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().into_owned()),
+            _ => return Vec::new(),
+        }
+    };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), e.to_string()),
+        None => (name.clone(), String::new()),
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| is_log_name(&e.file_name().to_string_lossy(), &stem, &ext))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// One line that links a session to a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLink {
+    pub session_id: String,
+    pub board: Option<String>,
+    pub card: String,
+    /// `sent` or `released`.
+    pub event: String,
+    pub kind: Option<String>,
+    /// The board time of the write, as `YYYY-MM-DD HH:MM:SS[.fff]` (UTC),
+    /// the form stored timestamps are read in.
+    pub ts: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    event: Option<String>,
+    board: Option<String>,
+    card: Option<String>,
+    session: Option<String>,
+    kind: Option<String>,
+    committed_at: Option<i64>,
+    at: Option<i64>,
+}
+
+fn ts_of(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.naive_utc().to_string())
+}
+
+/// The links in the files under `roots`, narrowed to one session or one
+/// card. A line that does not parse, or whose IDs are outside the board's
+/// grammar, is skipped. An unreadable file is skipped.
+#[must_use]
+pub fn read(roots: &[PathBuf], session_id: Option<&str>, card: Option<&str>) -> Vec<EventLink> {
+    let mut out = Vec::new();
+    for root in roots {
+        for file in files(root) {
+            let Ok(f) = std::fs::File::open(&file) else {
+                continue;
+            };
+            for text in BufReader::new(f).lines().map_while(Result::ok) {
+                // Cheap filters before parsing.
+                if session_id.is_some_and(|s| !text.contains(s))
+                    || card.is_some_and(|c| !text.contains(c))
+                {
+                    continue;
+                }
+                let Ok(l) = serde_json::from_str::<Line>(&text) else {
+                    continue;
+                };
+                let (Some(session), Some(c)) = (l.session, l.card) else {
+                    continue;
+                };
+                if !crate::cards::valid_id(&c)
+                    || session.is_empty()
+                    || session_id.is_some_and(|s| s != session)
+                    || card.is_some_and(|x| x != c)
+                {
+                    continue;
+                }
+                out.push(EventLink {
+                    session_id: session,
+                    board: l.board.filter(|b| crate::cards::valid_id(b)),
+                    card: c,
+                    event: l.event.unwrap_or_default(),
+                    kind: l.kind,
+                    ts: l.committed_at.or(l.at).and_then(ts_of),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn env(platform: HostPlatform, vars: &[(&str, &str)]) -> HostEnv {
+        let vars: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        HostEnv::synthetic(platform, "/home/u", vars)
+    }
+
+    #[test]
+    fn the_default_dir_follows_the_platform() {
+        assert_eq!(
+            default_dir(&env(HostPlatform::Linux, &[])),
+            Path::new("/home/u/.local/state/caravanserai")
+        );
+        assert_eq!(
+            default_dir(&env(HostPlatform::Linux, &[("XDG_STATE_HOME", "/s")])),
+            Path::new("/s/caravanserai")
+        );
+        assert_eq!(
+            default_dir(&env(HostPlatform::MacOs, &[])),
+            Path::new("/home/u/Library/Application Support/caravanserai")
+        );
+        assert_eq!(
+            default_dir(&env(HostPlatform::Windows, &[("LOCALAPPDATA", "/l")])),
+            Path::new("/l/caravanserai")
+        );
+    }
+
+    #[test]
+    fn the_env_paths_come_first() {
+        let e = env(HostPlatform::Linux, &[(EVENT_LOG_ENV, "/a/ev.jsonl:/b")]);
+        let r = roots(&e);
+        let got: Vec<(&Path, &str)> = r
+            .iter()
+            .map(|r| (r.path.as_path(), r.source.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Path::new("/a/ev.jsonl"), "env"),
+                (Path::new("/b"), "env"),
+                (Path::new("/home/u/.local/state/caravanserai"), "default"),
+            ]
+        );
+    }
+
+    #[test]
+    fn log_names_are_the_live_file_and_numbered_rotations() {
+        for ok in ["events.jsonl", "events.1.jsonl", "events.12.jsonl"] {
+            assert!(is_log_name(ok, "events", "jsonl"), "{ok}");
+        }
+        assert!(is_log_name("ev", "ev", "") && is_log_name("ev.3", "ev", ""));
+        assert!(!is_log_name("ev.x", "ev", ""));
+        for no in [
+            "events.x.jsonl",
+            "events..jsonl",
+            "events.1.json",
+            "eventsjsonl",
+            "other.jsonl",
+            "events.jsonl.bak",
+        ] {
+            assert!(!is_log_name(no, "events", "jsonl"), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_line_time_is_read_as_utc() {
+        assert_eq!(ts_of(1_500).as_deref(), Some("1970-01-01 00:00:01.500"));
+    }
+}
