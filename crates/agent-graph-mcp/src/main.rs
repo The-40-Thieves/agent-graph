@@ -6,7 +6,8 @@ use agent_graph_core::host::{
     StaticKeySpec,
 };
 use agent_graph_core::mcp_service::{
-    AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, DescribeSurfaceRequest,
+    AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, CardSessionsRequest,
+    DescribeSurfaceRequest,
     DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
     HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
     McpService, SearchRequest, ToolResponse, VerifyPrRequest,
@@ -134,6 +135,19 @@ struct ListSessionsParams {
     include_pruned: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CardSessionsParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    /// The card ID as the board shows it.
+    card: String,
+    /// Only links that name this board. Leave out to match the card on every board.
+    board: Option<String>,
+    limit: Option<usize>,
     max_tokens: Option<usize>,
     fields: Option<Vec<String>>,
 }
@@ -391,6 +405,21 @@ impl AgentGraphMcp {
             limit: p.limit,
             max_tool_chars: p.max_tool_chars,
             include_markdown: p.include_markdown,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers and board tool arguments.")]
+    fn card_sessions(&self, Parameters(p): Parameters<CardSessionsParams>) -> String {
+        serialize_response(&self.service.card_sessions(&CardSessionsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            card: p.card,
+            board: p.board,
+            limit: p.limit,
             budget: BudgetOptions {
                 max_tokens: p.max_tokens,
                 fields: p.fields,

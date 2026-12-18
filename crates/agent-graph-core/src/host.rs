@@ -696,6 +696,23 @@ pub trait Store: Send + Sync {
     ) -> anyhow::Result<Vec<crate::search::RelatedSessionRecord>> {
         bail!("Store::related_sessions not implemented")
     }
+
+    /// The board cards one session worked on, read from its wake prompt
+    /// header and its board tool calls.
+    fn session_cards(&self, _session_id: &str) -> anyhow::Result<Vec<crate::cards::CardLink>> {
+        bail!("Store::session_cards not implemented")
+    }
+
+    /// Every session that worked on one card, most recently seen first. With
+    /// `board`, only links naming that board count; without it, every board.
+    /// There is no limit here: the caller filters by root first, then cuts.
+    fn card_sessions(
+        &self,
+        _board: Option<&str>,
+        _card: &str,
+    ) -> anyhow::Result<Vec<crate::cards::CardLink>> {
+        bail!("Store::card_sessions not implemented")
+    }
 }
 
 /// Read-only local DuckDB store implementing [`Store`] with parameterized SQL queries.
@@ -715,6 +732,79 @@ impl LocalDuckDbStore {
             bail!("database not found: {}", self.db_path.display());
         }
         open_duckdb_readonly_resilient(&self.db_path)
+    }
+
+    /// Every card mention in stored rows, narrowed by SQL to one session or
+    /// to rows containing `needle`, then parsed exactly in Rust.
+    fn card_mentions(
+        &self,
+        session_id: Option<&str>,
+        needle: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::cards::CardMention>> {
+        use crate::cards::{tool_card, wake_header, CardMention, CARD_LINE};
+        let con = self.open_ro()?;
+        let mut args: Vec<DuckValue> = Vec::new();
+        let mut branch = |table: &str, body: &str, base: &str| {
+            let mut sql = format!(
+                "SELECT session_id, agent, '{table}', {body}, {raw}, ts::VARCHAR, \
+                        (SELECT s.project FROM sessions s \
+                         WHERE s.session_id = {table}.session_id LIMIT 1) \
+                 FROM {table} WHERE {base} AND {body} IS NOT NULL",
+                raw = if table == "steps" { "NULL" } else { "raw_tool" },
+            );
+            if let Some(s) = session_id {
+                sql.push_str(" AND session_id = ?");
+                args.push(DuckValue::Text(s.to_string()));
+            }
+            if let Some(n) = needle {
+                sql.push_str(&format!(" AND contains({body}, ?)"));
+                args.push(DuckValue::Text(n.to_string()));
+            }
+            sql
+        };
+        let steps = branch(
+            "steps",
+            "text",
+            &format!("role = 'user' AND contains(text, '{CARD_LINE}')"),
+        );
+        let calls = branch(
+            "tool_calls",
+            "arg_preview",
+            "contains(lower(raw_tool), 'caravanserai') AND contains(arg_preview, 'card_id')",
+        );
+        let sql = format!("{steps} UNION ALL {calls}");
+        let mut stmt = con.prepare(&sql)?;
+        let mut rows = stmt.query(duckdb::params_from_iter(args))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let session_id: String = r.get(0)?;
+            let agent: String = r.get(1)?;
+            let table: String = r.get(2)?;
+            let body: String = r.get(3)?;
+            let raw_tool: Option<String> = r.get(4)?;
+            let ts: Option<String> = r.get(5)?;
+            let project: Option<String> = r.get(6)?;
+            let (found, method) = if table == "steps" {
+                (wake_header(&body), crate::cards::METHOD_HEADER)
+            } else {
+                (
+                    tool_card(raw_tool.as_deref().unwrap_or_default(), &body),
+                    crate::cards::METHOD_TOOL_ARG,
+                )
+            };
+            if let Some((board, card)) = found {
+                out.push(CardMention {
+                    session_id,
+                    agent,
+                    board,
+                    card,
+                    method,
+                    ts,
+                    project,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -736,6 +826,35 @@ fn normalized_key(raw: &str) -> String {
 }
 
 impl Store for LocalDuckDbStore {
+    fn session_cards(&self, session_id: &str) -> anyhow::Result<Vec<crate::cards::CardLink>> {
+        Ok(crate::cards::aggregate(
+            self.card_mentions(Some(session_id), None)?,
+        ))
+    }
+
+    fn card_sessions(
+        &self,
+        board: Option<&str>,
+        card: &str,
+    ) -> anyhow::Result<Vec<crate::cards::CardLink>> {
+        if !crate::cards::valid_id(card) {
+            bail!("invalid card id");
+        }
+        let mentions = self
+            .card_mentions(None, Some(card))?
+            .into_iter()
+            .filter(|m| m.card == card)
+            .collect();
+        // Filter by board after folding, so a mention without a board that
+        // joined its session's one board link counts for that board.
+        let mut links: Vec<_> = crate::cards::aggregate(mentions)
+            .into_iter()
+            .filter(|l| board.is_none_or(|b| l.board.as_deref() == Some(b)))
+            .collect();
+        links.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        Ok(links)
+    }
+
     fn counts(&self) -> anyhow::Result<TableCounts> {
         read_counts(&self.db_path)
     }
