@@ -374,8 +374,9 @@ fn detect_ephemeral_worktree_shape(norm_path: &str) -> Option<(String, String)> 
 fn is_ephemeral_path(norm_path: &str) -> bool {
     static DATED: OnceLock<Regex> = OnceLock::new();
     let lower = format!("{}/", norm_path.to_lowercase());
-    let dated = DATED
-        .get_or_init(|| Regex::new(r"/documents/codex/\d{4}-\d{2}-\d{2}[^/]*/").expect("valid regex"));
+    let dated = DATED.get_or_init(|| {
+        Regex::new(r"/documents/codex/\d{4}-\d{2}-\d{2}[^/]*/").expect("valid regex")
+    });
     if lower.contains("/.codex/worktrees/") || dated.is_match(&lower) {
         return true;
     }
@@ -420,6 +421,23 @@ fn repo_root_on_disk(
     found
 }
 
+/// `path` relative to `root`, `/`-separated, when it lies strictly under
+/// it. Folders are compared ignoring case and the rest is taken from `path`
+/// as written, so a name whose lower case differs in length keeps its form.
+fn path_under(root: &str, path: &str) -> Option<String> {
+    let root: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
+    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if path.len() <= root.len()
+        || !root
+            .iter()
+            .zip(&path)
+            .all(|(r, p)| r.to_lowercase() == p.to_lowercase())
+    {
+        return None;
+    }
+    Some(path[root.len()..].join("/"))
+}
+
 /// Mark where `ft` happened and fill its repository columns. `ft.path` is
 /// still the path as recorded; `mapped` is the logical path it becomes.
 ///
@@ -451,9 +469,9 @@ fn scope_touch(
         )
     } else if let Some(root) = repo_root_on_disk(mapped, repo_cache) {
         (TOUCH_SCOPE_REPO, Some(root))
-    } else if is_ephemeral_path(&recorded) || is_ephemeral_path(mapped) {
-        (TOUCH_SCOPE_EPHEMERAL, None)
     } else if let Some(root) = prior_root {
+        // Before the temp-path rule: a repository the source machine found
+        // stays one here, even when its checkout is not on this machine.
         let scope = match prior_scope.as_deref() {
             Some(TOUCH_SCOPE_EPHEMERAL) => TOUCH_SCOPE_EPHEMERAL,
             _ => TOUCH_SCOPE_REPO,
@@ -462,6 +480,8 @@ fn scope_touch(
             scope,
             Some(cfg.resolve_logical_path(source_id, agent, &root)),
         )
+    } else if is_ephemeral_path(&recorded) || is_ephemeral_path(mapped) {
+        (TOUCH_SCOPE_EPHEMERAL, None)
     } else {
         (TOUCH_SCOPE_OTHER, None)
     };
@@ -470,13 +490,7 @@ fn scope_touch(
     ft.repo_path = None;
     ft.repo_key = None;
     if let Some(root) = root {
-        let root_key = path_key(&root);
-        let mapped_key = path_key(mapped);
-        let rel = mapped_key
-            .strip_prefix(&root_key)
-            .and_then(|r| r.strip_prefix('/'))
-            .and_then(|r| mapped.get(mapped.len() - r.len()..));
-        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+        if let Some(rel) = path_under(&root, mapped) {
             ft.repo_key = Some(path_key(&format!("{root}::{rel}")));
             ft.repo_path = Some(rel.to_string());
         }

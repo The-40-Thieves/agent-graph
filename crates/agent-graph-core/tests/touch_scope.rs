@@ -116,6 +116,40 @@ fn codex_workspaces_and_temp_dirs_are_ephemeral_and_the_rest_is_other() {
 }
 
 #[test]
+fn a_pulled_repo_touch_under_tmp_keeps_its_repository() {
+    // The source machine found a repository at /tmp/clone; it is not on
+    // this machine, and its path matches the temp rule.
+    let mut row = touch("s-r", "/tmp/clone/src/a.rs");
+    row.touch_scope = Some(TOUCH_SCOPE_REPO.to_string());
+    row.repo_root = Some("/tmp/clone".to_string());
+    let mut emit = Emit {
+        file_touches: vec![row],
+        ..Default::default()
+    };
+    apply_provenance(&mut emit, &ProvenanceConfig::default(), "pc", "local");
+    let t = &emit.file_touches[0];
+    assert_eq!(t.touch_scope.as_deref(), Some(TOUCH_SCOPE_REPO));
+    assert_eq!(t.repo_root.as_deref(), Some("/tmp/clone"));
+    assert_eq!(t.repo_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(t.repo_key.as_deref(), Some("/tmp/clone::src/a.rs"));
+}
+
+#[test]
+fn a_name_whose_lower_case_changes_length_keeps_its_repo_path() {
+    // `İ` lower-cases to two characters, three bytes in all.
+    let (_tmp, main_repo, _wt) = repo_and_worktree();
+    let emit = scoped(&[format!("{}/src/İ.rs", slash(&main_repo))]);
+    let t = &emit.file_touches[0];
+    assert_eq!(t.repo_path.as_deref(), Some("src/İ.rs"));
+    assert!(
+        t.repo_key
+            .as_deref()
+            .unwrap()
+            .ends_with("::src/i\u{307}.rs")
+    );
+}
+
+#[test]
 fn the_scope_columns_are_stored() {
     let (tmp, main_repo, worktree) = repo_and_worktree();
     let emit = scoped(&[
