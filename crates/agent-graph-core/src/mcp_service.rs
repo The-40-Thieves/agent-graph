@@ -1796,6 +1796,11 @@ impl McpService {
         }
         let mut sessions = Vec::new();
         let mut files: BTreeMap<String, crate::host::RepoTouchRecord> = BTreeMap::new();
+        // Whether each repository is inside the caller's roots. A worktree
+        // folds to its main checkout, which may sit outside them; its key
+        // would name that checkout, so it is left out like any other path
+        // outside the roots.
+        let mut in_roots: BTreeMap<String, bool> = BTreeMap::new();
         for (link, sess, _) in visible {
             let touches = match self.ctx.store.session_repo_touches(&sess.session_id) {
                 Ok(t) => t,
@@ -1805,6 +1810,15 @@ impl McpService {
                 }
             };
             for t in touches {
+                let Some(repo_root) = t.repo_root.as_deref() else {
+                    continue;
+                };
+                let inside = *in_roots
+                    .entry(repo_root.to_string())
+                    .or_insert_with(|| Self::path_matching_root_canon(&roots, repo_root).is_some());
+                if !inside {
+                    continue;
+                }
                 match files.get(&t.repo_key) {
                     Some(seen) if seen.last_touched >= t.last_touched => {}
                     _ => {
@@ -1829,13 +1843,37 @@ impl McpService {
             files.truncate(MAX_CARD_TOUCH_FILES);
             extra.insert("files".to_string());
         }
+        // Paths are redacted as file_history redacts them. The key is
+        // lower-cased, which hides secrets from patterns that need their
+        // case, so it is rebuilt from the redacted root and path when either
+        // held one. A key that held a secret no longer matches its file;
+        // meta.redacted says so.
+        let mut redaction_hits = 0usize;
+        let files: Vec<Value> = files
+            .into_iter()
+            .map(|t| {
+                let before = redaction_hits;
+                let root = t.repo_root.as_deref().map(|r| self.redact_str(r, &mut redaction_hits));
+                let path = t.repo_path.as_deref().map(|p| self.redact_str(p, &mut redaction_hits));
+                let key = match (&root, &path) {
+                    (Some(r), Some(p)) if redaction_hits > before => path_key(&format!("{r}::{p}")),
+                    _ => self.redact_str(&t.repo_key, &mut redaction_hits),
+                };
+                json!({
+                    "repo_key": key,
+                    "repo_path": path,
+                    "touch_scope": t.touch_scope,
+                    "last_touched": t.last_touched,
+                })
+            })
+            .collect();
         let data = json!({
             "card": req.card,
             "board": req.board,
             "sessions": sessions,
             "files": files,
         });
-        let resp = self.finish_ok(TOOL, &caller, req.root_id.clone(), 0, data, &req.budget);
+        let resp = self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget);
         Self::merge_extra_truncation(resp, extra)
     }
 

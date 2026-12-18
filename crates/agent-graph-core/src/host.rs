@@ -546,9 +546,12 @@ pub struct RepoTouchRecord {
     /// The repository root and the file's path in it, lower-cased: the same
     /// for a worktree and its main checkout.
     pub repo_key: String,
+    /// The repository the file belongs to, a worktree folded to its main
+    /// checkout.
+    pub repo_root: Option<String>,
     /// The file's path inside its repository, `/`-separated.
     pub repo_path: Option<String>,
-    /// `repo` or `ephemeral`.
+    /// `repo` or `ephemeral`, from the latest touch.
     pub touch_scope: Option<String>,
     /// The latest touch.
     pub last_touched: Option<String>,
@@ -961,8 +964,13 @@ impl Store for LocalDuckDbStore {
         if has_key == 0 {
             return Ok(Vec::new());
         }
+        // The scope of the latest touch: a file edited in a worktree and
+        // then in the main checkout is a `repo` touch now. A touch with no
+        // time counts as the oldest.
         let mut stmt = con.prepare(
-            "SELECT repo_key, min(repo_path), min(touch_scope), max(ts)::VARCHAR \
+            "SELECT repo_key, min(repo_root), min(repo_path), \
+                    arg_max(touch_scope, coalesce(ts, TIMESTAMP '1970-01-01')), \
+                    max(ts)::VARCHAR \
              FROM file_touches \
              WHERE session_id = ? AND fidelity = 'observed' AND repo_key IS NOT NULL \
              GROUP BY repo_key \
@@ -973,9 +981,10 @@ impl Store for LocalDuckDbStore {
         while let Some(r) = rows.next()? {
             out.push(RepoTouchRecord {
                 repo_key: r.get(0)?,
-                repo_path: r.get(1)?,
-                touch_scope: r.get(2)?,
-                last_touched: r.get(3)?,
+                repo_root: r.get(1)?,
+                repo_path: r.get(2)?,
+                touch_scope: r.get(3)?,
+                last_touched: r.get(4)?,
             });
         }
         Ok(out)

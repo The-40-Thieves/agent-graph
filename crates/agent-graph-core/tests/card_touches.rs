@@ -5,11 +5,11 @@ use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Ed25519Signer, HostContext, LocalDuckDbStore,
     NoopEmbedder, RegisteredRoot, StaticKeyIdentity, StaticKeySpec,
 };
-use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
+use agent_graph_core::manifest::{write_manifest, Manifest, MANIFEST_VERSION};
 use agent_graph_core::mcp_service::{BudgetOptions, CardTouchesRequest, McpService};
 use agent_graph_core::model::{
-    DERIVATION_VERSION, FileTouchRow, SessionRow, StepRow, TOUCH_SCOPE_EPHEMERAL, TOUCH_SCOPE_REPO,
-    ToolCallRow,
+    FileTouchRow, SessionRow, StepRow, ToolCallRow, DERIVATION_VERSION, TOUCH_SCOPE_EPHEMERAL,
+    TOUCH_SCOPE_REPO,
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::{current_fingerprint, load_full};
@@ -126,6 +126,9 @@ fn seed(tmp: &Path, extra: usize) -> (McpService, String) {
     }
     let proj_a = normalize_path(Some(&repo_a.to_string_lossy())).unwrap();
     let proj_b = normalize_path(Some(&repo_b.to_string_lossy())).unwrap();
+    let elsewhere = tmp.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let outside = normalize_path(Some(&elsewhere.to_string_lossy())).unwrap();
 
     let mut file_touches = vec![
         touch(
@@ -171,6 +174,48 @@ fn seed(tmp: &Path, extra: usize) -> (McpService, String) {
             Some(TOUCH_SCOPE_EPHEMERAL),
             "observed",
             7,
+        ),
+        // Touched in a worktree, then in the main checkout: the scope is the
+        // latest touch's, `repo`.
+        touch(
+            "s-a1",
+            &proj_a,
+            "src/c.rs",
+            Some(TOUCH_SCOPE_EPHEMERAL),
+            "observed",
+            2,
+        ),
+        touch(
+            "s-a1",
+            &proj_a,
+            "src/c.rs",
+            Some(TOUCH_SCOPE_REPO),
+            "observed",
+            6,
+        ),
+        // A worktree inside the root whose main checkout is outside it: the
+        // key names that checkout, so it is left out.
+        FileTouchRow {
+            repo_root: Some(outside.clone()),
+            repo_path: Some("src/x.rs".to_string()),
+            repo_key: Some(path_key(&format!("{outside}::src/x.rs"))),
+            ..touch(
+                "s-a2",
+                &format!("{proj_a}/wt"),
+                "src/x.rs",
+                Some(TOUCH_SCOPE_EPHEMERAL),
+                "observed",
+                9,
+            )
+        },
+        // A path holding an access key ID: redacted.
+        touch(
+            "s-a2",
+            &proj_a,
+            "keys/AKIAABCDEFGHIJKLMNOP.txt",
+            Some(TOUCH_SCOPE_REPO),
+            "observed",
+            1,
         ),
         // In bob's root: never seen by alice.
         touch(
@@ -280,11 +325,21 @@ fn card_touches_lists_observed_repo_files_once_per_key() {
     assert!(!resp.meta.truncated);
     let data = resp.data.unwrap();
     // src/a.rs from the main checkout and from the worktree is one entry,
-    // with the later touch; the inferred and the keyless touch are gone.
-    assert_eq!(paths_of(&data), ["src/a.rs", "src/b.rs"]);
+    // with the later touch; the inferred and the keyless touch are gone, and
+    // so is src/x.rs, whose main checkout is outside alice's root.
+    let paths = paths_of(&data);
+    assert_eq!(paths[..3], ["src/a.rs", "src/b.rs", "src/c.rs"]);
+    assert_eq!(paths.len(), 4);
     let a = &data["files"][0];
     assert_eq!(a["repo_key"], path_key(&format!("{proj_a}::src/a.rs")));
     assert_eq!(a["touch_scope"], TOUCH_SCOPE_EPHEMERAL);
+    // The worktree touch came first, the main checkout one last.
+    assert_eq!(data["files"][2]["touch_scope"], TOUCH_SCOPE_REPO);
+    // The access key ID in the path is redacted, in the key as well.
+    let key_file = &data["files"][3];
+    assert!(!paths[3].contains("AKIA"), "{}", paths[3]);
+    assert!(!key_file["repo_key"].as_str().unwrap().contains("akia"));
+    assert!(resp.meta.redacted);
 
     let sessions: Vec<_> = data["sessions"]
         .as_array()
@@ -321,8 +376,10 @@ fn card_touches_with_a_board_keeps_that_boards_sessions() {
     });
     assert!(resp.ok, "{:?}", resp.error);
     let data = resp.data.unwrap();
-    assert_eq!(paths_of(&data), ["src/a.rs"]);
+    assert_eq!(paths_of(&data), ["src/c.rs", "src/a.rs"]);
+    // src/c.rs was touched in a worktree, then in the main checkout.
     assert_eq!(data["files"][0]["touch_scope"], TOUCH_SCOPE_REPO);
+    assert_eq!(data["files"][1]["touch_scope"], TOUCH_SCOPE_REPO);
 }
 
 #[test]
@@ -341,7 +398,7 @@ fn a_cut_file_list_is_flagged_in_meta() {
     assert!(resp.meta.truncated);
     assert_eq!(resp.meta.truncated_fields, ["files"]);
     let data = resp.data.unwrap();
-    assert!(data["files"].as_array().unwrap().len() < 202);
+    assert!(data["files"].as_array().unwrap().len() < 204);
     // The long file list is cut, not the short session list.
     assert_eq!(data["sessions"].as_array().unwrap().len(), 2);
 }
@@ -383,7 +440,7 @@ fn fields_select_inside_each_file() {
     });
     assert!(resp.ok, "{:?}", resp.error);
     let files = resp.data.unwrap()["files"].as_array().unwrap().clone();
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 4);
     for f in files {
         let keys: Vec<_> = f.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["repo_key"]);
