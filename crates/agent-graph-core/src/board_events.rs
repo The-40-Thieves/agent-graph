@@ -92,7 +92,8 @@ fn is_log_name(name: &str, stem: &str, ext: &str) -> bool {
 }
 
 /// The log files under `root`: a directory's `events.jsonl` and its rotated
-/// files, or a file and its rotated siblings. Sorted, oldest rotation last.
+/// files, or a file and its rotated siblings. The live file first, then the
+/// rotated ones by number, so the oldest rotation is last.
 /// A missing root has none.
 #[must_use]
 pub fn files(root: &Path) -> Vec<PathBuf> {
@@ -112,8 +113,19 @@ pub fn files(root: &Path) -> Vec<PathBuf> {
         .filter(|e| is_log_name(&e.file_name().to_string_lossy(), &stem, &ext))
         .map(|e| e.path())
         .collect();
-    out.sort();
+    out.sort_by_key(|p| rotation(&p.file_name().unwrap_or_default().to_string_lossy(), &stem));
     out
+}
+
+/// A log file's rotation number: 0 for the live file, `n` for
+/// `<stem>.<n>[.<ext>]`. Sorting by it keeps `events.10.jsonl` after
+/// `events.2.jsonl`, which sorting by name would not.
+fn rotation(name: &str, stem: &str) -> u64 {
+    name.strip_prefix(stem)
+        .and_then(|r| r.strip_prefix('.'))
+        .and_then(|r| r.split('.').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The directory to list and the live file's name for `root`: a
@@ -294,6 +306,32 @@ mod tests {
         assert_eq!(
             split_root(Path::new("/s/ev.jsonl")),
             Some((PathBuf::from("/s"), "ev.jsonl".to_string()))
+        );
+    }
+
+    #[test]
+    fn rotated_files_sort_by_number_not_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in [
+            "events.jsonl",
+            "events.10.jsonl",
+            "events.2.jsonl",
+            "events.1.jsonl",
+        ] {
+            std::fs::write(tmp.path().join(n), "").unwrap();
+        }
+        let names: Vec<String> = files(tmp.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "events.jsonl",
+                "events.1.jsonl",
+                "events.2.jsonl",
+                "events.10.jsonl"
+            ]
         );
     }
 

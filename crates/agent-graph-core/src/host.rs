@@ -698,7 +698,8 @@ pub trait Store: Send + Sync {
     }
 
     /// The board cards one session worked on, read from its wake prompt
-    /// header and its board tool calls.
+    /// header, its board tool calls and, where a store reads them, the
+    /// caravanserai daemon's event logs.
     fn session_cards(&self, _session_id: &str) -> anyhow::Result<Vec<crate::cards::CardLink>> {
         bail!("Store::session_cards not implemented")
     }
@@ -721,8 +722,9 @@ pub struct LocalDuckDbStore {
     pub db_path: PathBuf,
     /// Where the caravanserai daemon's event logs are read for card links:
     /// files or directories ([`crate::board_events::files`]). None by
-    /// default.
-    pub event_logs: Vec<PathBuf>,
+    /// default; set with [`Self::with_event_logs`]. Private, so adding
+    /// fields later does not break callers.
+    event_logs: Vec<PathBuf>,
 }
 
 impl LocalDuckDbStore {
@@ -740,6 +742,12 @@ impl LocalDuckDbStore {
     pub fn with_event_logs(mut self, roots: Vec<PathBuf>) -> Self {
         self.event_logs = roots;
         self
+    }
+
+    /// The event log roots this store reads card links from.
+    #[must_use]
+    pub fn event_logs(&self) -> &[PathBuf] {
+        &self.event_logs
     }
 
     /// Card mentions from the event logs, for sessions this store holds:

@@ -2106,7 +2106,15 @@ fn test_mcp_handoff_and_discover_isolation() {
         .find(|l| l["source"] == "default")
         .expect("the default directory");
     assert!(default["path"].as_str().unwrap().ends_with("caravanserai"));
-    assert!(default["exists"].is_boolean() && default["file_count"].is_u64());
+    // The path is redacted, so check `exists` against the directory itself.
+    let dir = agent_graph_core::board_events::default_dir(
+        &agent_graph_core::discovery::HostEnv::from_system(),
+    );
+    assert_eq!(default["exists"], dir.exists());
+    assert_eq!(
+        default["file_count"].as_u64().unwrap(),
+        agent_graph_core::board_events::files(&dir).len() as u64
+    );
 }
 
 #[test]

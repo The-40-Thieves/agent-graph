@@ -1254,7 +1254,7 @@ impl McpService {
                 {"name": "list_projects", "description": "List indexed projects strictly inside the caller's authorized registered roots."},
                 {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier and source_id provenance/filtering."},
                 {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination), with the board cards it worked on."},
-                {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers and board tool arguments."},
+                {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log."},
                 {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
                 {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
