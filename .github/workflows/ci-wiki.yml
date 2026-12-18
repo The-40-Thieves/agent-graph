@@ -1,0 +1,62 @@
+name: ci-wiki
+
+on:
+  pull_request:
+    paths: ['wiki/**', 'scripts/wiki.mjs', '.github/workflows/ci-wiki.yml']
+  push:
+    branches: [main]
+    paths: ['wiki/**', 'scripts/wiki.mjs', '.github/workflows/ci-wiki.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preview Home
+        run: node scripts/wiki.mjs preview >> "$GITHUB_STEP_SUMMARY"
+
+  # Enable only after reviewing the preview and initializing the restricted Wiki
+  # with wiki/Home.md. No credentials are needed to preview a pull request.
+  publish:
+    needs: preview
+    permissions:
+      contents: write
+    if: github.repository == 'The-40-Thieves/agent-graph' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.WIKI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    concurrency: ci-wiki
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Clone the public Wiki
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.wiki.git" "$RUNNER_TEMP/public-wiki"
+      - name: Stage reviewed pages
+        run: node scripts/wiki.mjs stage "$RUNNER_TEMP/public-wiki"
+      - name: Publish changes
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/public-wiki"
+          git add -- Home.md
+          if git diff --cached --quiet; then
+            echo 'No page changes. Checking the public Wiki.'
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "docs(wiki): sync from $GITHUB_SHA"
+          auth=$(printf 'x-access-token:%s' "$WIKI_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git push origin HEAD
+      - name: Verify public Home even after a skipped or failed update
+        if: always()
+        run: node scripts/wiki.mjs verify
