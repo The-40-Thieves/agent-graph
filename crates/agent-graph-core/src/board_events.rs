@@ -208,7 +208,10 @@ pub fn read(roots: &[PathBuf], session_id: Option<&str>, card: Option<&str>) -> 
                 continue;
             };
             if !crate::cards::valid_id(&c)
-                || session.is_empty()
+                || !crate::cards::valid_id(&session)
+                || l.board
+                    .as_deref()
+                    .is_some_and(|b| !crate::cards::valid_id(b))
                 || session_id.is_some_and(|s| s != session)
                 || card.is_some_and(|x| x != c)
             {
@@ -216,7 +219,7 @@ pub fn read(roots: &[PathBuf], session_id: Option<&str>, card: Option<&str>) -> 
             }
             out.push(EventLink {
                 session_id: session,
-                board: l.board.filter(|b| crate::cards::valid_id(b)),
+                board: l.board,
                 card: c,
                 event: l.event.unwrap_or_default(),
                 kind: l.kind,
@@ -333,6 +336,24 @@ mod tests {
                 "events.10.jsonl"
             ]
         );
+    }
+
+    #[test]
+    fn a_line_with_an_id_outside_the_grammar_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = [
+            r#"{"session":"s-1","board":"b1","card":"C-1"}"#,
+            r#"{"session":"s-2","board":"bad board","card":"C-1"}"#,
+            r#"{"session":"bad session","board":"b1","card":"C-1"}"#,
+            r#"{"session":"s-3","card":"C-1"}"#,
+        ];
+        std::fs::write(tmp.path().join(DEFAULT_FILE), lines.join("\n")).unwrap();
+        let links = read(&[tmp.path().to_path_buf()], None, Some("C-1"));
+        let got: Vec<(&str, Option<&str>)> = links
+            .iter()
+            .map(|l| (l.session_id.as_str(), l.board.as_deref()))
+            .collect();
+        assert_eq!(got, [("s-1", Some("b1")), ("s-3", None)]);
     }
 
     #[test]
