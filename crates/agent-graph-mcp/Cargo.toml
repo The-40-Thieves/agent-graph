@@ -16,6 +16,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+chrono.workspace = true
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/agent-graph-v{ version }-{ target }{ archive-suffix }"
 bin-dir = "agent-graph-v{ version }-{ target }/{ bin }{ binary-ext }"

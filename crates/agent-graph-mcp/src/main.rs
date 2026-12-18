@@ -633,3 +633,6 @@ async fn main() -> anyhow::Result<()> {
     running.waiting().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod project_facts;
