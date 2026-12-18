@@ -964,17 +964,19 @@ impl Store for LocalDuckDbStore {
         if has_key == 0 {
             return Ok(Vec::new());
         }
-        // The scope of the latest touch: a file edited in a worktree and
-        // then in the main checkout is a `repo` touch now. A touch with no
-        // time counts as the oldest.
+        // Root, path and scope all come from the latest touch of each key,
+        // so they describe one touch: a file edited in a worktree and then
+        // in the main checkout is a `repo` touch now, and paths that differ
+        // only in case report the latest spelling. A touch with no time
+        // counts as the oldest; ties go to the smallest path and root.
         let mut stmt = con.prepare(
-            "SELECT repo_key, min(repo_root), min(repo_path), \
-                    arg_max(touch_scope, coalesce(ts, TIMESTAMP '1970-01-01')), \
-                    max(ts)::VARCHAR \
+            "SELECT repo_key, repo_root, repo_path, touch_scope, ts::VARCHAR \
              FROM file_touches \
              WHERE session_id = ? AND fidelity = 'observed' AND repo_key IS NOT NULL \
-             GROUP BY repo_key \
-             ORDER BY max(ts) DESC NULLS LAST, repo_key ASC",
+             QUALIFY row_number() OVER ( \
+                 PARTITION BY repo_key \
+                 ORDER BY ts DESC NULLS LAST, repo_path ASC, repo_root ASC) = 1 \
+             ORDER BY ts DESC NULLS LAST, repo_key ASC",
         )?;
         let mut rows = stmt.query(params![session_id])?;
         let mut out = Vec::new();

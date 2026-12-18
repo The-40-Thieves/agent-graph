@@ -5,11 +5,11 @@ use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Ed25519Signer, HostContext, LocalDuckDbStore,
     NoopEmbedder, RegisteredRoot, StaticKeyIdentity, StaticKeySpec,
 };
-use agent_graph_core::manifest::{write_manifest, Manifest, MANIFEST_VERSION};
+use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
 use agent_graph_core::mcp_service::{BudgetOptions, CardTouchesRequest, McpService};
 use agent_graph_core::model::{
-    FileTouchRow, SessionRow, StepRow, ToolCallRow, DERIVATION_VERSION, TOUCH_SCOPE_EPHEMERAL,
-    TOUCH_SCOPE_REPO,
+    DERIVATION_VERSION, FileTouchRow, SessionRow, StepRow, TOUCH_SCOPE_EPHEMERAL, TOUCH_SCOPE_REPO,
+    ToolCallRow,
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::{current_fingerprint, load_full};
@@ -226,6 +226,23 @@ fn seed(tmp: &Path, extra: usize) -> (McpService, String) {
             "observed",
             9,
         ),
+        // One key spelled two ways: the latest spelling is reported.
+        touch(
+            "s-b1",
+            &proj_b,
+            "src/D.rs",
+            Some(TOUCH_SCOPE_REPO),
+            "observed",
+            2,
+        ),
+        touch(
+            "s-b1",
+            &proj_b,
+            "src/d.rs",
+            Some(TOUCH_SCOPE_REPO),
+            "observed",
+            5,
+        ),
     ];
     file_touches.extend((0..extra).map(|i| {
         touch(
@@ -362,7 +379,11 @@ fn card_touches_reads_only_sessions_in_the_callers_roots() {
 
     let resp = svc.card_touches(&request("bob"));
     assert!(resp.ok, "{:?}", resp.error);
-    assert_eq!(paths_of(resp.data.as_ref().unwrap()), ["src/secret.rs"]);
+    // src/D.rs and src/d.rs share a key; the later touch's spelling wins.
+    assert_eq!(
+        paths_of(resp.data.as_ref().unwrap()),
+        ["src/secret.rs", "src/d.rs"]
+    );
 }
 
 #[test]
