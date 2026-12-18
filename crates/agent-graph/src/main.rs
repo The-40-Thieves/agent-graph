@@ -35,7 +35,9 @@ use agent_graph_core::manifest::{
     history_at_risk_for_source, load_manifest, manifest_key, merge_files, os_path_key,
     stat_entry_for_agent, write_manifest,
 };
-use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
+use agent_graph_core::mcp_service::{
+    BudgetOptions, CardTouchesRequest, GetSessionRequest, McpService,
+};
 use agent_graph_core::mirror::{
     MirrorIndex, capture_file_into_index, compute_storage_footprint, list_quarantine,
     load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
@@ -117,6 +119,8 @@ enum Commands {
     Quarantine(QuarantineArgs),
     /// Return a windowed, redacted Markdown/JSON slice of a session (used by post-compaction hooks).
     SessionSlice(SessionSliceArgs),
+    /// Print, as JSON, the repository files that sessions linked to a board card touched.
+    CardTouches(CardTouchesArgs),
     /// Show multi-machine source breakdown and timeline statistics.
     Stats(StatsArgs),
     /// Additively pull sessions from another machine's DuckDB store (never deletes local rows).
@@ -410,6 +414,28 @@ struct SessionSliceArgs {
     redaction: String,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CardTouchesArgs {
+    /// The card ID as the board shows it.
+    #[arg(long)]
+    card: String,
+    /// Only sessions linked through this board.
+    #[arg(long)]
+    board: Option<String>,
+    /// The most sessions to read, 1 to 100.
+    #[arg(long)]
+    limit: Option<usize>,
+    /// The response's token budget; cut lists are flagged in meta.truncated.
+    #[arg(long, default_value_t = agent_graph_core::mcp_service::MAX_MAX_TOKENS)]
+    max_tokens: usize,
+    #[arg(long)]
+    root_id: Option<String>,
+    #[arg(long)]
+    roots_config: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -2423,6 +2449,34 @@ fn run_quarantine(args: QuarantineArgs) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// The `card_touches` tool from the command line, with the same root
+/// checks: a session outside every registered root is never read.
+fn run_card_touches(args: CardTouchesArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.unwrap_or_else(default_out_dir);
+    let mut ctx = HostContext::standalone(&out_dir)?;
+    if let Some(ref cfg) = args.roots_config {
+        ctx = ctx.with_roots(std::sync::Arc::new(ConfigRootRegistry::load_or_empty(cfg)?));
+    }
+    let svc = McpService::new(ctx, Some(out_dir));
+    let resp = svc.card_touches(&CardTouchesRequest {
+        credential: None,
+        root_id: args.root_id,
+        card: args.card,
+        board: args.board,
+        limit: args.limit,
+        budget: BudgetOptions {
+            max_tokens: Some(args.max_tokens),
+            fields: None,
+        },
+    });
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(if resp.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let slice_redaction = RedactionMode::parse(&args.redaction).map_err(anyhow::Error::msg)?;
@@ -4281,6 +4335,7 @@ fn main() -> ExitCode {
         Commands::Mirror(args) => run_mirror(args),
         Commands::Quarantine(args) => run_quarantine(args),
         Commands::SessionSlice(args) => run_session_slice(args),
+        Commands::CardTouches(args) => run_card_touches(args),
         Commands::Stats(args) => run_stats(args),
         Commands::SyncPull(args) => run_sync_pull(args),
         Commands::DucklakeSync(args) => run_ducklake_sync(args),

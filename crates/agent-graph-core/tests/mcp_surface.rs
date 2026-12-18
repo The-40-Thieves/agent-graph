@@ -553,7 +553,7 @@ fn test_all_ten_tools_and_isolation_contracts() {
     });
     assert!(surf.ok);
     let tools = surf.data.as_ref().unwrap()["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "describe_surface",
@@ -562,6 +562,7 @@ fn test_all_ten_tools_and_isolation_contracts() {
         "list_sessions",
         "get_session",
         "card_sessions",
+        "card_touches",
         "file_history",
         "pack",
         "search",

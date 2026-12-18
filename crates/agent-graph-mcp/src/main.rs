@@ -7,7 +7,7 @@ use agent_graph_core::host::{
 };
 use agent_graph_core::mcp_service::{
     AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, CardSessionsRequest,
-    DescribeSurfaceRequest,
+    CardTouchesRequest, DescribeSurfaceRequest,
     DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
     HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
     McpService, SearchRequest, ToolResponse, VerifyPrRequest,
@@ -147,6 +147,20 @@ struct CardSessionsParams {
     card: String,
     /// Only links that name this board. Leave out to match the card on every board.
     board: Option<String>,
+    limit: Option<usize>,
+    max_tokens: Option<usize>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CardTouchesParams {
+    credential: Option<String>,
+    root_id: Option<String>,
+    /// The card ID as the board shows it.
+    card: String,
+    /// Only sessions linked through this board. Leave out to match the card on every board.
+    board: Option<String>,
+    /// The most sessions to read, 1 to 100; 100 when left out.
     limit: Option<usize>,
     max_tokens: Option<usize>,
     fields: Option<Vec<String>>,
@@ -415,6 +429,21 @@ impl AgentGraphMcp {
     #[tool(description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log.")]
     fn card_sessions(&self, Parameters(p): Parameters<CardSessionsParams>) -> String {
         serialize_response(&self.service.card_sessions(&CardSessionsRequest {
+            credential: p.credential,
+            root_id: p.root_id,
+            card: p.card,
+            board: p.board,
+            limit: p.limit,
+            budget: BudgetOptions {
+                max_tokens: p.max_tokens,
+                fields: p.fields,
+            },
+        }))
+    }
+
+    #[tool(description = "List the repository files that sessions linked to a caravanserai board card touched (observed only), as repo keys that match across a worktree and its main checkout. meta.truncated is set when the list was cut.")]
+    fn card_touches(&self, Parameters(p): Parameters<CardTouchesParams>) -> String {
+        serialize_response(&self.service.card_touches(&CardTouchesRequest {
             credential: p.credential,
             root_id: p.root_id,
             card: p.card,
