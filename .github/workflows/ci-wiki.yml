@@ -1,0 +1,79 @@
+name: ci-wiki
+
+on:
+  pull_request:
+    paths: ['wiki/**', 'scripts/wiki.mjs', '.github/workflows/ci-wiki.yml']
+  push:
+    branches: [main]
+    paths: ['wiki/**', 'scripts/wiki.mjs', '.github/workflows/ci-wiki.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preview Home
+        run: node scripts/wiki.mjs preview >> "$GITHUB_STEP_SUMMARY"
+
+  # Enable only after reviewing the preview and initializing the restricted Wiki
+  # with wiki/Home.md. No credentials are needed to preview a pull request.
+  publish:
+    needs: preview
+    permissions:
+      contents: write
+    if: github.repository == 'The-40-Thieves/agent-graph' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.WIKI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    concurrency: ci-wiki
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A delayed or rerun job must not republish an earlier revision.
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Clone the public Wiki
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.wiki.git" "$RUNNER_TEMP/public-wiki"
+      - name: Stage reviewed pages
+        run: node scripts/wiki.mjs stage "$RUNNER_TEMP/public-wiki"
+      - name: Publish changes
+        env:
+          # Use the job's short-lived, repository-scoped token unless an override is configured.
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN || github.token }}
+          USE_JOB_TOKEN: ${{ secrets.WIKI_TOKEN == '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$USE_JOB_TOKEN" == true ]]; then
+            echo "Publishing with the repository GITHUB_TOKEN (contents: write)."
+          fi
+          source_sha=$(git rev-parse HEAD)
+          cd "$RUNNER_TEMP/public-wiki"
+          git add -- Home.md
+          if git diff --cached --quiet; then
+            echo 'No page changes. Checking the public Wiki.'
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "docs(wiki): sync from $source_sha"
+          # Keep the token out of the remote URL, process arguments and Git config.
+          push_wiki() {
+            git -c credential.helper= -c "credential.helper=!f() { echo username=x-access-token; echo \"password=\$WIKI_TOKEN\"; }; f" push origin HEAD
+          }
+          if ! push_wiki; then
+            # Replay only non-conflicting edits. Never overwrite an editor's changes.
+            git fetch origin HEAD
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' rebase FETCH_HEAD
+            if ! push_wiki; then
+              echo "::error::Wiki push failed. Check Wiki write permission and the repository WIKI_TOKEN override."
+              exit 1
+            fi
+          fi
+      - name: Verify public Home even after a skipped or failed update
+        if: always()
+        run: node scripts/wiki.mjs verify
