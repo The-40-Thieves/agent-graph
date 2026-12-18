@@ -339,8 +339,55 @@ fn a_cut_file_list_is_flagged_in_meta() {
     });
     assert!(resp.ok, "{:?}", resp.error);
     assert!(resp.meta.truncated);
-    assert!(resp.meta.truncated_fields.iter().any(|f| f == "files"));
-    assert!(resp.data.unwrap()["files"].as_array().unwrap().len() < 202);
+    assert_eq!(resp.meta.truncated_fields, ["files"]);
+    let data = resp.data.unwrap();
+    assert!(data["files"].as_array().unwrap().len() < 202);
+    // The long file list is cut, not the short session list.
+    assert_eq!(data["sessions"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_session_limit_that_cuts_sessions_is_flagged_in_meta() {
+    let tmp = TempDir::new().unwrap();
+    let (svc, _) = seed(tmp.path(), 0);
+
+    let cut = svc.card_touches(&CardTouchesRequest {
+        limit: Some(1),
+        ..request("alice")
+    });
+    assert!(cut.ok, "{:?}", cut.error);
+    assert_eq!(cut.meta.truncated_fields, ["sessions"]);
+    let data = cut.data.unwrap();
+    assert_eq!(data["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(data["sessions"][0]["session_id"], "s-a2");
+
+    let whole = svc.card_touches(&CardTouchesRequest {
+        limit: Some(2),
+        ..request("alice")
+    });
+    assert!(whole.ok, "{:?}", whole.error);
+    assert!(!whole.meta.truncated);
+}
+
+#[test]
+fn fields_select_inside_each_file() {
+    let tmp = TempDir::new().unwrap();
+    let (svc, _) = seed(tmp.path(), 0);
+
+    let resp = svc.card_touches(&CardTouchesRequest {
+        budget: BudgetOptions {
+            max_tokens: Some(32_000),
+            fields: Some(vec!["repo_key".to_string()]),
+        },
+        ..request("alice")
+    });
+    assert!(resp.ok, "{:?}", resp.error);
+    let files = resp.data.unwrap()["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 2);
+    for f in files {
+        let keys: Vec<_> = f.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["repo_key"]);
+    }
 }
 
 #[test]

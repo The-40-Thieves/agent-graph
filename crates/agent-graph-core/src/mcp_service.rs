@@ -252,11 +252,12 @@ fn truncate_budget_string(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-const COLLECTION_KEYS: [&str; 15] = [
+const COLLECTION_KEYS: [&str; 16] = [
     "projects",
     "sessions",
     "steps",
     "touches",
+    "files",
     "hits",
     "memories",
     "by_agent",
@@ -1780,10 +1781,19 @@ impl McpService {
             Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
         };
         let limit = req.limit.unwrap_or(100).clamp(1, 100);
-        let visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit) {
+        // One more than the limit, to tell a cut list from a full one: files
+        // only older sessions touched would otherwise go missing unflagged.
+        let mut visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit + 1) {
             Ok(v) => v,
             Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
         };
+        // A cut list is flagged in meta.truncated, as the token budget flags
+        // its own cuts, so a caller checking overlap knows it saw only part.
+        let mut extra = BTreeSet::new();
+        if visible.len() > limit {
+            visible.truncate(limit);
+            extra.insert("sessions".to_string());
+        }
         let mut sessions = Vec::new();
         let mut files: BTreeMap<String, crate::host::RepoTouchRecord> = BTreeMap::new();
         for (link, sess, _) in visible {
@@ -1815,9 +1825,6 @@ impl McpService {
                 .cmp(&a.last_touched)
                 .then_with(|| a.repo_key.cmp(&b.repo_key))
         });
-        // A cut list is flagged in meta.truncated, as the token budget flags
-        // its own cuts, so a caller checking overlap knows it saw only part.
-        let mut extra = BTreeSet::new();
         if files.len() > MAX_CARD_TOUCH_FILES {
             files.truncate(MAX_CARD_TOUCH_FILES);
             extra.insert("files".to_string());
