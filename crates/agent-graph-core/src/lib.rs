@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod analytics;
+pub mod board_events;
 pub mod cards;
 pub mod discovery;
 pub mod git_anchor;

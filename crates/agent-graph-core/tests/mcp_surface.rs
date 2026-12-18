@@ -2096,6 +2096,25 @@ fn test_mcp_handoff_and_discover_isolation() {
         .unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(v[0]["agent"], "claude_code");
+    // Where the caravanserai daemon's event logs are looked for: with
+    // include_missing, the default directory is listed even when absent.
+    let logs = disc_ok.data.as_ref().unwrap()["caravanserai_event_logs"]
+        .as_array()
+        .expect("caravanserai_event_logs");
+    let default = logs
+        .iter()
+        .find(|l| l["source"] == "default")
+        .expect("the default directory");
+    assert!(default["path"].as_str().unwrap().ends_with("caravanserai"));
+    // The path is redacted, so check `exists` against the directory itself.
+    let dir = agent_graph_core::board_events::default_dir(
+        &agent_graph_core::discovery::HostEnv::from_system(),
+    );
+    assert_eq!(default["exists"], dir.exists());
+    assert_eq!(
+        default["file_count"].as_u64().unwrap(),
+        agent_graph_core::board_events::files(&dir).len() as u64
+    );
 }
 
 #[test]

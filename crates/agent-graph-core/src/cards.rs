@@ -7,7 +7,11 @@
 //! from rows already stored: the text of user steps and the argument preview
 //! of tool calls. Nothing is extracted at parse time and no table is added, so
 //! links work for every adapter and for synced rows from other machines. A
-//! store built with `--text-mode none` keeps no text, and has no links.
+//! store built with `--text-mode none` keeps no text, and has no links from
+//! these two.
+//!
+//! The daemon's event log is a third source, read at query time too: a line
+//! naming a session and a card links them ([`crate::board_events`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +21,8 @@ use std::collections::BTreeMap;
 pub const METHOD_HEADER: &str = "header";
 /// Collection method for a link read from a board tool's arguments.
 pub const METHOD_TOOL_ARG: &str = "tool_arg";
+/// Collection method for a link read from the daemon's event log.
+pub const METHOD_EVENT_LOG: &str = "event_log";
 
 /// The header line naming the card, as the daemon writes it.
 pub const CARD_LINE: &str = "caravanserai-card: ";
@@ -141,7 +147,8 @@ pub struct CardLink {
     pub project: Option<String>,
     pub board: Option<String>,
     pub card: String,
-    /// The collection methods that found it, sorted: `header`, `tool_arg`.
+    /// The collection methods that found it, sorted: `event_log`, `header`,
+    /// `tool_arg`.
     pub methods: Vec<String>,
     /// The rows that name it.
     pub mentions: i64,

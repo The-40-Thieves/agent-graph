@@ -1254,7 +1254,7 @@ impl McpService {
                 {"name": "list_projects", "description": "List indexed projects strictly inside the caller's authorized registered roots."},
                 {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier and source_id provenance/filtering."},
                 {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination), with the board cards it worked on."},
-                {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers and board tool arguments."},
+                {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log."},
                 {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
                 {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
@@ -4752,6 +4752,23 @@ impl McpService {
             })
             .collect();
 
+        // Where card links are read from the caravanserai daemon's event
+        // logs: each root, whether it exists, and its log files.
+        let event_logs: Vec<Value> = crate::board_events::roots(&env)
+            .into_iter()
+            .filter_map(|r| {
+                let exists = r.path.exists();
+                (req.include_missing || exists).then(|| {
+                    json!({
+                        "path": self.redact_str(&r.path.to_string_lossy(), &mut redaction_hits),
+                        "source": r.source,
+                        "exists": exists,
+                        "file_count": crate::board_events::files(&r.path).len(),
+                    })
+                })
+            })
+            .collect();
+
         let data = json!({
             "platform": report.platform.as_str(),
             "home_dir": home_str,
@@ -4760,6 +4777,7 @@ impl McpService {
             "total_vendors": report.total_vendors,
             "total_files": report.total_files,
             "vendors": vendors,
+            "caravanserai_event_logs": event_logs,
         });
 
         self.finish_ok("discover", &caller, None, redaction_hits, data, &req.budget)

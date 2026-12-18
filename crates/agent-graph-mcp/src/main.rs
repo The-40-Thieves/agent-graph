@@ -412,7 +412,7 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers and board tool arguments.")]
+    #[tool(description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log.")]
     fn card_sessions(&self, Parameters(p): Parameters<CardSessionsParams>) -> String {
         serialize_response(&self.service.card_sessions(&CardSessionsRequest {
             credential: p.credential,
