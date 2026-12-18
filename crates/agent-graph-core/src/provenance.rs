@@ -504,6 +504,29 @@ fn scope_touch(
     }
 }
 
+/// The scope and repository columns for a touch already in the store, from
+/// its stored path alone: no path mappings, and no recorded path to keep.
+pub(crate) fn classify_stored_touch(
+    path: &str,
+    repo_cache: &mut HashMap<String, Option<String>>,
+) -> FileTouchRow {
+    let mapped = normalize_path(Some(path)).unwrap_or_else(|| path.to_string());
+    let mut ft = FileTouchRow {
+        path: path.to_string(),
+        ..Default::default()
+    };
+    scope_touch(
+        &ProvenanceConfig::default(),
+        "local",
+        None,
+        &mut ft,
+        &mapped,
+        repo_cache,
+    );
+    ft.path_original = None;
+    ft
+}
+
 /// Apply provenance tags (`source_id`, `source_kind`, `workspace_original`) and map
 /// workspace + file touch paths cleanly while preserving raw original coordinates.
 pub fn apply_provenance(

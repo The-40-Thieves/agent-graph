@@ -366,7 +366,8 @@ const TOUCH_SCOPE_COLUMNS: [(&str, &str); 5] = [
     ("path_original", "VARCHAR"),
 ];
 
-/// Add any [`TOUCH_SCOPE_COLUMNS`] an older `file_touches` table lacks.
+/// Add any [`TOUCH_SCOPE_COLUMNS`] an older `file_touches` table lacks, and
+/// the index on `repo_key`.
 fn ensure_touch_scope_columns(con: &Connection) -> anyhow::Result<()> {
     for (col, ty) in TOUCH_SCOPE_COLUMNS {
         let count: i64 = con.query_row(
@@ -378,6 +379,50 @@ fn ensure_touch_scope_columns(con: &Connection) -> anyhow::Result<()> {
             con.execute_batch(&format!("ALTER TABLE file_touches ADD COLUMN {col} {ty}"))?;
         }
     }
+    con.execute_batch("CREATE INDEX IF NOT EXISTS idx_touch_repo_key ON file_touches(repo_key)")?;
+    Ok(())
+}
+
+/// Classify stored touches that have no `touch_scope` yet, from their
+/// stored `path`. Path mappings from the provenance config are not applied,
+/// and `path_original` stays empty: the recorded path was already rewritten.
+fn backfill_touch_scope(con: &Connection) -> anyhow::Result<()> {
+    let paths: Vec<String> = {
+        let mut stmt = con.prepare(
+            "SELECT DISTINCT path FROM file_touches WHERE touch_scope IS NULL AND path IS NOT NULL",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+    con.execute_batch(
+        "CREATE TEMP TABLE _touch_scope (path VARCHAR, touch_scope VARCHAR, \
+         repo_root VARCHAR, repo_path VARCHAR, repo_key VARCHAR)",
+    )?;
+    {
+        let mut cache = HashMap::new();
+        let mut app = con.appender("_touch_scope")?;
+        for path in paths {
+            let t = crate::provenance::classify_stored_touch(&path, &mut cache);
+            app.append_row(params![
+                path,
+                t.touch_scope,
+                t.repo_root,
+                t.repo_path,
+                t.repo_key
+            ])?;
+        }
+        app.flush()?;
+    }
+    con.execute_batch(
+        "UPDATE file_touches SET touch_scope = t.touch_scope, repo_root = t.repo_root, \
+             repo_path = t.repo_path, repo_key = t.repo_key \
+         FROM _touch_scope t \
+         WHERE file_touches.path = t.path AND file_touches.touch_scope IS NULL; \
+         DROP TABLE _touch_scope;",
+    )?;
     Ok(())
 }
 
@@ -1463,6 +1508,7 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
         }
     }
     ensure_touch_scope_columns(&con)?;
+    backfill_touch_scope(&con)?;
     create_indexes_and_views(&con, false)?;
     assert_unique_keys(&con)?;
     con.execute_batch("COMMIT")?;

@@ -7,9 +7,10 @@ use agent_graph_core::model::{
 };
 use agent_graph_core::paths::path_key;
 use agent_graph_core::provenance::{ProvenanceConfig, apply_provenance};
-use agent_graph_core::store::load_full;
+use agent_graph_core::store::{load_full, load_incremental, migrate_in_place};
 use duckdb::Connection;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn touch(session: &str, path: &str) -> FileTouchRow {
@@ -189,4 +190,97 @@ fn the_scope_columns_are_stored() {
     // The v1 parity layout has no scope columns and still loads.
     let v1 = tmp.path().join("v1.duckdb");
     load_full(&v1, &[emit], true).unwrap();
+}
+
+/// A store as an older build wrote it: no scope columns, no repo_key index.
+fn store_without_scope_columns(db: &Path, emit: &Emit) {
+    load_full(db, std::slice::from_ref(emit), false).unwrap();
+    let con = Connection::open(db).unwrap();
+    // DuckDB refuses to drop a column while the table has indexes.
+    con.execute_batch(
+        "DROP INDEX idx_touch_repo_key; DROP INDEX idx_touch_path; DROP INDEX idx_touch_session",
+    )
+    .unwrap();
+    for col in [
+        "touch_scope",
+        "repo_root",
+        "repo_path",
+        "repo_key",
+        "path_original",
+    ] {
+        con.execute_batch(&format!("ALTER TABLE file_touches DROP COLUMN {col}"))
+            .unwrap();
+    }
+    // Put back the indexes an older store had, so adding columns meets them.
+    con.execute_batch(
+        "CREATE INDEX idx_touch_path ON file_touches(path_key); \
+         CREATE INDEX idx_touch_session ON file_touches(session_id);",
+    )
+    .unwrap();
+}
+
+/// A stored touch's `touch_scope`, `repo_path`, whether it has a `repo_key`,
+/// and `path_original`.
+type StoredScope = (Option<String>, Option<String>, bool, Option<String>);
+
+fn has_repo_key_index(db: &Path) -> bool {
+    let con = Connection::open(db).unwrap();
+    let n: i64 = con
+        .query_row(
+            "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'idx_touch_repo_key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    n == 1
+}
+
+#[test]
+fn an_incremental_load_into_an_older_store_adds_the_repo_key_index() {
+    let (tmp, main_repo, _wt) = repo_and_worktree();
+    let emit = scoped(&[format!("{}/src/lib.rs", slash(&main_repo))]);
+    let db = tmp.path().join("old.duckdb");
+    store_without_scope_columns(&db, &emit);
+    assert!(!has_repo_key_index(&db));
+
+    load_incremental(&db, &[], &BTreeSet::new(), &[], &[], false).unwrap();
+    assert!(has_repo_key_index(&db));
+}
+
+#[test]
+fn migrate_fills_in_the_scope_of_touches_already_stored() {
+    let (tmp, main_repo, worktree) = repo_and_worktree();
+    // Stored paths, as an older build left them: the worktree is folded.
+    let emit = scoped(&[
+        format!("{}/src/lib.rs", slash(&main_repo)),
+        format!("{}/src/lib.rs", slash(&worktree)),
+        "/opt/notes/readme.md".to_string(),
+    ]);
+    let db = tmp.path().join("old.duckdb");
+    store_without_scope_columns(&db, &emit);
+
+    migrate_in_place(&db).unwrap();
+    assert!(has_repo_key_index(&db));
+    let con = Connection::open(&db).unwrap();
+    let mut stmt = con
+        .prepare(
+            "SELECT touch_scope, repo_path, repo_key IS NOT NULL, path_original \
+             FROM file_touches ORDER BY session_id",
+        )
+        .unwrap();
+    let rows: Vec<StoredScope> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let repo = Some(TOUCH_SCOPE_REPO.to_string());
+    let src = Some("src/lib.rs".to_string());
+    assert_eq!(
+        rows,
+        [
+            (repo.clone(), src.clone(), true, None),
+            (repo, src, true, None),
+            (Some(TOUCH_SCOPE_OTHER.to_string()), None, false, None),
+        ]
+    );
 }
