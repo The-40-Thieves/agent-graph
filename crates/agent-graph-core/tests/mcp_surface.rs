@@ -1,20 +1,22 @@
-use agent_graph_core::git_anchor::{AttributedLineRange, GIT_NOTES_REF, GitNotePayload, GitNoteSessionEntry};
+use agent_graph_core::git_anchor::{
+    AttributedLineRange, GitNotePayload, GitNoteSessionEntry, GIT_NOTES_REF,
+};
 use agent_graph_core::git_hooks::sign_git_note_payload;
 use agent_graph_core::host::{
-    ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext, LocalDuckDbStore,
-    LocalIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity, StaticKeySpec,
-    verify_evidence_pack,
+    verify_evidence_pack, ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext,
+    LocalDuckDbStore, LocalIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity,
+    StaticKeySpec,
 };
-use agent_graph_core::inventory::{LessonLifecycleState, set_lesson_state};
-use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
+use agent_graph_core::inventory::{set_lesson_state, LessonLifecycleState};
+use agent_graph_core::manifest::{write_manifest, Manifest, MANIFEST_VERSION};
 use agent_graph_core::mcp_service::{
-    AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, DescribeSurfaceRequest,
-    DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
-    HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
-    McpService, SearchRequest, TrustTier, VerifyPrRequest, compute_trust_tier,
+    compute_trust_tier, AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions,
+    DescribeSurfaceRequest, DiscoverRequest, FileHistoryRequest, GetMemoryRequest,
+    GetSessionRequest, GraphStatusRequest, HandoffRequest, LessonsRequest, ListProjectsRequest,
+    ListSessionsRequest, McpPackRequest, McpService, SearchRequest, TrustTier, VerifyPrRequest,
 };
 use agent_graph_core::model::{
-    DERIVATION_VERSION, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow,
+    FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow, DERIVATION_VERSION,
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::{current_fingerprint, load_full};
@@ -35,7 +37,9 @@ fn ts_ago(days: i64, secs: i64) -> NaiveDateTime {
     (Utc::now() - Duration::days(days) + Duration::seconds(secs)).naive_utc()
 }
 
-fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+fn seed_workspace_and_db(
+    tmp: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let out_dir = tmp.join("ag_out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let repo_a = tmp.join("repo");
@@ -487,11 +491,7 @@ fn seed_workspace_and_db(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf,
     (out_dir, repo_a, repo_a2)
 }
 
-fn build_service(
-    out_dir: &Path,
-    repo_a: &Path,
-    repo_a2: &Path,
-) -> (McpService, Ed25519Signer) {
+fn build_service(out_dir: &Path, repo_a: &Path, repo_a2: &Path) -> (McpService, Ed25519Signer) {
     let signer = Ed25519Signer::from_seed_bytes("test-key-1", [7u8; 32]);
     let identity = StaticKeyIdentity::from_specs(vec![
         StaticKeySpec {
@@ -548,17 +548,15 @@ fn test_all_ten_tools_and_isolation_contracts() {
     });
     assert!(surf.ok);
     let tools = surf.data.as_ref().unwrap()["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    assert_eq!(tools.len(), 17);
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "describe_surface",
         "graph_status",
         "list_projects",
         "list_sessions",
         "get_session",
+        "card_sessions",
         "file_history",
         "pack",
         "search",
@@ -607,7 +605,10 @@ fn test_all_ten_tools_and_isolation_contracts() {
         .iter()
         .map(|v| v["session_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["sess-a-pruned-newest", "sess-a-main", "sess-a-older"]);
+    assert_eq!(
+        ids,
+        vec!["sess-a-pruned-newest", "sess-a-main", "sess-a-older"]
+    );
     assert_eq!(sarr[0]["trust_tier"], "stale");
     assert_eq!(sarr[1]["trust_tier"], "trusted");
     assert_eq!(sarr[2]["trust_tier"], "likely");
@@ -640,7 +641,10 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(around_resp.meta.redacted);
     assert!(around_resp.meta.redaction_hits >= 1);
     assert!(around_resp.meta.truncated);
-    assert!(around_resp.meta.truncated_fields.contains(&"steps[].text".to_string()));
+    assert!(around_resp
+        .meta
+        .truncated_fields
+        .contains(&"steps[].text".to_string()));
     let adata = around_resp.data.as_ref().unwrap();
     let around_seqs: Vec<i64> = adata["steps"]
         .as_array()
@@ -653,7 +657,10 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert_eq!(adata["window"]["has_more_before"], true);
     assert_eq!(adata["window"]["has_more_after"], true);
     assert_eq!(adata["window"]["next_start_seq"], 6);
-    assert!(!adata["markdown"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY));
+    assert!(!adata["markdown"]
+        .as_str()
+        .unwrap()
+        .contains(SYNTHETIC_TOKEN_BODY));
 
     let cross_resp = svc.get_session(&GetSessionRequest {
         credential: alice.clone(),
@@ -726,7 +733,9 @@ fn test_all_ten_tools_and_isolation_contracts() {
         ..Default::default()
     });
     assert!(search_resp.ok);
-    let hits = search_resp.data.as_ref().unwrap()["hits"].as_array().unwrap();
+    let hits = search_resp.data.as_ref().unwrap()["hits"]
+        .as_array()
+        .unwrap();
     let hit_sessions: Vec<&str> = hits
         .iter()
         .map(|h| h["session_id"].as_str().unwrap())
@@ -754,7 +763,10 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(mem.meta.redacted);
     let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
     assert_eq!(marr.len(), 2);
-    assert!(!marr[0]["content"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY));
+    assert!(!marr[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains(SYNTHETIC_TOKEN_BODY));
 }
 
 #[test]
@@ -820,7 +832,10 @@ fn test_budgets_field_selection_and_structured_errors() {
     assert!(budgeted.meta.estimated_tokens <= 128);
     let bdata = budgeted.data.as_ref().unwrap();
     let b_steps_len = bdata["steps"].as_array().unwrap().len();
-    assert_eq!(bdata["window"]["shown"].as_u64().unwrap() as usize, b_steps_len);
+    assert_eq!(
+        bdata["window"]["shown"].as_u64().unwrap() as usize,
+        b_steps_len
+    );
     if b_steps_len < 5 {
         assert_eq!(bdata["window"]["has_more_after"], true);
         assert!(bdata["window"]["next_start_seq"].is_i64());
@@ -916,7 +931,12 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
     // Seed 1,005 unrelated projects with higher session counts ahead of authorized repo_tail
     let mut sessions = Vec::with_capacity(1006);
     for i in 0..1005 {
-        let p = normalize_path(Some(&tmp.path().join(format!("unrelated_{i:04}")).to_string_lossy())).unwrap();
+        let p = normalize_path(Some(
+            &tmp.path()
+                .join(format!("unrelated_{i:04}"))
+                .to_string_lossy(),
+        ))
+        .unwrap();
         let pk = path_key(&p);
         for sub in 0..2 {
             sessions.push(SessionRow {
@@ -1064,17 +1084,44 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
 #[test]
 fn test_trust_tier_classification_matrix() {
     let now = Utc::now();
-    let recent = (now - Duration::days(3)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-    let medium = (now - Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
-    let old = (now - Duration::days(120)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let recent = (now - Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+    let medium = (now - Duration::days(30))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let old = (now - Duration::days(120))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
 
-    assert_eq!(compute_trust_tier(Some(&recent), true, Some(true), false, now), TrustTier::Trusted);
-    assert_eq!(compute_trust_tier(Some(&medium), true, Some(true), false, now), TrustTier::Likely);
-    assert_eq!(compute_trust_tier(Some(&old), true, Some(true), false, now), TrustTier::Stale);
-    assert_eq!(compute_trust_tier(Some(&recent), true, Some(true), true, now), TrustTier::Stale);
-    assert_eq!(compute_trust_tier(Some(&recent), false, Some(true), false, now), TrustTier::Unverified);
-    assert_eq!(compute_trust_tier(None, true, None, false, now), TrustTier::Unverified);
-    assert_eq!(compute_trust_tier(Some(&recent), true, Some(false), false, now), TrustTier::Failed);
+    assert_eq!(
+        compute_trust_tier(Some(&recent), true, Some(true), false, now),
+        TrustTier::Trusted
+    );
+    assert_eq!(
+        compute_trust_tier(Some(&medium), true, Some(true), false, now),
+        TrustTier::Likely
+    );
+    assert_eq!(
+        compute_trust_tier(Some(&old), true, Some(true), false, now),
+        TrustTier::Stale
+    );
+    assert_eq!(
+        compute_trust_tier(Some(&recent), true, Some(true), true, now),
+        TrustTier::Stale
+    );
+    assert_eq!(
+        compute_trust_tier(Some(&recent), false, Some(true), false, now),
+        TrustTier::Unverified
+    );
+    assert_eq!(
+        compute_trust_tier(None, true, None, false, now),
+        TrustTier::Unverified
+    );
+    assert_eq!(
+        compute_trust_tier(Some(&recent), true, Some(false), false, now),
+        TrustTier::Failed
+    );
 }
 
 #[cfg(unix)]
@@ -1093,10 +1140,9 @@ fn test_get_memory_blocks_symlink_escape() {
     });
     assert!(mem.ok);
     let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
-    assert!(
-        marr.iter()
-            .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md")
-    );
+    assert!(marr
+        .iter()
+        .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md"));
 }
 
 #[test]
@@ -1173,10 +1219,9 @@ fn test_mcp_advanced_search_and_isolation() {
     let rels = rel_ok.data.as_ref().unwrap()["related_sessions"]
         .as_array()
         .unwrap();
-    assert!(
-        rels.iter()
-            .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2")
-    );
+    assert!(rels
+        .iter()
+        .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2"));
 }
 
 #[test]
@@ -1241,9 +1286,15 @@ fn test_mcp_search_redacts_raw_secret_before_highlighting() {
     let hits = resp.data.as_ref().unwrap()["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     let snip = hits[0]["snippet"].as_str().unwrap();
-    assert!(!snip.contains("sk-testsecret"), "leaked secret prefix: {snip}");
+    assert!(
+        !snip.contains("sk-testsecret"),
+        "leaked secret prefix: {snip}"
+    );
     assert!(!snip.contains("abcdefghij"), "leaked secret suffix: {snip}");
-    assert!(snip.contains("[REDACTED"), "expected redaction marker in {snip}");
+    assert!(
+        snip.contains("[REDACTED"),
+        "expected redaction marker in {snip}"
+    );
 }
 
 #[test]
@@ -1552,7 +1603,10 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
             status: "verified".to_string(),
             source_kind: agent_graph_core::inventory::LessonSourceKind::SessionRecovery,
             title: "Windows MSVC linker memory".to_string(),
-            lesson: format!("Pass -j 4 to cargo test; keep {} out of logs", synthetic_secret()),
+            lesson: format!(
+                "Pass -j 4 to cargo test; keep {} out of logs",
+                synthetic_secret()
+            ),
             project: Some(proj_a.clone()),
             agent: Some("claude_code".to_string()),
             session_id: Some("sess-a-lesson".to_string()),
@@ -1629,9 +1683,18 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
     assert!(br.meta.redacted);
     let bdata = br.data.as_ref().unwrap();
     let md = bdata["prompt_markdown"].as_str().unwrap();
-    assert!(!md.contains(SYNTHETIC_TOKEN_BODY), "secret leaked into brief markdown: {md}");
-    assert!(!md.contains("Repo2"), "repo2 leaked into brief markdown: {md}");
-    assert!(md.contains("lesson-repo-a-1"), "verified lesson missing from brief: {md}");
+    assert!(
+        !md.contains(SYNTHETIC_TOKEN_BODY),
+        "secret leaked into brief markdown: {md}"
+    );
+    assert!(
+        !md.contains("Repo2"),
+        "repo2 leaked into brief markdown: {md}"
+    );
+    assert!(
+        md.contains("lesson-repo-a-1"),
+        "verified lesson missing from brief: {md}"
+    );
 
     // brief traversal rejection
     let br_trav = svc.brief(&BriefRequest {
@@ -1731,7 +1794,11 @@ fn test_mcp_blame_and_verify_pr_isolation() {
     )
     .unwrap();
     git(&["add", "src/lib.rs"]);
-    git(&["commit", "-m", &format!("agent feature {}", synthetic_secret())]);
+    git(&[
+        "commit",
+        "-m",
+        &format!("agent feature {}", synthetic_secret()),
+    ]);
     let head_sha = git(&["rev-parse", "HEAD"]);
 
     // Write signed provenance note referencing sess-a-main for line 2.
@@ -1851,23 +1918,24 @@ fn test_mcp_blame_and_verify_pr_isolation() {
     let lines = bdata["lines"].as_array().unwrap();
     assert_eq!(lines[1]["signature_status"], "verified");
     assert_eq!(lines[1]["session_id"], "sess-a-main");
-    assert!(!lines[1]["text"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY));
-    assert!(
-        !lines[1]["prompt_preview"]
-            .as_str()
-            .unwrap()
-            .contains(SYNTHETIC_TOKEN_BODY)
-    );
+    assert!(!lines[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains(SYNTHETIC_TOKEN_BODY));
+    assert!(!lines[1]["prompt_preview"]
+        .as_str()
+        .unwrap()
+        .contains(SYNTHETIC_TOKEN_BODY));
     assert_eq!(
         lines[2]["text"].as_str().unwrap(),
         "pub fn foreign_note_line() -> i32 { 3 }"
     );
-    assert!(lines[2].get("session_id").is_none_or(serde_json::Value::is_null));
-    assert!(
-        lines[2]
-            .get("prompt_preview")
-            .is_none_or(serde_json::Value::is_null)
-    );
+    assert!(lines[2]
+        .get("session_id")
+        .is_none_or(serde_json::Value::is_null));
+    assert!(lines[2]
+        .get("prompt_preview")
+        .is_none_or(serde_json::Value::is_null));
 
     // blame traversal & invalid line range rejections
     let blame_trav = svc.blame(&BlameRequest {
@@ -1906,13 +1974,14 @@ fn test_mcp_blame_and_verify_pr_isolation() {
     let vp_data = vp_ok.data.as_ref().unwrap();
     assert_eq!(vp_data["passed"], true);
     assert_eq!(vp_data["verified_commits"], 2);
-    assert!(
-        !vp_data["commits"]
-            .as_array()
+    assert!(!vp_data["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["subject"]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|c| c["subject"].as_str().unwrap().contains(SYNTHETIC_TOKEN_BODY))
-    );
+            .contains(SYNTHETIC_TOKEN_BODY)));
 
     // verify_pr: fails policy when untrusted key / wrong pubkey provided
     let vp_fail = svc.verify_pr(&VerifyPrRequest {
@@ -2022,7 +2091,9 @@ fn test_mcp_handoff_and_discover_isolation() {
         ..Default::default()
     });
     assert!(disc_ok.ok, "discover failed: {:?}", disc_ok.error);
-    let v = disc_ok.data.as_ref().unwrap()["vendors"].as_array().unwrap();
+    let v = disc_ok.data.as_ref().unwrap()["vendors"]
+        .as_array()
+        .unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(v[0]["agent"], "claude_code");
 }
@@ -2066,10 +2137,18 @@ fn test_mcp_subdirectory_git_isolation_handoff_lessons_and_brief_fields() {
     let base_sha = git(&["rev-parse", "HEAD"]);
 
     // Sibling commit and dirty file strictly outside authorized `public/` subtree.
-    std::fs::write(private_dir.join("secret.rs"), "pub fn billing_secret() {}\n").unwrap();
+    std::fs::write(
+        private_dir.join("secret.rs"),
+        "pub fn billing_secret() {}\n",
+    )
+    .unwrap();
     git(&["add", "private/secret.rs"]);
     git(&["commit", "-m", "revert: private sibling secret change"]);
-    std::fs::write(private_dir.join("dirty.txt"), "top secret uncommitted note\n").unwrap();
+    std::fs::write(
+        private_dir.join("dirty.txt"),
+        "top secret uncommitted note\n",
+    )
+    .unwrap();
 
     let enc_norm = normalize_path(Some(&enclosing_repo.to_string_lossy())).unwrap();
     let pub_norm = normalize_path(Some(&public_dir.to_string_lossy())).unwrap();

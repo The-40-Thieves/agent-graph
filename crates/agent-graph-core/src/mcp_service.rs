@@ -588,6 +588,21 @@ pub struct GetSessionRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CardSessionsRequest {
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub root_id: Option<String>,
+    pub card: String,
+    #[serde(default)]
+    pub board: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub budget: BudgetOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileHistoryRequest {
     #[serde(default)]
     pub credential: Option<String>,
@@ -1238,7 +1253,8 @@ impl McpService {
                 {"name": "graph_status", "description": "Health, table counts, schema fingerprint, freshness, and caller-authorized roots."},
                 {"name": "list_projects", "description": "List indexed projects strictly inside the caller's authorized registered roots."},
                 {"name": "list_sessions", "description": "List sessions inside authorized roots with advisory trust_tier and source_id provenance/filtering."},
-                {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination)."},
+                {"name": "get_session", "description": "Windowed, redacted Markdown/JSON slice of a session (--around, --tail, --start-seq, pagination), with the board cards it worked on."},
+                {"name": "card_sessions", "description": "Sessions inside authorized roots that worked on a caravanserai board card, read from wake prompt headers and board tool arguments."},
                 {"name": "file_history", "description": "Everything any agent did to a path inside an authorized root (observed by default; supports source_id filter)."},
                 {"name": "pack", "description": "Cited, redacted, optionally Ed25519-signed EvidencePack for multi-agent handoff (supports source_id filter)."},
                 {"name": "search", "description": "Ranked search inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."},
@@ -1678,6 +1694,100 @@ impl McpService {
         self.ctx.store.get_session_steps(session_id, start, limit)
     }
 
+    pub fn card_sessions(&self, req: &CardSessionsRequest) -> ToolResponse {
+        const TOOL: &str = "card_sessions";
+        let caller = match self.authenticate(req.credential.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget),
+        };
+        let bad_board = req
+            .board
+            .as_deref()
+            .is_some_and(|b| !crate::cards::valid_id(b));
+        if !crate::cards::valid_id(&req.card) || bad_board {
+            return self.finish_err(
+                TOOL,
+                &caller.subject,
+                req.root_id.clone(),
+                StructuredError::new(
+                    "invalid_argument",
+                    "card and board must be 1 to 128 characters from [A-Za-z0-9._:-]",
+                    Some("Pass the card ID as the board shows it."),
+                    false,
+                ),
+                &req.budget,
+            );
+        }
+        let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+        };
+        // Read every link, then keep the ones in the caller's roots, so a
+        // limit counts only sessions the caller may see.
+        let links = match self
+            .ctx
+            .store
+            .card_sessions(req.board.as_deref(), &req.card, 1000)
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let se = self.map_store_error(e);
+                return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
+            }
+        };
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let mut redaction_hits = 0usize;
+        let mut out = Vec::new();
+        for link in links {
+            if out.len() >= limit {
+                break;
+            }
+            let sess = match self.ctx.store.get_session(&link.session_id) {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
+                }
+            };
+            match self.session_allowed(&roots, &sess) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    let se = self.map_store_error(e);
+                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
+                }
+            }
+            let root_id = sess
+                .project
+                .as_deref()
+                .and_then(|p| Self::path_matching_root(&roots, p))
+                .map(|r| r.id.clone());
+            let title = sess
+                .title
+                .as_deref()
+                .map(|t| self.redact_str(t, &mut redaction_hits));
+            out.push(json!({
+                "session_id": link.session_id,
+                "root_id": root_id,
+                "agent": link.agent,
+                "title": title,
+                "board": link.board,
+                "card": link.card,
+                "methods": link.methods,
+                "mentions": link.mentions,
+                "first_seen": link.first_seen,
+                "last_seen": link.last_seen,
+            }));
+        }
+        let data = json!({
+            "card": req.card,
+            "board": req.board,
+            "sessions": out,
+        });
+        self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget)
+    }
+
     pub fn get_session(&self, req: &GetSessionRequest) -> ToolResponse {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
@@ -1968,6 +2078,16 @@ impl McpService {
             }),
         );
         payload.insert("steps".to_string(), Value::Array(steps_json));
+        // Card links are best effort: a store that cannot read them leaves
+        // the field null rather than failing the whole session read.
+        let cards = self
+            .ctx
+            .store
+            .session_cards(&req.session_id)
+            .ok()
+            .and_then(|links| serde_json::to_value(links).ok())
+            .unwrap_or(Value::Null);
+        payload.insert("cards".to_string(), cards);
         if include_markdown {
             payload.insert("markdown".to_string(), Value::String(md_lines.join("\n")));
         }

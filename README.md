@@ -21,7 +21,7 @@ Cargo workspace with three crates:
 
 - `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 20 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
 - `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `ducklake-sync`, `session-slice`)
-- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`16` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
+- `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`17` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `card_sessions`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
 
 ```powershell
 cargo build --release --workspace
@@ -520,6 +520,7 @@ agent-graph verify-pr --base origin/main --head HEAD --require-signed-path "src/
 - **Live hooks & rewrite carryover**: `git-hooks install [--sign]` wires fail-open `post-commit` and `post-rewrite` hooks that attribute line spans as code lands and carry/remap attribution + Ed25519 provenance signatures across `git commit --amend`, `git rebase`, and squashes.
 - **Agent vs human attribution & CI gates**: compares commit diff additions against agent edit/patch payloads to compute `agent_lines`, `human_lines`, `attribution_ratio`, per-line `blame`, and `verify-pr` policy checks (exit code `2` on invalid/replayed/unsigned protected paths).
 - **Commit-backed trust tiers**: `file_history`, `list_sessions`, `get_session`, `pack`, and `search` surface linked commit provenance and upgrade trust tiers (`landed` → `trusted`, `reverted` → `failed`).
+- **Board card links**: sessions woken by a caravanserai daemon start with a `caravanserai-card:` / `caravanserai-board:` header, and the board's tools take `board` and `card_id` arguments. The MCP tool `card_sessions` lists the sessions that worked on a card, and `get_session` returns a `cards` field. Links are read at query time from stored step text and tool arguments, so a store built with `--text-mode none` has none.
 
 ## Session Operations
 
