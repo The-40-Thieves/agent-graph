@@ -11,7 +11,7 @@ duckdb ~/.agent-graph/agentgraph.duckdb
 
 ## Find a path
 
-Start with a file name from your project. Substitute it for `registry.ts` below.
+Agent Graph stores `path_key` in lowercase. To find `README.md`, replace `registry.ts` with `readme.md` so the pattern reads `%/readme.md`. If several paths match, copy the full path you want for the next query.
 
 ```sql
 SELECT DISTINCT path_key
