@@ -417,6 +417,7 @@ fn seed_workspace_and_db(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s1_t1),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -429,6 +430,7 @@ fn seed_workspace_and_db(
                 collection_method: "text_regex".to_string(),
                 fidelity: "inferred".to_string(),
                 ts: Some(s1_t2),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-b1".to_string()),
@@ -441,6 +443,7 @@ fn seed_workspace_and_db(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s4_t0),
+                ..Default::default()
             },
             // Touch from out-of-root sess-b-repo2 pointing at file_a: file_history for alice must exclude it!
             FileTouchRow {
@@ -454,6 +457,7 @@ fn seed_workspace_and_db(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s4_t0),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: Some("tc-cross".to_string()),
@@ -466,6 +470,7 @@ fn seed_workspace_and_db(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(s5_t0),
+                ..Default::default()
             },
         ],
         redactions: BTreeMap::new(),

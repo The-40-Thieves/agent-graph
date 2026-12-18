@@ -2,7 +2,10 @@
 //! federated query fallback with partial warnings, and per-source stats.
 
 use crate::host::{FileHistoryQuery, FileTouchRecord, SessionFilter, SessionSummaryRecord, Store};
-use crate::model::{Emit, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow};
+use crate::model::{
+    Emit, FileTouchRow, SessionRow, StepRow, TOUCH_SCOPE_EPHEMERAL, TOUCH_SCOPE_OTHER,
+    TOUCH_SCOPE_REPO, TokenUsage, ToolCallRow,
+};
 use crate::paths::{normalize_path, path_key};
 use crate::store::{
     con_has_provenance, has_provenance_columns, load_full, load_incremental, migrate_in_place,
@@ -14,7 +17,7 @@ use duckdb::{AccessMode, Config, Connection, types::Value as DuckValue};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -365,6 +368,128 @@ fn detect_ephemeral_worktree_shape(norm_path: &str) -> Option<(String, String)> 
     None
 }
 
+/// Whether a path sits in a root that does not outlive the work done in it:
+/// a Codex worktree or dated workspace, or a temp directory. Git worktrees
+/// are found by [`ProvenanceConfig::resolve_worktree_to_repo`] instead.
+fn is_ephemeral_path(norm_path: &str) -> bool {
+    static DATED: OnceLock<Regex> = OnceLock::new();
+    let lower = format!("{}/", norm_path.to_lowercase());
+    let dated = DATED
+        .get_or_init(|| Regex::new(r"/documents/codex/\d{4}-\d{2}-\d{2}[^/]*/").expect("valid regex"));
+    if lower.contains("/.codex/worktrees/") || dated.is_match(&lower) {
+        return true;
+    }
+    if ["/tmp/", "/private/tmp/", "/var/tmp/", "/var/folders/"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || lower.contains("/appdata/local/temp/")
+    {
+        return true;
+    }
+    normalize_path(Some(&std::env::temp_dir().to_string_lossy()))
+        .is_some_and(|t| lower.starts_with(&format!("{}/", t.to_lowercase())))
+}
+
+/// The nearest ancestor of `norm_path` holding a `.git`, on this machine.
+/// `cache` remembers each directory looked at, so a session's touches walk
+/// the tree once.
+fn repo_root_on_disk(
+    norm_path: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let mut visited = Vec::new();
+    let mut found = None;
+    for dir in Path::new(norm_path).ancestors().skip(1) {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let key = dir.to_string_lossy().into_owned();
+        if let Some(hit) = cache.get(&key) {
+            found.clone_from(hit);
+            break;
+        }
+        visited.push(key.clone());
+        if dir.join(".git").exists() {
+            found = normalize_path(Some(&key));
+            break;
+        }
+    }
+    for k in visited {
+        cache.insert(k, found.clone());
+    }
+    found
+}
+
+/// Mark where `ft` happened and fill its repository columns. `ft.path` is
+/// still the path as recorded; `mapped` is the logical path it becomes.
+///
+/// A folded worktree is ephemeral and keeps its main checkout as the repo,
+/// so its key matches a touch of the same file there. Otherwise a `.git` on
+/// disk makes it a repo touch, even inside a temp directory. A row pulled
+/// from another machine keeps the repo and scope it arrived with when this
+/// machine cannot tell.
+fn scope_touch(
+    cfg: &ProvenanceConfig,
+    source_id: &str,
+    agent: Option<&str>,
+    ft: &mut FileTouchRow,
+    mapped: &str,
+    repo_cache: &mut HashMap<String, Option<String>>,
+) {
+    let recorded = ft.path_original.clone().unwrap_or_else(|| ft.path.clone());
+    let prior_scope = ft.touch_scope.take();
+    let prior_root = ft.repo_root.take();
+    let folded = cfg
+        .resolve_worktree_to_repo(&recorded)
+        .or_else(|| cfg.resolve_worktree_to_repo(mapped))
+        .map(|(_, root)| root);
+
+    let (scope, root) = if let Some(root) = folded {
+        (
+            TOUCH_SCOPE_EPHEMERAL,
+            Some(cfg.resolve_logical_path(source_id, agent, &root)),
+        )
+    } else if let Some(root) = repo_root_on_disk(mapped, repo_cache) {
+        (TOUCH_SCOPE_REPO, Some(root))
+    } else if is_ephemeral_path(&recorded) || is_ephemeral_path(mapped) {
+        (TOUCH_SCOPE_EPHEMERAL, None)
+    } else if let Some(root) = prior_root {
+        let scope = match prior_scope.as_deref() {
+            Some(TOUCH_SCOPE_EPHEMERAL) => TOUCH_SCOPE_EPHEMERAL,
+            _ => TOUCH_SCOPE_REPO,
+        };
+        (
+            scope,
+            Some(cfg.resolve_logical_path(source_id, agent, &root)),
+        )
+    } else {
+        (TOUCH_SCOPE_OTHER, None)
+    };
+
+    ft.touch_scope = Some(scope.to_string());
+    ft.repo_path = None;
+    ft.repo_key = None;
+    if let Some(root) = root {
+        let root_key = path_key(&root);
+        let mapped_key = path_key(mapped);
+        let rel = mapped_key
+            .strip_prefix(&root_key)
+            .and_then(|r| r.strip_prefix('/'))
+            .and_then(|r| mapped.get(mapped.len() - r.len()..));
+        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+            ft.repo_key = Some(path_key(&format!("{root}::{rel}")));
+            ft.repo_path = Some(rel.to_string());
+        }
+        ft.repo_root = Some(root);
+    }
+    if ft.path_original.is_none() {
+        let recorded_norm = normalize_path(Some(&recorded)).unwrap_or_else(|| recorded.clone());
+        if recorded_norm != mapped {
+            ft.path_original = Some(recorded);
+        }
+    }
+}
+
 /// Apply provenance tags (`source_id`, `source_kind`, `workspace_original`) and map
 /// workspace + file touch paths cleanly while preserving raw original coordinates.
 pub fn apply_provenance(
@@ -446,6 +571,7 @@ fn apply_provenance_impl(
         source_by_session.insert(s.session_id.clone(), eff_source_id);
     }
 
+    let mut repo_cache: HashMap<String, Option<String>> = HashMap::new();
     for ft in &mut emit.file_touches {
         let agent = if ft.agent.is_empty() {
             agent_by_session.get(&ft.session_id).map(String::as_str)
@@ -457,6 +583,15 @@ fn apply_provenance_impl(
             .map(String::as_str)
             .unwrap_or(default_source_id);
         let mapped = cfg.resolve_logical_path(eff_source, agent, &ft.path);
+        let agent = agent.map(str::to_string);
+        scope_touch(
+            cfg,
+            eff_source,
+            agent.as_deref(),
+            ft,
+            &mapped,
+            &mut repo_cache,
+        );
         ft.path_key = path_key(&mapped);
         ft.path = mapped;
     }
@@ -672,11 +807,18 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
     }
 
     {
-        let mut stmt = con.prepare(
+        // A remote store from before the scope columns has none of them.
+        let scoped = column_set(&con, "file_touches")?.contains("touch_scope");
+        let scope_cols = if scoped {
+            "touch_scope, repo_root, path_original"
+        } else {
+            "NULL, NULL, NULL"
+        };
+        let mut stmt = con.prepare(&format!(
             "SELECT call_id, step_id, session_id, agent, path, path_key, op, \
-                    collection_method, fidelity, ts \
-             FROM file_touches",
-        )?;
+                    collection_method, fidelity, ts, {scope_cols} \
+             FROM file_touches"
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let ts_v: DuckValue = r.get(9)?;
@@ -691,6 +833,10 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
                 collection_method: r.get(7)?,
                 fidelity: r.get(8)?,
                 ts: parse_duck_naive_ts(&ts_v),
+                touch_scope: r.get(10)?,
+                repo_root: r.get(11)?,
+                path_original: r.get(12)?,
+                ..Default::default()
             });
         }
     }

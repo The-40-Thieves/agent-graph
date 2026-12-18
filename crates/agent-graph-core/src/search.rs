@@ -3244,6 +3244,7 @@ pub fn run_search_eval(
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(ts_off(92)),
+            ..Default::default()
         }],
         bad_lines: 0,
         ..Default::default()

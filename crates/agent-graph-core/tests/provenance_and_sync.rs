@@ -243,6 +243,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(t_pc),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -359,6 +360,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(t_remote),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -543,6 +545,7 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: None,
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -555,6 +558,7 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: None,
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -567,6 +571,7 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: None,
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -715,6 +720,7 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(t_loc),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -852,6 +858,7 @@ fn test_multi_hop_pull_preserves_original_canonical_source_id() {
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(t1),
+            ..Default::default()
         }],
         ..Default::default()
     };

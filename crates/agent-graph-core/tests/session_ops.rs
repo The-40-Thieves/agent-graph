@@ -196,6 +196,7 @@ fn build_fixture_emit(
             collection_method: "tool_arg".to_string(),
             fidelity: "observed".to_string(),
             ts: Some(ts),
+            ..Default::default()
         }],
         ..Default::default()
     }

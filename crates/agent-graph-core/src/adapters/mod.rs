@@ -255,6 +255,7 @@ pub fn add_touch(
         collection_method: method.to_string(),
         fidelity: fidelity.to_string(),
         ts,
+        ..Default::default()
     });
 }
 

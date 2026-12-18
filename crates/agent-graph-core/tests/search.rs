@@ -304,6 +304,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(ts_day(-5, 5)),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -316,6 +317,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(ts_day(0, 12)),
+                ..Default::default()
             },
             FileTouchRow {
                 call_id: None,
@@ -328,6 +330,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 collection_method: "prose".to_string(),
                 fidelity: "inferred".to_string(),
                 ts: Some(ts_day(0, 32)),
+                ..Default::default()
             },
         ],
         bad_lines: 0,

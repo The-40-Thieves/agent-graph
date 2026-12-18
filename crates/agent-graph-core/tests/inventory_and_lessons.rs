@@ -373,6 +373,7 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(now),
+                ..Default::default()
             },
             // Subsequent read-only touch by another session must NOT overwrite last_changed_session_id
             FileTouchRow {
@@ -386,6 +387,7 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
                 collection_method: "tool_arg".to_string(),
                 fidelity: "observed".to_string(),
                 ts: Some(now + ChronoDuration::seconds(30)),
+                ..Default::default()
             },
         ],
         ..Default::default()
