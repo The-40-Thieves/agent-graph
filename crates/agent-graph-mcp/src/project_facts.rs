@@ -59,16 +59,28 @@ fn published_facts_match_registries() {
         server.contains(&format!("(`{}` root-isolated tools", tools.len())),
         "refresh README tool count"
     );
-    let names: BTreeSet<_> = server
+    assert_eq!(tools, readme_tools(server), "refresh the README tool list");
+}
+
+fn readme_tools(server: &str) -> BTreeSet<String> {
+    let (_, list) = server
         .split_once("trust tiers: ")
-        .unwrap()
-        .1
-        .split('`')
+        .expect("missing README tool list");
+    let (list, _) = list.split_once(')').expect("unterminated README tool list");
+    list.split('`')
         .skip(1)
         .step_by(2)
         .map(str::to_owned)
-        .collect();
-    assert_eq!(tools, names, "refresh the README tool list");
+        .collect()
+}
+
+#[test]
+fn ignores_inline_code_after_tool_list() {
+    let line = "server (trust tiers: `search`, `pack`) with `--help`";
+    assert_eq!(
+        readme_tools(line),
+        BTreeSet::from(["search".to_owned(), "pack".to_owned()])
+    );
 }
 
 #[test]
