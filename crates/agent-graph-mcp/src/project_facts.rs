@@ -47,19 +47,53 @@ fn published_facts_match_registries() {
         .unwrap();
     assert!(measured <= Utc::now().date_naive(), "future measurement");
     let readme = fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let core = crate_bullet(&readme, "agent-graph-core");
     assert!(
-        readme.contains(&format!(", {adapters} harness adapters,")),
-        "refresh README adapter count"
+        core.contains(&format!(", {adapters} harness adapters,")),
+        "edit the agent-graph-core bullet under Run it in README.md to report {adapters} harness adapters"
     );
-    let server = readme
-        .lines()
-        .find(|line| line.starts_with("- `agent-graph-mcp` ("))
-        .unwrap();
+    let server = crate_bullet(&readme, "agent-graph-mcp");
     assert!(
         server.contains(&format!("(`{}` root-isolated tools", tools.len())),
-        "refresh README tool count"
+        "edit the agent-graph-mcp bullet under Run it in README.md to report {} tools",
+        tools.len()
     );
-    assert_eq!(tools, readme_tools(server), "refresh the README tool list");
+    assert_eq!(
+        tools,
+        readme_tools(&server),
+        "edit the tool names in the agent-graph-mcp bullet under Run it in README.md"
+    );
+}
+
+// Restrict evidence to the crate's own bullet. Ignore other counts and accept soft wraps.
+fn crate_bullet(readme: &str, name: &str) -> String {
+    let prefix = format!("- `{name}`");
+    let mut section = readme
+        .lines()
+        .skip_while(|line| line.trim() != "## Run it")
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'));
+    let first = section
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("missing {prefix} bullet under Run it in README.md"));
+    std::iter::once(first)
+        .chain(section.take_while(|line| !line.trim().is_empty() && !line.starts_with("- ")))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn reads_only_the_wrapped_crate_bullet() {
+    let readme = "## Run it\n- `agent-graph-core` (core): schema, 2 harness\n  adapters, paths\n- `agent-graph-mcp` (server): tools (trust\n  tiers: `search`,\n  `pack`)\n\nElsewhere, 3 harness adapters, `extra`";
+    let core = crate_bullet(readme, "agent-graph-core");
+    assert!(core.contains(", 2 harness adapters,"));
+    assert!(!core.contains(", 3 harness adapters,"));
+    let server = crate_bullet(readme, "agent-graph-mcp");
+    assert_eq!(
+        readme_tools(&server),
+        BTreeSet::from(["search".to_owned(), "pack".to_owned()])
+    );
 }
 
 fn readme_tools(server: &str) -> BTreeSet<String> {
