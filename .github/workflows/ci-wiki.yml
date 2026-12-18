@@ -53,10 +53,16 @@ jobs:
           fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "docs(wiki): sync from $GITHUB_SHA"
-          auth=$(printf 'x-access-token:%s' "$WIKI_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git push origin HEAD
+          # Keep the token out of the remote URL, process arguments and Git config.
+          push_wiki() {
+            git -c credential.helper= -c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "$WIKI_TOKEN"; }; f' push origin HEAD
+          }
+          if ! push_wiki; then
+            # Replay only non-conflicting edits. Never overwrite an editor's changes.
+            git fetch origin HEAD
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' rebase FETCH_HEAD
+            push_wiki
+          fi
       - name: Verify public Home even after a skipped or failed update
         if: always()
         run: node scripts/wiki.mjs verify
