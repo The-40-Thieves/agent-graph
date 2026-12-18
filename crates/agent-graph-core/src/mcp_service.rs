@@ -1764,10 +1764,12 @@ impl McpService {
                     return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
                 }
             }
+            // The same match the access check made, so an included session
+            // always names its root.
             let root_id = sess
                 .project
                 .as_deref()
-                .and_then(|p| Self::path_matching_root(&roots, p))
+                .and_then(|p| Self::path_matching_root_canon(&roots, p))
                 .map(|r| r.id.clone());
             let title = sess
                 .title
