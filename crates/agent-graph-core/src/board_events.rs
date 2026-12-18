@@ -96,13 +96,8 @@ fn is_log_name(name: &str, stem: &str, ext: &str) -> bool {
 /// A missing root has none.
 #[must_use]
 pub fn files(root: &Path) -> Vec<PathBuf> {
-    let (dir, name) = if root.is_dir() {
-        (root.to_path_buf(), DEFAULT_FILE.to_string())
-    } else {
-        match (root.parent(), root.file_name()) {
-            (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().into_owned()),
-            _ => return Vec::new(),
-        }
+    let Some((dir, name)) = split_root(root) else {
+        return Vec::new();
     };
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) => (s.to_string(), e.to_string()),
@@ -119,6 +114,33 @@ pub fn files(root: &Path) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out
+}
+
+/// The directory to list and the live file's name for `root`: a
+/// directory's `events.jsonl`, or a file in its parent. A bare file name has
+/// an empty parent, which is the current directory.
+fn split_root(root: &Path) -> Option<(PathBuf, String)> {
+    if root.is_dir() {
+        return Some((root.to_path_buf(), DEFAULT_FILE.to_string()));
+    }
+    let name = root.file_name()?.to_string_lossy().into_owned();
+    let dir = match root.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Some((dir, name))
+}
+
+/// The log files under every root, each once: roots can overlap (a
+/// directory and its live file, or one file spelled two ways), and a file
+/// read twice would count its lines twice.
+fn unique_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    roots
+        .iter()
+        .flat_map(|r| files(r))
+        .filter(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())))
+        .collect()
 }
 
 /// One line that links a session to a card.
@@ -156,40 +178,38 @@ fn ts_of(ms: i64) -> Option<String> {
 #[must_use]
 pub fn read(roots: &[PathBuf], session_id: Option<&str>, card: Option<&str>) -> Vec<EventLink> {
     let mut out = Vec::new();
-    for root in roots {
-        for file in files(root) {
-            let Ok(f) = std::fs::File::open(&file) else {
+    for file in unique_files(roots) {
+        let Ok(f) = std::fs::File::open(&file) else {
+            continue;
+        };
+        for text in BufReader::new(f).lines().map_while(Result::ok) {
+            // Cheap filters before parsing.
+            if session_id.is_some_and(|s| !text.contains(s))
+                || card.is_some_and(|c| !text.contains(c))
+            {
+                continue;
+            }
+            let Ok(l) = serde_json::from_str::<Line>(&text) else {
                 continue;
             };
-            for text in BufReader::new(f).lines().map_while(Result::ok) {
-                // Cheap filters before parsing.
-                if session_id.is_some_and(|s| !text.contains(s))
-                    || card.is_some_and(|c| !text.contains(c))
-                {
-                    continue;
-                }
-                let Ok(l) = serde_json::from_str::<Line>(&text) else {
-                    continue;
-                };
-                let (Some(session), Some(c)) = (l.session, l.card) else {
-                    continue;
-                };
-                if !crate::cards::valid_id(&c)
-                    || session.is_empty()
-                    || session_id.is_some_and(|s| s != session)
-                    || card.is_some_and(|x| x != c)
-                {
-                    continue;
-                }
-                out.push(EventLink {
-                    session_id: session,
-                    board: l.board.filter(|b| crate::cards::valid_id(b)),
-                    card: c,
-                    event: l.event.unwrap_or_default(),
-                    kind: l.kind,
-                    ts: l.committed_at.or(l.at).and_then(ts_of),
-                });
+            let (Some(session), Some(c)) = (l.session, l.card) else {
+                continue;
+            };
+            if !crate::cards::valid_id(&c)
+                || session.is_empty()
+                || session_id.is_some_and(|s| s != session)
+                || card.is_some_and(|x| x != c)
+            {
+                continue;
             }
+            out.push(EventLink {
+                session_id: session,
+                board: l.board.filter(|b| crate::cards::valid_id(b)),
+                card: c,
+                event: l.event.unwrap_or_default(),
+                kind: l.kind,
+                ts: l.committed_at.or(l.at).and_then(ts_of),
+            });
         }
     }
     out
@@ -263,6 +283,18 @@ mod tests {
         ] {
             assert!(!is_log_name(no, "events", "jsonl"), "{no}");
         }
+    }
+
+    #[test]
+    fn a_bare_file_name_is_looked_for_in_the_current_directory() {
+        assert_eq!(
+            split_root(Path::new("events.jsonl")),
+            Some((PathBuf::from("."), "events.jsonl".to_string()))
+        );
+        assert_eq!(
+            split_root(Path::new("/s/ev.jsonl")),
+            Some((PathBuf::from("/s"), "ev.jsonl".to_string()))
+        );
     }
 
     #[test]

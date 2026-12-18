@@ -171,3 +171,19 @@ fn without_event_logs_nothing_changes() {
     let store = store.with_event_logs(vec![tmp.path().join("nowhere")]);
     assert_eq!(store.card_sessions(None, "C-1").unwrap().len(), 1);
 }
+
+#[test]
+fn overlapping_roots_read_each_file_once() {
+    let tmp = TempDir::new().unwrap();
+    let db = seed(tmp.path());
+    let dir = logs(tmp.path());
+    // The directory, its live file, and the same file spelled another way.
+    let store = LocalDuckDbStore::new(db).with_event_logs(vec![
+        dir.clone(),
+        dir.join("events.jsonl"),
+        dir.join(".").join("events.jsonl"),
+    ]);
+    let links = store.card_sessions(None, "C-1").unwrap();
+    let e = links.iter().find(|l| l.session_id == "s-e").unwrap();
+    assert_eq!(e.mentions, 2, "{e:?}");
+}
