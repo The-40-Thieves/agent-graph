@@ -33,6 +33,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A delayed or rerun job must not republish an earlier revision.
+          ref: refs/heads/main
           persist-credentials: false
       - name: Clone the public Wiki
         env:
@@ -42,9 +44,15 @@ jobs:
         run: node scripts/wiki.mjs stage "$RUNNER_TEMP/public-wiki"
       - name: Publish changes
         env:
+          # Use the job's short-lived, repository-scoped token unless an override is configured.
           WIKI_TOKEN: ${{ secrets.WIKI_TOKEN || github.token }}
+          USE_JOB_TOKEN: ${{ secrets.WIKI_TOKEN == '' }}
         run: |
           set -euo pipefail
+          if [[ "$USE_JOB_TOKEN" == true ]]; then
+            echo "Publishing with the repository GITHUB_TOKEN (contents: write)."
+          fi
+          source_sha=$(git rev-parse HEAD)
           cd "$RUNNER_TEMP/public-wiki"
           git add -- Home.md
           if git diff --cached --quiet; then
@@ -52,16 +60,19 @@ jobs:
             exit 0
           fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "docs(wiki): sync from $GITHUB_SHA"
+            commit -m "docs(wiki): sync from $source_sha"
           # Keep the token out of the remote URL, process arguments and Git config.
           push_wiki() {
-            git -c credential.helper= -c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "$WIKI_TOKEN"; }; f' push origin HEAD
+            git -c credential.helper= -c "credential.helper=!f() { echo username=x-access-token; echo \"password=\$WIKI_TOKEN\"; }; f" push origin HEAD
           }
           if ! push_wiki; then
             # Replay only non-conflicting edits. Never overwrite an editor's changes.
             git fetch origin HEAD
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' rebase FETCH_HEAD
-            push_wiki
+            if ! push_wiki; then
+              echo "::error::Wiki push failed. Check Wiki write permission and the repository WIKI_TOKEN override."
+              exit 1
+            fi
           fi
       - name: Verify public Home even after a skipped or failed update
         if: always()
