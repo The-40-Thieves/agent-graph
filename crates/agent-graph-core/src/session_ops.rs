@@ -354,6 +354,62 @@ pub fn list_session_annotations(
     Ok(out)
 }
 
+/// Move session annotations and bookmarks from each old session id to its new one.
+///
+/// Extraction calls this when a re-parse gives a transcript a new session id, so
+/// tags, notes, manual projects and bookmarks (step ids included) stay attached.
+/// When the new id already has an annotation, tags are merged and its own note
+/// and project win. Returns how many annotations and bookmarks moved.
+pub fn rename_annotation_sessions(
+    out_dir: &Path,
+    renames: &BTreeMap<String, String>,
+) -> anyhow::Result<usize> {
+    if renames.is_empty() || !annotations_path(out_dir).is_file() {
+        return Ok(0);
+    }
+    with_annotations_lock(out_dir, || {
+        let mut store = load_annotations(out_dir)?;
+        let mut moved = 0usize;
+        for (old, new) in renames {
+            if old == new {
+                continue;
+            }
+            if let Some(mut ann) = store.sessions.remove(old) {
+                ann.session_id = new.clone();
+                if let Some(existing) = store.sessions.get_mut(new) {
+                    let mut tags = existing.tags.clone();
+                    tags.extend(ann.tags);
+                    existing.tags = normalize_tags(&tags);
+                    if existing.manual_project.is_none() {
+                        existing.manual_project = ann.manual_project;
+                    }
+                    if existing.note.is_none() {
+                        existing.note = ann.note;
+                    }
+                } else {
+                    store.sessions.insert(new.clone(), ann);
+                }
+                moved += 1;
+            }
+            let step_prefix = format!("{old}:");
+            for b in &mut store.bookmarks {
+                if b.session_id != *old {
+                    continue;
+                }
+                b.session_id = new.clone();
+                if let Some(seq) = b.step_id.as_deref().and_then(|s| s.strip_prefix(&step_prefix)) {
+                    b.step_id = Some(format!("{new}:{seq}"));
+                }
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            save_annotations(out_dir, &store)?;
+        }
+        Ok(moved)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 2. Internal DuckDB Read Helpers
 // ---------------------------------------------------------------------------

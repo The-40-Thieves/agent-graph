@@ -980,3 +980,85 @@ fn extract_indexes_a_subagent_file_left_under_two_sessions() {
     let counts = read_counts(&db_path).unwrap();
     assert_eq!((counts.sessions, counts.steps), (4, 7));
 }
+
+#[test]
+fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let claude_root = tmp.path().join("claude");
+    let proj = claude_root.join("projects").join("-tmp-demo");
+    let line = |session: &str, uuid: &str| {
+        serde_json::json!({
+            "type": "user",
+            "uuid": uuid,
+            "sessionId": session,
+            "timestamp": "2026-12-08T10:00:00Z",
+            "message": { "role": "user", "content": "hello" }
+        })
+        .to_string()
+    };
+    let sub = proj.join("B").join("subagents").join("agent-a0000000000000001.jsonl");
+    std::fs::create_dir_all(sub.parent().unwrap()).unwrap();
+    std::fs::write(proj.join("B.jsonl"), format!("{}\n", line("B", "u1"))).unwrap();
+    // Recorded under its own folder, the subagent keeps the bare id a store built
+    // before scoping holds.
+    std::fs::write(&sub, format!("{}\n", line("B", "s1"))).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let root_arg = format!("claude_code={}", claude_root.display());
+    let run = |incremental: bool| {
+        let mut cmd = Command::new(bin);
+        cmd.args(["extract", "--out", &out_dir.display().to_string()]);
+        if incremental {
+            cmd.arg("--incremental");
+        }
+        cmd.args(["--text", "none", "--no-mirror", "--quiet", "--agents", "claude_code", "--root", &root_arg])
+            .env("HOME", tmp.path())
+            .env("USERPROFILE", tmp.path())
+            .output()
+            .unwrap()
+    };
+    let first = run(false);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+    let bare = "agent-a0000000000000001";
+    let annotations = serde_json::json!({
+        "version": 1,
+        "bookmarks": [{
+            "id": "bm-000000000001",
+            "session_id": bare,
+            "step_id": format!("{bare}:0"),
+            "seq": 0,
+            "note": "look here",
+            "tags": [],
+            "created_at": "2026-12-08T10:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z"
+        }],
+        "sessions": {
+            bare: {
+                "session_id": bare,
+                "tags": ["triage"],
+                "manual_project": null,
+                "note": "keep",
+                "updated_at": "2026-12-08T10:00:00Z"
+            }
+        }
+    });
+    std::fs::write(out_dir.join("annotations.json"), annotations.to_string()).unwrap();
+
+    // Re-parsed as a copy of session A's subagent, the file now gets the id
+    // scoped to its folder; its annotations follow it.
+    std::fs::write(&sub, format!("{}\n{}\n", line("A", "s1"), line("A", "s2"))).unwrap();
+    let second = run(true);
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+
+    let scoped = format!("B/{bare}");
+    let store: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("annotations.json")).unwrap())
+            .unwrap();
+    assert!(store["sessions"].get(bare).is_none(), "{store}");
+    assert_eq!(store["sessions"][&scoped]["session_id"], scoped.as_str());
+    assert_eq!(store["sessions"][&scoped]["note"], "keep");
+    assert_eq!(store["bookmarks"][0]["session_id"], scoped.as_str());
+    assert_eq!(store["bookmarks"][0]["step_id"], format!("{scoped}:0").as_str());
+}

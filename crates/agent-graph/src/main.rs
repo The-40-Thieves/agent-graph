@@ -65,7 +65,7 @@ use agent_graph_core::session_ops::{
     AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
     TransferMode, TransferOptions, add_bookmark, build_resume_plan, decrypt_export_file,
     execute_resume, expand_context, export_session, list_bookmarks, list_session_annotations,
-    remove_bookmark, transfer_session, update_session_annotation,
+    remove_bookmark, rename_annotation_sessions, transfer_session, update_session_annotation,
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
@@ -1251,6 +1251,43 @@ fn backfill_unchanged_mirror(
     dirty
 }
 
+/// Each file that held one session before this run and now holds a different
+/// one, as (old id, new id).
+fn session_id_changes(
+    prior: &BTreeMap<String, FileEntry>,
+    parsed: &BTreeMap<String, FileEntry>,
+) -> Vec<(String, String)> {
+    parsed
+        .iter()
+        .filter_map(|(key, entry)| {
+            let prev = prior.get(key)?;
+            match (prev.sessions.as_slice(), entry.sessions.as_slice()) {
+                ([old], [new]) if old != new => Some((old.clone(), new.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The id changes whose old id no file holds any more: annotations on an id
+/// another file still holds stay with it.
+fn annotation_renames(
+    changes: Vec<(String, String)>,
+    next_files: &BTreeMap<String, FileEntry>,
+) -> BTreeMap<String, String> {
+    if changes.is_empty() {
+        return BTreeMap::new();
+    }
+    let live: BTreeSet<&str> = next_files
+        .values()
+        .flat_map(|e| e.sessions.iter().map(String::as_str))
+        .collect();
+    changes
+        .into_iter()
+        .filter(|(old, _)| !live.contains(old.as_str()))
+        .collect()
+}
+
 fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -1652,6 +1689,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         }
     }
 
+    // A file whose re-parse gives its session a new id (a Claude Code subagent
+    // scoped to its session folder, say) takes that session's annotations along.
+    let id_changes = session_id_changes(&prior_files, &parsed_files);
+
     eprintln!("Loading into DuckDB...");
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
@@ -1685,6 +1726,14 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let merged = merge_files(&prior_files, &parsed_files, &plan, &now);
         (counts, merged)
     };
+
+    let renames = annotation_renames(id_changes, &next_files);
+    if !renames.is_empty() {
+        let moved = rename_annotation_sessions(&out_dir, &renames)?;
+        if moved > 0 && !args.quiet {
+            eprintln!("  moved {moved} annotation(s) to renamed sessions");
+        }
+    }
 
     let mut store_meta = BTreeMap::new();
     store_meta.insert(
