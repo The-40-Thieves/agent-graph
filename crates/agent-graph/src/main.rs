@@ -41,7 +41,7 @@ use agent_graph_core::mcp_service::{
 use agent_graph_core::mirror::{
     MirrorIndex, capture_file_into_index, compute_storage_footprint, list_quarantine,
     load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
-    save_mirror_index, verify_all,
+    save_mirror_index_and_release, verify_all,
 };
 use agent_graph_core::ops::{
     CheckSeverity, OpsConfig, apply_repair_plan, compute_health, exclude_agent, include_agent,
@@ -1251,6 +1251,37 @@ fn backfill_unchanged_mirror(
     dirty
 }
 
+/// Save the mirror index, then delete chunks that this run's captures replaced and nothing
+/// references, under the mirror index lock.
+fn save_mirror_and_release(out_dir: &Path, m_idx: &mut MirrorIndex, quiet: bool) -> anyhow::Result<()> {
+    let st = save_mirror_index_and_release(out_dir, m_idx)?;
+    if st.chunks_deleted > 0 && !quiet {
+        eprintln!(
+            "mirror: released {} replaced chunks ({} bytes)",
+            st.chunks_deleted, st.bytes_deleted
+        );
+    }
+    if st.snapshots_recaptured > 0 && !quiet {
+        eprintln!(
+            "mirror: captured {} snapshots again after another process released a chunk they reused",
+            st.snapshots_recaptured
+        );
+    }
+    if st.chunks_kept_for_retry > 0 {
+        eprintln!(
+            "warning: mirror: could not delete {} replaced chunks; `agent-graph mirror prune` removes them",
+            st.chunks_kept_for_retry
+        );
+    }
+    if st.snapshots_dropped > 0 {
+        eprintln!(
+            "warning: mirror: {} snapshots lost a chunk to another process and could not be captured again; they stay as before",
+            st.snapshots_dropped
+        );
+    }
+    Ok(())
+}
+
 fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -1436,7 +1467,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         if let Some(ref mut m_idx) = mirror_idx
             && backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet)
         {
-            save_mirror_index(&out_dir, m_idx)?;
+            save_mirror_and_release(&out_dir, m_idx, args.quiet)?;
         }
         if db_path.is_file() {
             let mut store_meta = BTreeMap::new();
@@ -1721,8 +1752,8 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         files: next_files,
     };
     write_manifest(&manifest_path, &next_manifest)?;
-    if let Some(ref m_idx) = mirror_idx {
-        save_mirror_index(&out_dir, m_idx)?;
+    if let Some(ref mut m_idx) = mirror_idx {
+        save_mirror_and_release(&out_dir, m_idx, args.quiet)?;
     }
 
     let elapsed = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
