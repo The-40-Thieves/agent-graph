@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{BufReader, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 use walkdir::WalkDir;
 
 pub const MIRROR_VERSION: u32 = 1;
@@ -72,6 +73,63 @@ pub fn chunk_path(out_dir: &Path, hash: &str) -> anyhow::Result<PathBuf> {
     Ok(chunks_dir(out_dir)
         .join(&hash[..2])
         .join(format!("{hash}.zst")))
+}
+
+/// How long a mirror index operation waits for another process to finish its own.
+const INDEX_LOCK_WAIT: StdDuration = StdDuration::from_secs(120);
+/// A lock file older than this belongs to a process that died holding it.
+const INDEX_LOCK_STALE: StdDuration = StdDuration::from_secs(600);
+
+/// Lock file that serializes read-modify-write of `mirror/index.json` and chunk deletion
+/// across processes, such as a scheduled refresh and a `mirror verify`.
+pub fn mirror_lock_path(out_dir: &Path) -> PathBuf {
+    mirror_dir(out_dir).join("index.lock")
+}
+
+/// Held while a process reads, changes and saves the mirror index or deletes chunks.
+/// Not reentrant: a holder must not call another function that takes it.
+struct MirrorIndexLock(PathBuf);
+
+impl Drop for MirrorIndexLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn lock_mirror_index(out_dir: &Path) -> anyhow::Result<MirrorIndexLock> {
+    let lock_path = mirror_lock_path(out_dir);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let deadline = Instant::now() + INDEX_LOCK_WAIT;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut lf) => {
+                let _ = writeln!(lf, "pid={}", std::process::id());
+                return Ok(MirrorIndexLock(lock_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().unwrap_or_default() > INDEX_LOCK_STALE
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for the mirror index lock at {}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(StdDuration::from_millis(20));
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("acquiring lock {}", lock_path.display()));
+            }
+        }
+    }
 }
 
 fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -133,10 +191,10 @@ pub struct MirrorIndex {
     pub version: u32,
     #[serde(default)]
     pub snapshots: BTreeMap<String, SnapshotEntry>,
-    /// Chunks of snapshots this process replaced since the index was loaded. Never saved:
-    /// [`release_replaced_chunks`] deletes the ones nothing references once the index is.
+    /// What this process captured since it loaded the index. Never saved:
+    /// [`save_mirror_index_and_release`] merges it into the index on disk.
     #[serde(skip)]
-    pub replaced_chunks: BTreeSet<String>,
+    pub pending: PendingCaptures,
 }
 
 impl Default for MirrorIndex {
@@ -144,56 +202,161 @@ impl Default for MirrorIndex {
         Self {
             version: MIRROR_VERSION,
             snapshots: BTreeMap::new(),
-            replaced_chunks: BTreeSet::new(),
+            pending: PendingCaptures::default(),
         }
     }
 }
 
-/// What [`release_replaced_chunks`] deleted.
+/// Snapshots a process captured, and chunks their replaced versions held, kept in memory
+/// until [`save_mirror_index_and_release`] merges them into the index on disk.
+#[derive(Debug, Clone, Default)]
+pub struct PendingCaptures {
+    /// Captured source keys, with the chunk size each was captured at.
+    captured: BTreeMap<String, usize>,
+    /// Chunks to delete once nothing references them. A chunk whose deletion fails stays here.
+    replaced_chunks: BTreeSet<String>,
+}
+
+impl PendingCaptures {
+    /// Number of snapshots captured and not yet merged into the index on disk.
+    #[must_use]
+    pub fn captured_len(&self) -> usize {
+        self.captured.len()
+    }
+
+    /// Number of chunks waiting to be deleted.
+    #[must_use]
+    pub fn replaced_len(&self) -> usize {
+        self.replaced_chunks.len()
+    }
+}
+
+/// What [`save_mirror_index_and_release`] or [`release_replaced_chunks`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReleaseStats {
     pub chunks_deleted: usize,
     pub bytes_deleted: u64,
+    /// Chunks that could not be deleted. They stay pending, and `mirror prune` finds them too.
+    pub chunks_kept_for_retry: usize,
+    /// Snapshots captured again because another process deleted a chunk they reused.
+    pub snapshots_recaptured: usize,
+    /// Snapshots dropped from this save because a deleted chunk could not be captured again.
+    pub snapshots_dropped: usize,
+}
+
+fn snapshot_chunks_present(out_dir: &Path, snap: &SnapshotEntry) -> bool {
+    snapshot_chunk_hashes(snap).all(|h| chunk_path(out_dir, h).is_ok_and(|p| p.is_file()))
+}
+
+/// Save this process's captures into the index on disk, then delete the chunks their replaced
+/// snapshots held that nothing references, all under the mirror index lock.
+///
+/// The save merges instead of overwriting: it starts from the index on disk, so snapshots
+/// another process captured or removed since this one loaded the index stay as that process
+/// left them, and only the keys this process captured take its entries. Each of those is
+/// checked for its chunks first: another process may have deleted a chunk this capture
+/// reused without writing, and such a snapshot is captured again from its source. Chunk
+/// deletion is best effort: a failure keeps the chunk pending and never fails the save.
+pub fn save_mirror_index_and_release(
+    out_dir: &Path,
+    index: &mut MirrorIndex,
+) -> anyhow::Result<ReleaseStats> {
+    let _lock = lock_mirror_index(out_dir)?;
+    let mut stats = ReleaseStats::default();
+    let mut merged = load_mirror_index(out_dir)?;
+    let mut replaced = std::mem::take(&mut index.pending.replaced_chunks);
+    for (key, chunk_size) in std::mem::take(&mut index.pending.captured) {
+        let Some(mut entry) = index.snapshots.get(&key).cloned() else {
+            continue;
+        };
+        if !snapshot_chunks_present(out_dir, &entry) {
+            let mut scratch = MirrorIndex::default();
+            match capture_file_into_index_with_chunk_size(
+                &mut scratch,
+                out_dir,
+                &entry.agent,
+                Path::new(&entry.source_path),
+                &entry.sessions,
+                chunk_size,
+            ) {
+                Ok((fresh, _)) => {
+                    // Chunks of the first capture that the new one does not reuse are garbage.
+                    replaced.extend(snapshot_chunk_hashes(&entry).map(str::to_string));
+                    entry = fresh;
+                    stats.snapshots_recaptured += 1;
+                }
+                Err(_) => {
+                    // The index on disk keeps whatever it had for this key.
+                    replaced.extend(snapshot_chunk_hashes(&entry).map(str::to_string));
+                    stats.snapshots_dropped += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(old) = merged.snapshots.insert(key, entry) {
+            replaced.extend(snapshot_chunk_hashes(&old).map(str::to_string));
+        }
+    }
+    save_mirror_index(out_dir, &merged)?;
+    index.version = merged.version;
+    index.snapshots = merged.snapshots;
+    index.pending.replaced_chunks = replaced;
+    delete_unreferenced(out_dir, index, &HashSet::new(), &mut stats);
+    Ok(stats)
 }
 
 /// Delete the chunks that replaced snapshots held and that no snapshot references now.
 ///
-/// Call it only after [`save_mirror_index`]: until the new index is on disk, the old one may
-/// still point at these chunks. It also keeps any chunk referenced by the index on disk, in
-/// case another process saved a newer index in the meantime.
-pub fn release_replaced_chunks(
-    out_dir: &Path,
-    index: &mut MirrorIndex,
-) -> anyhow::Result<ReleaseStats> {
+/// It keeps any chunk referenced by `index` or by the index on disk. Prefer
+/// [`save_mirror_index_and_release`], which also saves and merges under the same lock.
+pub fn release_replaced_chunks(out_dir: &Path, index: &mut MirrorIndex) -> anyhow::Result<ReleaseStats> {
     let mut stats = ReleaseStats::default();
-    if index.replaced_chunks.is_empty() {
+    if index.pending.replaced_chunks.is_empty() {
         return Ok(stats);
     }
-    let mut referenced: HashSet<String> = index
+    let _lock = lock_mirror_index(out_dir)?;
+    let on_disk: HashSet<String> = load_mirror_index(out_dir)?
         .snapshots
         .values()
         .flat_map(|s| snapshot_chunk_hashes(s).map(str::to_string))
         .collect();
-    let on_disk = load_mirror_index(out_dir)?;
-    referenced.extend(
-        on_disk
-            .snapshots
-            .values()
-            .flat_map(|s| snapshot_chunk_hashes(s).map(str::to_string)),
-    );
-    for hash in std::mem::take(&mut index.replaced_chunks) {
-        if referenced.contains(&hash) {
+    delete_unreferenced(out_dir, index, &on_disk, &mut stats);
+    Ok(stats)
+}
+
+/// Delete pending chunks that neither `index` nor `also_referenced` names. Call it holding the
+/// mirror index lock. A chunk that cannot be deleted stays pending.
+fn delete_unreferenced(
+    out_dir: &Path,
+    index: &mut MirrorIndex,
+    also_referenced: &HashSet<String>,
+    stats: &mut ReleaseStats,
+) {
+    let referenced: HashSet<&str> = index
+        .snapshots
+        .values()
+        .flat_map(snapshot_chunk_hashes)
+        .collect();
+    let mut retry = BTreeSet::new();
+    for hash in std::mem::take(&mut index.pending.replaced_chunks) {
+        if referenced.contains(hash.as_str()) || also_referenced.contains(&hash) {
             continue;
         }
-        let path = chunk_path(out_dir, &hash)?;
-        if let Ok(meta) = std::fs::metadata(&path)
-            && std::fs::remove_file(&path).is_ok()
-        {
+        let Ok(path) = chunk_path(out_dir, &hash) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if std::fs::remove_file(&path).is_ok() {
             stats.chunks_deleted += 1;
             stats.bytes_deleted += meta.len();
+        } else {
+            stats.chunks_kept_for_retry += 1;
+            retry.insert(hash);
         }
     }
-    Ok(stats)
+    index.pending.replaced_chunks = retry;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -465,9 +628,10 @@ pub(crate) fn capture_file_into_index_with_chunk_size(
         sessions: sessions.to_vec(),
         sidecars,
     };
+    index.pending.captured.insert(key.clone(), chunk_size);
     if let Some(old) = index.snapshots.insert(key, entry.clone()) {
         let kept: HashSet<&str> = snapshot_chunk_hashes(&entry).collect();
-        index.replaced_chunks.extend(
+        index.pending.replaced_chunks.extend(
             snapshot_chunk_hashes(&old)
                 .filter(|h| !kept.contains(h))
                 .map(str::to_string),
@@ -485,8 +649,7 @@ pub fn capture_file(
 ) -> anyhow::Result<(SnapshotEntry, CaptureStats)> {
     let mut index = load_mirror_index(out_dir)?;
     let res = capture_file_into_index(&mut index, out_dir, agent, path, sessions)?;
-    save_mirror_index(out_dir, &index)?;
-    release_replaced_chunks(out_dir, &mut index)?;
+    save_mirror_index_and_release(out_dir, &mut index)?;
     Ok(res)
 }
 
@@ -569,19 +732,49 @@ pub fn materialize_snapshot(
 }
 
 /// Verify all snapshots recorded in `<out_dir>/mirror/index.json` and stamp `verified_at`.
+///
+/// Reading every chunk can take minutes, so it runs without the mirror index lock. The result
+/// is then applied under the lock to the index as it is on disk at that moment: a snapshot
+/// that another process replaced meanwhile keeps its new entry, gets no `verified_at`, and
+/// does not count as verified or failed, since the chunks checked may have been released.
 pub fn verify_all(out_dir: &Path) -> anyhow::Result<VerifyReport> {
+    let checked = load_mirror_index(out_dir)?;
+    let now = utc_now_rfc3339();
+    let outcomes: Vec<(String, SnapshotEntry, Result<(), String>)> = checked
+        .snapshots
+        .into_iter()
+        .map(|(key, entry)| {
+            let outcome = verify_snapshot(out_dir, &entry).map_err(|e| e.to_string());
+            (key, entry, outcome)
+        })
+        .collect();
+    commit_verify_outcomes(out_dir, outcomes, &now)
+}
+
+/// Apply `verify_all` outcomes to the index on disk under the mirror index lock.
+fn commit_verify_outcomes(
+    out_dir: &Path,
+    outcomes: Vec<(String, SnapshotEntry, Result<(), String>)>,
+    now: &str,
+) -> anyhow::Result<VerifyReport> {
+    let _lock = lock_mirror_index(out_dir)?;
     let mut index = load_mirror_index(out_dir)?;
     let mut report = VerifyReport::default();
-    let now = utc_now_rfc3339();
-    for (key, entry) in &mut index.snapshots {
-        match verify_snapshot(out_dir, entry) {
+    for (key, entry, outcome) in outcomes {
+        let Some(current) = index.snapshots.get_mut(&key) else {
+            continue;
+        };
+        if current.file_sha256 != entry.file_sha256
+            || !snapshot_chunk_hashes(current).eq(snapshot_chunk_hashes(&entry))
+        {
+            continue;
+        }
+        match outcome {
             Ok(()) => {
-                entry.verified_at = Some(now.clone());
+                current.verified_at = Some(now.to_string());
                 report.verified += 1;
             }
-            Err(err) => {
-                report.failed.push((key.clone(), err.to_string()));
-            }
+            Err(err) => report.failed.push((key, err)),
         }
     }
     save_mirror_index(out_dir, &index)?;
@@ -853,6 +1046,8 @@ pub fn plan_forget(
     apply: bool,
     plan_out: Option<&Path>,
 ) -> anyhow::Result<(PrunePlan, PathBuf)> {
+    // Applying changes the index and deletes chunks: hold the lock from the read on.
+    let _lock = if apply { Some(lock_mirror_index(out_dir)?) } else { None };
     let matcher = Glob::new(glob_pattern)
         .with_context(|| format!("invalid glob pattern '{glob_pattern}'"))?
         .compile_matcher();
@@ -974,6 +1169,9 @@ pub fn plan_mirror_prune_bytes(
     apply: bool,
     plan_out: Option<&Path>,
 ) -> anyhow::Result<(PrunePlan, PathBuf)> {
+    // Applying changes the index and deletes chunks: hold the lock from the read on, so a
+    // chunk a refresh writes before saving its index cannot look orphaned here.
+    let _lock = if apply { Some(lock_mirror_index(out_dir)?) } else { None };
     let mut index = load_mirror_index(out_dir)?;
     let disk_chunks = collect_disk_chunks(out_dir);
     let cutoff = older_than_days
@@ -1181,7 +1379,7 @@ mod tests {
         assert_eq!(read_snapshot_bytes(&out, &snap2).unwrap(), second_block);
 
         // The replaced tail chunk goes only once the index is saved, and the shared head stays.
-        assert_eq!(index.replaced_chunks.len(), 1);
+        assert_eq!(index.pending.replaced_len(), 1);
         let old_tail = chunk_path(&out, &snap1.chunks[1]).unwrap();
         assert!(old_tail.is_file());
         save_mirror_index(&out, &index).unwrap();
@@ -1189,7 +1387,7 @@ mod tests {
         assert_eq!(released.chunks_deleted, 1);
         assert!(released.bytes_deleted > 0);
         assert!(!old_tail.exists());
-        assert!(index.replaced_chunks.is_empty());
+        assert_eq!(index.pending.replaced_len(), 0);
         assert_eq!(verify_all(&out).unwrap().failed.len(), 0);
         assert_eq!(read_snapshot_bytes(&out, &snap2).unwrap(), second_block);
     }
@@ -1221,11 +1419,186 @@ mod tests {
 
         // A chunk the saved index still names survives, even if this process dropped it.
         let mut stale = load_mirror_index(&out).unwrap();
-        stale.replaced_chunks.insert(snap_a.chunks[0].clone());
+        stale.pending.replaced_chunks.insert(snap_a.chunks[0].clone());
         stale.snapshots.clear();
         let released = release_replaced_chunks(&out, &mut stale).unwrap();
         assert_eq!(released.chunks_deleted, 0);
         assert!(chunk_path(&out, &snap_a.chunks[0]).unwrap().is_file());
+    }
+
+    #[test]
+    fn save_merges_instead_of_restoring_a_snapshot_another_process_replaced() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let x = tmp.path().join("x.jsonl");
+        let y = tmp.path().join("y.jsonl");
+        let chunk_sz = 4096;
+        std::fs::write(&x, vec![b'A'; chunk_sz + 10]).unwrap();
+        let mut seed = MirrorIndex::default();
+        capture_file_into_index_with_chunk_size(&mut seed, &out, "codex", &x, &[], chunk_sz).unwrap();
+        save_mirror_index_and_release(&out, &mut seed).unwrap();
+
+        // Two processes load the same index.
+        let mut a = load_mirror_index(&out).unwrap();
+        let mut b = load_mirror_index(&out).unwrap();
+        // A captures a new `x` and releases the old tail chunk.
+        std::fs::write(&x, vec![b'B'; chunk_sz + 10]).unwrap();
+        let (new_x, _) =
+            capture_file_into_index_with_chunk_size(&mut a, &out, "codex", &x, &[], chunk_sz).unwrap();
+        assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 2);
+        // B, still holding the old `x`, captures `y` and saves.
+        std::fs::write(&y, b"y").unwrap();
+        capture_file_into_index_with_chunk_size(&mut b, &out, "codex", &y, &[], chunk_sz).unwrap();
+        save_mirror_index_and_release(&out, &mut b).unwrap();
+
+        let saved = load_mirror_index(&out).unwrap();
+        assert_eq!(saved.snapshots.len(), 2);
+        assert_eq!(saved.snapshots[&manifest_key(&x)].chunks, new_x.chunks);
+        let report = verify_all(&out).unwrap();
+        assert_eq!((report.verified, report.failed.len()), (2, 0));
+    }
+
+    #[test]
+    fn save_recaptures_a_snapshot_whose_reused_chunk_another_process_released() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let x = tmp.path().join("x.jsonl");
+        let y = tmp.path().join("y.jsonl");
+        let chunk_sz = 4096;
+        std::fs::write(&x, b"same bytes").unwrap();
+        let mut seed = MirrorIndex::default();
+        let (old_x, _) =
+            capture_file_into_index_with_chunk_size(&mut seed, &out, "codex", &x, &[], chunk_sz).unwrap();
+        save_mirror_index_and_release(&out, &mut seed).unwrap();
+
+        let mut a = load_mirror_index(&out).unwrap();
+        let mut b = load_mirror_index(&out).unwrap();
+        // B captures `y`, whose bytes equal the old `x`: it reuses that chunk without writing.
+        std::fs::write(&y, b"same bytes").unwrap();
+        let (y_snap, st) =
+            capture_file_into_index_with_chunk_size(&mut b, &out, "codex", &y, &[], chunk_sz).unwrap();
+        assert_eq!((st.chunks_reused, y_snap.chunks.clone()), (1, old_x.chunks.clone()));
+        // A replaces `x` and, as nothing saved references the old chunk, deletes it.
+        std::fs::write(&x, b"new bytes").unwrap();
+        capture_file_into_index_with_chunk_size(&mut a, &out, "codex", &x, &[], chunk_sz).unwrap();
+        assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 1);
+        assert!(!chunk_path(&out, &old_x.chunks[0]).unwrap().exists());
+
+        let st = save_mirror_index_and_release(&out, &mut b).unwrap();
+        assert_eq!(st.snapshots_recaptured, 1);
+        let report = verify_all(&out).unwrap();
+        assert_eq!((report.verified, report.failed.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_deleted_stays_pending_for_the_next_release() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let src = tmp.path().join("s.jsonl");
+        let chunk_sz = 4096;
+        std::fs::write(&src, b"first").unwrap();
+        let mut index = MirrorIndex::default();
+        let (old, _) =
+            capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
+        save_mirror_index_and_release(&out, &mut index).unwrap();
+        std::fs::write(&src, b"second").unwrap();
+        capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
+
+        let old_path = chunk_path(&out, &old.chunks[0]).unwrap();
+        // Windows: an open handle that does not share delete access blocks removal.
+        // Unix: a read-only directory does (unless the tests run as root).
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&old_path).unwrap()
+        };
+        #[cfg(not(windows))]
+        let guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = old_path.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+        let st = save_mirror_index_and_release(&out, &mut index).unwrap();
+        #[cfg(windows)]
+        drop(guard);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if st.chunks_deleted == 1 {
+            // Running as root, which ignores the read-only directory: nothing left to retry.
+            return;
+        }
+        assert_eq!((st.chunks_deleted, st.chunks_kept_for_retry), (0, 1));
+        assert_eq!(index.pending.replaced_len(), 1);
+        assert!(old_path.is_file());
+
+        let st = save_mirror_index_and_release(&out, &mut index).unwrap();
+        assert_eq!(st.chunks_deleted, 1);
+        assert_eq!(index.pending.replaced_len(), 0);
+        assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn verify_commit_skips_a_snapshot_replaced_while_it_ran() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let src = tmp.path().join("s.jsonl");
+        let chunk_sz = 4096;
+        std::fs::write(&src, vec![b'A'; chunk_sz + 10]).unwrap();
+        let mut index = MirrorIndex::default();
+        let (old, _) =
+            capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
+        save_mirror_index(&out, &index).unwrap();
+        let checked = load_mirror_index(&out).unwrap();
+        let outcomes: Vec<_> = checked
+            .snapshots
+            .into_iter()
+            .map(|(k, e)| {
+                let r = verify_snapshot(&out, &e).map_err(|e| e.to_string());
+                (k, e, r)
+            })
+            .collect();
+
+        // A refresh replaces the snapshot and releases its old tail before verify commits.
+        std::fs::write(&src, vec![b'B'; chunk_sz + 20]).unwrap();
+        let (new, _) =
+            capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
+        save_mirror_index_and_release(&out, &mut index).unwrap();
+        assert!(!chunk_path(&out, &old.chunks[1]).unwrap().exists());
+
+        let report = commit_verify_outcomes(&out, outcomes, "2026-12-19T00:00:00+00:00").unwrap();
+        assert_eq!(report.verified, 0);
+        assert!(report.failed.is_empty());
+        let saved = load_mirror_index(&out).unwrap();
+        let entry = saved.snapshots.values().next().unwrap();
+        assert_eq!(entry.chunks, new.chunks);
+        assert!(entry.verified_at.is_none());
+        assert_eq!(verify_all(&out).unwrap().verified, 1);
+    }
+
+    #[test]
+    fn mirror_index_lock_excludes_a_second_holder() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let held = lock_mirror_index(&out).unwrap();
+        assert!(mirror_lock_path(&out).is_file());
+        let out2 = out.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            let mut index = MirrorIndex::default();
+            save_mirror_index_and_release(&out2, &mut index).unwrap();
+            Instant::now()
+        });
+        std::thread::sleep(StdDuration::from_millis(300));
+        let released_at = Instant::now();
+        drop(held);
+        let finished = waiter.join().unwrap();
+        assert!(finished >= released_at, "saved while the lock was held");
+        assert!(started.elapsed() >= StdDuration::from_millis(300));
+        assert!(!mirror_lock_path(&out).exists());
     }
 
     #[test]
