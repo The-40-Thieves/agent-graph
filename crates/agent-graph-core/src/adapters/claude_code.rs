@@ -89,13 +89,15 @@ fn extract_usage(message: Option<&Map<String, Value>>) -> Option<TokenUsage> {
     }
 }
 
-/// The `sessionId` the first records of a transcript carry, if any.
+/// The first `sessionId` a transcript's records carry, if any.
+///
+/// Records without one (summaries, snapshots) can come first, so the scan reads on until
+/// a record names its session rather than stopping after a fixed number of lines.
 fn recorded_session_id(path: &Path) -> Option<String> {
     use std::io::BufRead;
     let file = std::fs::File::open(path).ok()?;
     std::io::BufReader::new(file)
         .lines()
-        .take(64)
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
         .find_map(|rec| value_to_opt_str(rec.get("sessionId")))
@@ -547,6 +549,35 @@ mod tests {
         let top = tmp.path().join("projects").join("-tmp-demo").join("A.jsonl");
         write_lines(&top, Some("A"));
         assert_eq!(parse_claude_code(&top, TextMode::None).unwrap().sessions[0].session_id, "A");
+    }
+
+    #[test]
+    fn a_subagent_whose_session_id_comes_late_keeps_its_bare_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp
+            .path()
+            .join("projects")
+            .join("-tmp-demo")
+            .join("A")
+            .join("subagents")
+            .join("agent-a3.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        for i in 0..80 {
+            let rec = serde_json::json!({ "type": "summary", "summary": format!("note {i}") });
+            body.push_str(&format!("{rec}\n"));
+        }
+        let rec = serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "A",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "message": { "role": "user", "content": "run the check" }
+        });
+        body.push_str(&format!("{rec}\n"));
+        std::fs::write(&path, body).unwrap();
+        let e = parse_claude_code(&path, TextMode::None).unwrap();
+        assert_eq!(e.sessions[0].session_id, "agent-a3");
     }
 
 }
