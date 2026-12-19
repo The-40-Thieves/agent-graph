@@ -41,7 +41,7 @@ use agent_graph_core::mcp_service::{
 use agent_graph_core::mirror::{
     MirrorIndex, capture_file_into_index, compute_storage_footprint, list_quarantine,
     load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
-    save_mirror_index, verify_all,
+    release_replaced_chunks, save_mirror_index, verify_all,
 };
 use agent_graph_core::ops::{
     CheckSeverity, OpsConfig, apply_repair_plan, compute_health, exclude_agent, include_agent,
@@ -1251,6 +1251,20 @@ fn backfill_unchanged_mirror(
     dirty
 }
 
+/// Delete chunks that this run's captures replaced and nothing references, after the index
+/// is saved. A failure only leaves orphans behind for `mirror prune`, so it warns instead of
+/// failing the extract.
+fn release_mirror_chunks(out_dir: &Path, m_idx: &mut MirrorIndex, quiet: bool) {
+    match release_replaced_chunks(out_dir, m_idx) {
+        Ok(st) if st.chunks_deleted > 0 && !quiet => eprintln!(
+            "mirror: released {} replaced chunks ({} bytes)",
+            st.chunks_deleted, st.bytes_deleted
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: mirror: could not release replaced chunks: {e:#}"),
+    }
+}
+
 fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
@@ -1437,6 +1451,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             && backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet)
         {
             save_mirror_index(&out_dir, m_idx)?;
+            release_mirror_chunks(&out_dir, m_idx, args.quiet);
         }
         if db_path.is_file() {
             let mut store_meta = BTreeMap::new();
@@ -1721,8 +1736,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         files: next_files,
     };
     write_manifest(&manifest_path, &next_manifest)?;
-    if let Some(ref m_idx) = mirror_idx {
+    if let Some(ref mut m_idx) = mirror_idx {
         save_mirror_index(&out_dir, m_idx)?;
+        release_mirror_chunks(&out_dir, m_idx, args.quiet);
     }
 
     let elapsed = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;

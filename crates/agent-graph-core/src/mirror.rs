@@ -133,6 +133,10 @@ pub struct MirrorIndex {
     pub version: u32,
     #[serde(default)]
     pub snapshots: BTreeMap<String, SnapshotEntry>,
+    /// Chunks of snapshots this process replaced since the index was loaded. Never saved:
+    /// [`release_replaced_chunks`] deletes the ones nothing references once the index is.
+    #[serde(skip)]
+    pub replaced_chunks: BTreeSet<String>,
 }
 
 impl Default for MirrorIndex {
@@ -140,8 +144,56 @@ impl Default for MirrorIndex {
         Self {
             version: MIRROR_VERSION,
             snapshots: BTreeMap::new(),
+            replaced_chunks: BTreeSet::new(),
         }
     }
+}
+
+/// What [`release_replaced_chunks`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleaseStats {
+    pub chunks_deleted: usize,
+    pub bytes_deleted: u64,
+}
+
+/// Delete the chunks that replaced snapshots held and that no snapshot references now.
+///
+/// Call it only after [`save_mirror_index`]: until the new index is on disk, the old one may
+/// still point at these chunks. It also keeps any chunk referenced by the index on disk, in
+/// case another process saved a newer index in the meantime.
+pub fn release_replaced_chunks(
+    out_dir: &Path,
+    index: &mut MirrorIndex,
+) -> anyhow::Result<ReleaseStats> {
+    let mut stats = ReleaseStats::default();
+    if index.replaced_chunks.is_empty() {
+        return Ok(stats);
+    }
+    let mut referenced: HashSet<String> = index
+        .snapshots
+        .values()
+        .flat_map(|s| snapshot_chunk_hashes(s).map(str::to_string))
+        .collect();
+    let on_disk = load_mirror_index(out_dir)?;
+    referenced.extend(
+        on_disk
+            .snapshots
+            .values()
+            .flat_map(|s| snapshot_chunk_hashes(s).map(str::to_string)),
+    );
+    for hash in std::mem::take(&mut index.replaced_chunks) {
+        if referenced.contains(&hash) {
+            continue;
+        }
+        let path = chunk_path(out_dir, &hash)?;
+        if let Ok(meta) = std::fs::metadata(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            stats.chunks_deleted += 1;
+            stats.bytes_deleted += meta.len();
+        }
+    }
+    Ok(stats)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -413,7 +465,14 @@ pub(crate) fn capture_file_into_index_with_chunk_size(
         sessions: sessions.to_vec(),
         sidecars,
     };
-    index.snapshots.insert(key, entry.clone());
+    if let Some(old) = index.snapshots.insert(key, entry.clone()) {
+        let kept: HashSet<&str> = snapshot_chunk_hashes(&entry).collect();
+        index.replaced_chunks.extend(
+            snapshot_chunk_hashes(&old)
+                .filter(|h| !kept.contains(h))
+                .map(str::to_string),
+        );
+    }
     Ok((entry, stats))
 }
 
@@ -427,6 +486,7 @@ pub fn capture_file(
     let mut index = load_mirror_index(out_dir)?;
     let res = capture_file_into_index(&mut index, out_dir, agent, path, sessions)?;
     save_mirror_index(out_dir, &index)?;
+    release_replaced_chunks(out_dir, &mut index)?;
     Ok(res)
 }
 
@@ -1119,6 +1179,145 @@ mod tests {
         assert_eq!(st2.chunks_reused, 1);
         assert_eq!(st2.chunks_written, 1);
         assert_eq!(read_snapshot_bytes(&out, &snap2).unwrap(), second_block);
+
+        // The replaced tail chunk goes only once the index is saved, and the shared head stays.
+        assert_eq!(index.replaced_chunks.len(), 1);
+        let old_tail = chunk_path(&out, &snap1.chunks[1]).unwrap();
+        assert!(old_tail.is_file());
+        save_mirror_index(&out, &index).unwrap();
+        let released = release_replaced_chunks(&out, &mut index).unwrap();
+        assert_eq!(released.chunks_deleted, 1);
+        assert!(released.bytes_deleted > 0);
+        assert!(!old_tail.exists());
+        assert!(index.replaced_chunks.is_empty());
+        assert_eq!(verify_all(&out).unwrap().failed.len(), 0);
+        assert_eq!(read_snapshot_bytes(&out, &snap2).unwrap(), second_block);
+    }
+
+    #[test]
+    fn release_keeps_chunks_another_snapshot_or_the_saved_index_uses() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let a = tmp.path().join("a.jsonl");
+        let b = tmp.path().join("b.jsonl");
+        let chunk_sz = 4096;
+        std::fs::write(&a, vec![b'X'; chunk_sz]).unwrap();
+        std::fs::write(&b, vec![b'X'; chunk_sz]).unwrap();
+
+        let mut index = MirrorIndex::default();
+        let (snap_a, _) =
+            capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &a, &[], chunk_sz)
+                .unwrap();
+        capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &b, &[], chunk_sz)
+            .unwrap();
+        // `a` changes; its old chunk is still `b`'s only chunk.
+        std::fs::write(&a, vec![b'Y'; chunk_sz]).unwrap();
+        capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &a, &[], chunk_sz)
+            .unwrap();
+        save_mirror_index(&out, &index).unwrap();
+        let released = release_replaced_chunks(&out, &mut index).unwrap();
+        assert_eq!(released.chunks_deleted, 0);
+        assert!(chunk_path(&out, &snap_a.chunks[0]).unwrap().is_file());
+
+        // A chunk the saved index still names survives, even if this process dropped it.
+        let mut stale = load_mirror_index(&out).unwrap();
+        stale.replaced_chunks.insert(snap_a.chunks[0].clone());
+        stale.snapshots.clear();
+        let released = release_replaced_chunks(&out, &mut stale).unwrap();
+        assert_eq!(released.chunks_deleted, 0);
+        assert!(chunk_path(&out, &snap_a.chunks[0]).unwrap().is_file());
+    }
+
+    #[test]
+    fn sqlite_snapshots_share_chunks_after_a_small_change() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let db = tmp.path().join("state.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);
+                 CREATE TABLE u(id INTEGER PRIMARY KEY, body TEXT);",
+            )
+            .unwrap();
+            // Two tables growing side by side, as a harness's threads and items tables do, so
+            // their pages interleave in the file.
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..4000 {
+                let body = format!("row {i} {}", "p".repeat(200));
+                tx.execute("INSERT INTO t(body) VALUES (?1)", [&body])
+                    .unwrap();
+                tx.execute("INSERT INTO u(body) VALUES (?1)", [&body])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let chunk_sz = 16 * 1024;
+        let mut index = MirrorIndex::default();
+        let (snap1, _) = capture_file_into_index_with_chunk_size(
+            &mut index,
+            &out,
+            "opencode",
+            &db,
+            &[],
+            chunk_sz,
+        )
+        .unwrap();
+
+        // A few more rows in the first table. VACUUM INTO packs `t` before `u`, so its new page
+        // shifted every page of `u` and rewrote nearly every chunk.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..40 {
+                tx.execute(
+                    "INSERT INTO t(body) VALUES (?1)",
+                    [format!("late {i} {}", "q".repeat(200))],
+                )
+                .unwrap();
+            }
+            tx.execute("INSERT INTO u(body) VALUES ('new')", [])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let (snap2, st2) = capture_file_into_index_with_chunk_size(
+            &mut index,
+            &out,
+            "opencode",
+            &db,
+            &[],
+            chunk_sz,
+        )
+        .unwrap();
+        assert!(
+            snap1.chunks.len() > 20,
+            "fixture too small: {} chunks",
+            snap1.chunks.len()
+        );
+        assert!(
+            st2.chunks_written * 4 < snap2.chunks.len(),
+            "wrote {} of {} chunks",
+            st2.chunks_written,
+            snap2.chunks.len()
+        );
+
+        // The snapshot is a self-contained database with the new row.
+        let restored = tmp.path().join("restored.sqlite");
+        std::fs::write(&restored, read_snapshot_bytes(&out, &snap2).unwrap()).unwrap();
+        let conn = rusqlite::Connection::open_with_flags(
+            &restored,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM u", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 4001);
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
     }
 
     #[test]
