@@ -30,7 +30,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 percent-encoding = "2"
 regex = "1"
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
-rusqlite = { version = "0.35", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

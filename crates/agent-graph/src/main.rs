@@ -922,7 +922,7 @@ struct HooksInstallCliArgs {
     no_claude: bool,
     #[arg(long)]
     no_scheduler: bool,
-    #[arg(long, default_value = "15")]
+    #[arg(long, default_value = "60")]
     interval_minutes: u32,
     #[arg(long)]
     nightly_verify: bool,
@@ -967,6 +967,8 @@ struct BlameCliArgs {
     /// Optional line or range (`42`, `10:40`, `10-40`, `10,40`).
     #[arg(long)]
     lines: Option<String>,
+    /// Trusted Ed25519 public key (base64); repeat for several. A note counts as verified only
+    /// when signed by one of these keys; with none, every signed note reports as untrusted.
     #[arg(long = "pubkey")]
     pubkeys: Vec<String>,
     #[arg(long)]
@@ -983,6 +985,8 @@ struct VerifyPrCliArgs {
     base: String,
     #[arg(long, default_value = "HEAD")]
     head: String,
+    /// Trusted Ed25519 public key (base64); repeat for several. A note counts as verified only
+    /// when signed by one of these keys; with none, every signed note reports as untrusted.
     #[arg(long = "pubkey")]
     pubkeys: Vec<String>,
     #[arg(long = "require-signed-path")]

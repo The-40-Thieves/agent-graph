@@ -330,7 +330,7 @@ difference does not matter.
 
 ```powershell
 .\refresh.ps1                        # one incremental pass, logged
-.\refresh.ps1 -Register              # every 15 minutes while signed in
+.\refresh.ps1 -Register              # every hour while signed in
 .\refresh.ps1 -Register -IntervalMinutes 5
 .\refresh.ps1 -Status                # state, last result, recent log lines
 .\refresh.ps1 -Unregister
@@ -347,7 +347,7 @@ Measured on this corpus:
 A watcher would be the wrong shape. Agents append in bursts at the end of a
 turn, not continuously — the measured change rate between builds was **one
 transcript**, the session doing the measuring — and nothing downstream needs
-sub-minute freshness. A 15-minute interval with a sub-second no-op pass gets the
+sub-minute freshness. An hourly interval with a sub-second no-op pass gets the
 same answer with no daemon to keep alive. The task runs as an interactive logon
 so it needs no stored password; it only runs while you are signed in, and
 nothing is lost in between because the next pass catches up.

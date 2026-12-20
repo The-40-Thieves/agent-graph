@@ -339,6 +339,28 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
     assert!(!untrusted_rep.passed);
     assert_eq!(untrusted_rep.untrusted_keys, 1);
 
+    // With no trusted keys, a validly signed note proves nothing: the note can carry any key.
+    let no_keys_rep = verify_pr_range(
+        &repo_dir,
+        &base_sha,
+        &feat_sha,
+        &VerifyPrOptions {
+            trusted_pubkeys_b64: Vec::new(),
+            require_signed_paths: vec!["src/billing/**".to_string()],
+            strict: false,
+        },
+    )
+    .unwrap();
+    assert!(!no_keys_rep.passed);
+    assert_eq!(no_keys_rep.verified_commits, 0);
+    assert_eq!(no_keys_rep.untrusted_keys, 1);
+    let no_keys_blame =
+        blame_file(&repo_dir, "src/billing/calc.rs", None, None, None, &[]).unwrap();
+    assert_eq!(
+        no_keys_blame.lines[1].signature_status,
+        NoteSignatureStatus::UntrustedKey
+    );
+
     // Tamper with note JSON -> verify-pr catches InvalidSignature
     let note_raw = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &feat_sha]);
     let mut payload: GitNotePayload = serde_json::from_str(&note_raw).unwrap();
