@@ -52,14 +52,36 @@ impl std::fmt::Debug for DbWriterLockGuard {
 /// Path of the writer lock file for `db_path`.
 #[must_use]
 pub fn writer_lock_path(db_path: &Path) -> PathBuf {
+    sibling_lock_path(db_path, ".writer-os.lock")
+}
+
+/// The lock file of releases before the OS lock: its existence was the lock, it was deleted
+/// on release, and one older than [`LEGACY_LOCK_STALE`] counted as abandoned. It has its own
+/// name so the two schemes never mistake each other's file.
+fn legacy_writer_lock_path(db_path: &Path) -> PathBuf {
+    sibling_lock_path(db_path, ".writer.lock")
+}
+
+/// How old a legacy lock file must be before releases before the OS lock broke it.
+const LEGACY_LOCK_STALE: Duration = Duration::from_secs(120);
+
+fn sibling_lock_path(db_path: &Path, suffix: &str) -> PathBuf {
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut name = std::ffi::OsString::from(".");
     name.push(db_path.file_name().unwrap_or_else(|| "agentgraph.duckdb".as_ref()));
-    name.push(".writer.lock");
+    name.push(suffix);
     parent.join(name)
+}
+
+/// Whether a writer from a release before the OS lock may still be running: its lock file
+/// exists and is younger than the age at which that release would have broken it.
+fn legacy_writer_active(db_path: &Path) -> bool {
+    std::fs::metadata(legacy_writer_lock_path(db_path))
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified.elapsed().unwrap_or_default() < LEGACY_LOCK_STALE)
 }
 
 impl DbWriterLockGuard {
@@ -106,6 +128,19 @@ impl DbWriterLockGuard {
                             .context(format!("locking {}", lock_path.display())));
                     }
                 }
+            }
+            // A process still running a release before the OS lock never takes it: wait for
+            // that release's own lock file, by its own rules, before writing.
+            while legacy_writer_active(db_path) {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "an older agent-graph process is writing {} (it holds {}); try again \
+                         when it has finished",
+                        db_path.display(),
+                        legacy_writer_lock_path(db_path).display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
             HELD_WRITER_LOCKS.with(|held| held.borrow_mut().insert(lock_path.clone(), (file, 1)));
         }
@@ -1160,10 +1195,21 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
     Ok(out)
 }
 
-/// Path of the write-ahead log DuckDB keeps beside `db_path`.
-#[must_use]
-pub fn db_wal_path(db_path: &Path) -> PathBuf {
-    wal_path(db_path)
+/// Copy `db_path` and its WAL to `backup_path` as a pair: committed changes may still be only
+/// in the WAL, and a WAL left beside the backup from an earlier copy must not stay with a
+/// database it does not belong to. Hold the writer lock so neither changes during the copy.
+pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<()> {
+    std::fs::copy(db_path, backup_path)
+        .with_context(|| format!("creating backup {}", backup_path.display()))?;
+    let wal = wal_path(db_path);
+    let backup_wal = wal_path(backup_path);
+    if wal.is_file() {
+        std::fs::copy(&wal, &backup_wal)
+            .with_context(|| format!("creating backup {}", backup_wal.display()))?;
+    } else {
+        remove_if_exists(&backup_wal)?;
+    }
+    Ok(())
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
@@ -2362,9 +2408,47 @@ mod tests {
     fn a_lock_file_left_by_a_crashed_writer_does_not_block() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("agentgraph.duckdb");
-        // What the age-based lock left behind; no process holds it.
-        std::fs::write(writer_lock_path(&db), "pid=4242\n").unwrap();
+        // What the age-based lock left behind when its writer crashed: no process holds it,
+        // and that release would have broken it at this age too.
+        let legacy = legacy_writer_lock_path(&db);
+        let file = std::fs::File::create(&legacy).unwrap();
+        file.set_modified(std::time::SystemTime::now() - LEGACY_LOCK_STALE * 2).unwrap();
+        drop(file);
         DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn a_writer_from_a_release_before_the_os_lock_is_waited_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        // An older release holds its lock by owning this file, and takes no OS lock.
+        std::fs::write(legacy_writer_lock_path(&db), "pid=4242\n").unwrap();
+        let err = DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap_err();
+        assert!(format!("{err:#}").contains("older agent-graph process"), "{err:#}");
+        assert!(!lock_held_elsewhere(&db), "a writer that gave up releases the OS lock");
+
+        // That release deletes its file when it finishes.
+        std::fs::remove_file(legacy_writer_lock_path(&db)).unwrap();
+        DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn backing_up_a_db_copies_its_wal_and_drops_a_stale_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let backup = tmp.path().join("backup.duckdb");
+        std::fs::write(&db, "db-1").unwrap();
+        std::fs::write(wal_path(&db), "wal-1").unwrap();
+        backup_db_with_wal(&db, &backup).unwrap();
+        assert_eq!(read(&backup), "db-1");
+        assert_eq!(read(&wal_path(&backup)), "wal-1");
+
+        // Checkpointed since: no WAL now, so the old backup's WAL must not stay beside it.
+        std::fs::write(&db, "db-2").unwrap();
+        std::fs::remove_file(wal_path(&db)).unwrap();
+        backup_db_with_wal(&db, &backup).unwrap();
+        assert_eq!(read(&backup), "db-2");
+        assert!(!wal_path(&backup).exists());
     }
 
     #[test]
