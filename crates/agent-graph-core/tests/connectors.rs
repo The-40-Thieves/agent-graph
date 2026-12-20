@@ -1032,3 +1032,56 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     let counts = load_full(&db, &emits, false).unwrap();
     assert_eq!(counts.sessions, 8);
 }
+
+#[test]
+fn test_codex_titles_follow_the_text_policy() {
+    // Codex stores the user's first message as the thread title (issue #41).
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("sqlite")).unwrap();
+    let prompt = "please refactor the parser ".repeat(200);
+    {
+        let con = Connection::open(root.join("state_5.sqlite")).unwrap();
+        con.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT, title TEXT, git_branch TEXT, model TEXT, cli_version TEXT, first_user_message TEXT, archived INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO threads VALUES ('t-long', '/nonexistent/rollout.jsonl', 1785800000, 1785800050, '/repo/state', ?1, 'dev', 'gpt-5', '0.8.0', ?1, 0)",
+            [prompt.as_str()],
+        )
+        .unwrap();
+    }
+    {
+        let con = Connection::open(root.join("sqlite").join("codex.db")).unwrap();
+        con.execute_batch(
+            "CREATE TABLE local_thread_catalog (thread_id TEXT PRIMARY KEY, display_title TEXT, cwd TEXT);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO local_thread_catalog VALUES ('t-cat', ?1, '/repo/cat')",
+            [prompt.as_str()],
+        )
+        .unwrap();
+    }
+    let titles = |mode: TextMode| -> Vec<(String, Option<String>)> {
+        let mut out: Vec<_> = iter_agent_files("codex", root)
+            .into_iter()
+            .flat_map(|p| parse_agent_file("codex", &p, mode).unwrap().sessions)
+            .map(|s| (s.session_id, s.title))
+            .collect();
+        out.sort();
+        out
+    };
+
+    let none = titles(TextMode::None);
+    assert_eq!(none.len(), 2, "{none:?}");
+    for (sid, title) in &none {
+        assert_eq!(title, &None, "{sid} keeps no message text under --text none");
+    }
+    for (sid, title) in titles(TextMode::TieredRedacted) {
+        let title = title.unwrap_or_else(|| panic!("{sid} has a title"));
+        assert_eq!(title.chars().count(), 300, "{sid}");
+        assert!(prompt.trim().starts_with(&title), "{sid}");
+    }
+}

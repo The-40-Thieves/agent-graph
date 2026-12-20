@@ -3,7 +3,7 @@
 
 use super::{
     AGENT_CODEX, ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text,
-    epoch_num_to_naive, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
+    clamp_chars, epoch_num_to_naive, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
     sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
 };
 use crate::model::{
@@ -17,6 +17,20 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+/// Longest stored thread title, in characters; the same cap as a Claude Code title.
+const TITLE_MAX_CHARS: usize = 300;
+
+/// A Codex thread title is the user's first message, so it is stored under the text policy:
+/// none under `--text none`, otherwise redacted as the policy says and cut to
+/// [`TITLE_MAX_CHARS`].
+fn policy_title(title: Option<&str>, text_mode: TextMode, emit: &mut Emit) -> Option<String> {
+    let title = title.map(str::trim).filter(|t| !t.is_empty())?;
+    let (stored, _) = apply_text_policy(Some(title), text_mode, "user", false, emit);
+    stored
+        .map(|s| clamp_chars(s.trim(), TITLE_MAX_CHARS))
+        .filter(|s| !s.is_empty())
+}
 
 fn looks_failed(text: Option<&str>) -> bool {
     looks_failed_text(text)
@@ -1082,12 +1096,13 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
             .as_deref()
             .map(|p| format!("codex-history:{p}"));
 
+        let title = policy_title(meta.title.as_deref(), text_mode, &mut sub_emit);
         sub_emit.sessions.push(SessionRow {
             session_id,
             thread_id: Some(tid),
             agent: AGENT_CODEX.to_string(),
             source_path: path.to_string_lossy().into_owned(),
-            title: meta.title,
+            title,
             started_at: first_ts,
             ended_at: last_ts,
             project: project.clone(),
@@ -1183,12 +1198,13 @@ fn parse_codex_state_db(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
             .as_deref()
             .is_some_and(|rp| Path::new(rp).is_file());
 
+        let title = policy_title(meta.title.as_deref(), text_mode, &mut out);
         out.sessions.push(SessionRow {
             session_id,
             thread_id: Some(tid),
             agent: AGENT_CODEX.to_string(),
             source_path: path.to_string_lossy().into_owned(),
-            title: meta.title.clone(),
+            title,
             started_at: meta.created_at,
             ended_at: meta.updated_at,
             project: project.clone(),
@@ -1291,6 +1307,7 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
         }
         let project = cwd.as_deref().and_then(|c| normalize_path(Some(c)));
         let project_key = project.as_deref().map(path_key);
+        let title = policy_title(title.as_deref(), text_mode, &mut out);
         out.sessions.push(SessionRow {
             session_id,
             thread_id: Some(tid),
