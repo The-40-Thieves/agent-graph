@@ -857,9 +857,10 @@ fn commit_verify_outcomes(
         }
     }
     // Stamping `verified_at` changes no chunks: rewrite the index in place and leave the
-    // backup (and the chunks it protects) as the last real save left them. An index read
-    // from the backup is reported on but never written back as `index.json`.
-    if index.origin != IndexOrigin::Backup {
+    // backup (and the chunks it protects) as the last real save left them. Only an index read
+    // from `index.json` is written back: one read from the backup is one save behind, and a
+    // missing index would come back empty, after which prune would see every chunk as orphaned.
+    if index.origin == IndexOrigin::Index {
         atomic_write_bytes(&mirror_index_path(out_dir), &serde_json::to_vec_pretty(&index)?)?;
     }
     Ok(report)
@@ -2053,6 +2054,23 @@ mod tests {
         assert!(!mirror_index_path(&out).exists(), "the stale backup is not saved as the index");
         verify_all(&out).unwrap();
         assert!(!mirror_index_path(&out).exists(), "verify does not reconcile it either");
+    }
+
+    #[test]
+    fn verify_does_not_recreate_a_lost_index() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let a = tmp.path().join("a.jsonl");
+        std::fs::write(&a, b"transcript a").unwrap();
+        capture_file(&out, "codex", &a, &["a".to_string()]).unwrap();
+        std::fs::remove_file(mirror_index_path(&out)).unwrap();
+        // The first save has no earlier index to keep, so there is no backup either.
+        assert!(!mirror_index_backup_path(&out).exists());
+
+        verify_all(&out).unwrap();
+        assert!(!mirror_index_path(&out).exists(), "no empty index stands in for the lost one");
+        plan_mirror_prune_bytes(&out, None, None, true, None).unwrap_err();
+        assert_eq!(collect_disk_chunks(&out).len(), 1, "the chunks survive");
     }
 
     #[test]
