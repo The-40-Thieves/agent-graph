@@ -516,7 +516,9 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
                     args.to_string()
                 };
                 let digest_input = command.unwrap_or_else(|| take_chars(&args_json, 4000));
-                let preview_input = command.unwrap_or_else(|| take_chars(&args_json, 2000));
+                // Whole: the policy cuts the preview after redacting, so a secret across the
+                // cut leaves no fragment.
+                let preview_input = command.unwrap_or(&args_json);
                 let (arg_preview, _) = apply_text_policy(
                     if preview_input.is_empty() {
                         None
@@ -591,7 +593,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         };
         let preview_input = match command.as_deref() {
             Some(c) if !c.is_empty() => c,
-            _ => take_chars(&content, 2000),
+            _ => &content,
         };
         let (arg_preview, _) = apply_text_policy(
             if preview_input.is_empty() {
@@ -999,6 +1001,34 @@ mod tests {
         assert_eq!(touch("/tmp/demo/notes.md"), "write");
         assert_eq!(touch("/tmp/demo/readme.md"), "read");
         assert_eq!(touch("/tmp/demo/lib.rs"), "edit");
+    }
+
+    #[test]
+    fn a_secret_across_the_nested_preview_cut_leaves_no_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp
+            .path()
+            .join("antigravity")
+            .join("brain")
+            .join("11111111-2222-3333-4444-666666666666")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        let secret = format!("sk-ant-{}", "Q".repeat(40));
+        // `{"Content":"` is 12 characters, so the secret starts 10 before the 2,000 cut.
+        let content = format!("{}{secret} tail", "a".repeat(1978));
+        let rec = serde_json::json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE",
+            "created_at":"2026-12-17T10:00:01Z",
+            "tool_calls":[{"name":"write_file","args":{"Content":content}}]});
+        std::fs::write(&path, format!("{rec}\n")).unwrap();
+
+        for mode in [TextMode::TieredRedacted, TextMode::CompatPreview] {
+            let emit = parse_antigravity(&path, mode).unwrap();
+            let preview = emit.tool_calls[0].arg_preview.as_deref().unwrap();
+            assert!(!preview.contains("sk-ant"), "{mode:?} kept a fragment: {preview}");
+            assert!(!preview.contains("QQQ"), "{mode:?} kept a fragment");
+        }
     }
 
     #[test]
