@@ -1,7 +1,7 @@
 use agent_graph_core::adapters::parse_agent_file;
 use agent_graph_core::host::{
     CallerIdentity, ConfigRootRegistry, Ed25519Signer, HostContext, Identity, LocalDuckDbStore,
-    LocalIdentity, NoopEmbedder, NoopSigner, PackRequest, ProvenanceSigner, RedactionOutcome,
+    LocalIdentity, LocalWriterIdentity, NoopEmbedder, NoopSigner, PackRequest, ProvenanceSigner, RedactionOutcome,
     RedactionPolicy, RegisteredRoot, ResolvedRootPath, RootRegistryAcl, SignatureEnvelope,
     StaticKeyIdentity, StaticKeySpec, build_signed_pack, verify_evidence_pack,
 };
@@ -189,7 +189,19 @@ fn standalone_defaults_pass_conformance_without_external_host() {
     assert!(build_signed_pack(&ctx_signed, &bad).is_err());
 
     // LocalIdentity resolves directly too.
-    assert_eq!(LocalIdentity::default().resolve_caller(None).unwrap().subject, "local");
+    let local = LocalIdentity::default().resolve_caller(None).unwrap();
+    assert_eq!(local.subject, "local");
+    // Read-only unless the host opts in.
+    assert_eq!(local.scopes, ["read"]);
+    let writer = LocalWriterIdentity::default().resolve_caller(None).unwrap();
+    assert_eq!(writer.scopes, ["read", "write"]);
+    // A subject-only literal still builds the read-only caller.
+    let named = LocalIdentity {
+        subject: "worker".into(),
+    }
+    .resolve_caller(None)
+    .unwrap();
+    assert_eq!((named.subject.as_str(), named.scopes.as_slice()), ("worker", &["read".to_string()][..]));
     let _ = NoopSigner;
 }
 

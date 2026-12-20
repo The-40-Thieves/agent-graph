@@ -41,6 +41,10 @@ pub trait Identity: Send + Sync {
 }
 
 /// Default local caller identity when running standalone without authentication.
+///
+/// The local caller reads every registered root but writes nothing: an agent on the other end
+/// of the stdio MCP acts on transcript text that others can influence, so a write it makes
+/// must be opted into with [`LocalWriterIdentity`].
 #[derive(Debug, Clone)]
 pub struct LocalIdentity {
     pub subject: String,
@@ -56,12 +60,36 @@ impl Default for LocalIdentity {
 
 impl Identity for LocalIdentity {
     fn resolve_caller(&self, _credential: Option<&str>) -> anyhow::Result<CallerIdentity> {
-        Ok(CallerIdentity {
-            subject: self.subject.clone(),
-            persona: None,
-            scopes: vec!["*".to_string()],
-            auth_kind: "local".to_string(),
-        })
+        Ok(local_caller(&self.subject, &["read"]))
+    }
+}
+
+/// The local caller with write scope, for a host that opted in to writes.
+#[derive(Debug, Clone)]
+pub struct LocalWriterIdentity {
+    pub subject: String,
+}
+
+impl Default for LocalWriterIdentity {
+    fn default() -> Self {
+        Self {
+            subject: "local".to_string(),
+        }
+    }
+}
+
+impl Identity for LocalWriterIdentity {
+    fn resolve_caller(&self, _credential: Option<&str>) -> anyhow::Result<CallerIdentity> {
+        Ok(local_caller(&self.subject, &["read", "write"]))
+    }
+}
+
+fn local_caller(subject: &str, scopes: &[&str]) -> CallerIdentity {
+    CallerIdentity {
+        subject: subject.to_string(),
+        persona: None,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        auth_kind: "local".to_string(),
     }
 }
 
@@ -204,6 +232,8 @@ fn caller_allowed(caller: &CallerIdentity, root: &RegisteredRoot) -> bool {
     if root.allow_subjects.is_empty()
         || root.allow_subjects.iter().any(|s| s == "*")
         || caller.scopes.iter().any(|s| s == "*")
+        // The local caller is the machine's own user, who can read every root anyway.
+        || caller.auth_kind == "local"
     {
         return true;
     }
