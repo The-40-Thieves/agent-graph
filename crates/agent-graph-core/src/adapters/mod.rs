@@ -445,13 +445,64 @@ pub fn dependency_paths(agent: &str, path: &Path) -> Vec<PathBuf> {
     deps
 }
 
+/// Copy every page of `src_conn` into a new database at `dest` in one read transaction, then
+/// switch the copy out of WAL mode so it opens on its own.
+///
+/// Page `n` of the source becomes page `n` of the copy, so two snapshots of a database that
+/// changed in a few places differ only in the chunks holding those pages. `VACUUM INTO`
+/// repacks the whole file instead, and every snapshot then shares no chunk with the last.
+fn backup_sqlite_pages(src_conn: &Connection, dest: &Path) -> rusqlite::Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    let mut dst = Connection::open(dest)?;
+    {
+        let backup = Backup::new(src_conn, &mut dst)?;
+        // A step of -1 copies all pages at once under one read transaction on the source, so
+        // a concurrent writer cannot tear the copy. (`run_to_completion` rejects -1.)
+        let mut waits = 0;
+        loop {
+            match backup.step(-1)? {
+                StepResult::Done => break,
+                StepResult::Busy | StepResult::Locked if waits < 8 => {
+                    waits += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                StepResult::Busy | StepResult::Locked => {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("source stayed locked during backup".to_string()),
+                    ));
+                }
+                // `More` cannot follow a step of -1; step again rather than loop forever on it.
+                _ => {}
+            }
+        }
+    }
+    dst.execute_batch("PRAGMA journal_mode=DELETE;")?;
+    Ok(())
+}
+
 /// Materialize a self-contained single-file SQLite snapshot of `src` at `dest`, merging any active WAL frames.
+///
+/// The page-for-page backup keeps the source's layout so mirror chunks dedupe between
+/// captures. `VACUUM INTO` remains as a fallback, and a plain file copy as the last resort.
 pub fn materialize_sqlite_backup(src: &Path, dest: &Path) -> std::io::Result<()> {
     let tmp = TempDir::new()?;
+    let stage_backup = tmp.path().join("snapshot_backup.sqlite");
+    let backup_ok = ReadOnlySqlite::open(src).ok().is_some_and(|ro| {
+        backup_sqlite_pages(&ro.conn, &stage_backup).is_ok() && stage_backup.is_file()
+    });
+    if backup_ok {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&stage_backup, dest)?;
+        return Ok(());
+    }
+
     let stage_out = tmp.path().join("snapshot_vacuum.sqlite");
     let out_str = stage_out.to_string_lossy().into_owned();
 
-    // Try atomic live VACUUM INTO first so concurrent writers cannot produce a torn copy.
+    // Try atomic live VACUUM INTO next so concurrent writers cannot produce a torn copy.
     let live_ok = ReadOnlySqlite::open(src)
         .ok()
         .is_some_and(|ro| ro.conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file());
