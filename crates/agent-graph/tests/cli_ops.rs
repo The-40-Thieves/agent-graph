@@ -1062,3 +1062,73 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
     assert_eq!(store["bookmarks"][0]["session_id"], scoped.as_str());
     assert_eq!(store["bookmarks"][0]["step_id"], format!("{scoped}:0").as_str());
 }
+
+fn write_claude_session(dir: &std::path::Path, name: &str, session_id: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{session_id}"),
+                "sessionId": session_id,
+                "cwd": dir.display().to_string(),
+                "timestamp": "2026-12-08T10:00:00Z",
+                "message": { "role": "user", "content": "hello" }
+            })
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn extract_claude(out_dir: &std::path::Path, root: &std::path::Path, incremental: bool) -> std::process::Output {
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    let mut args = vec!["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--no-mirror", "--quiet"];
+    if incremental {
+        args.push("--incremental");
+    }
+    Command::new(env!("CARGO_BIN_EXE_agent-graph")).args(args).output().unwrap()
+}
+
+#[test]
+fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_restored() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "swap-a");
+    let gone = write_claude_session(&proj, "b.jsonl", "swap-b");
+    let db_path = out_dir.join("agentgraph.duckdb");
+
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+    assert!(
+        out_dir.join("agentgraph.duckdb.prev").is_file(),
+        "a swap over an existing database keeps it as the last good copy"
+    );
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+
+    // An interrupted legacy swap left the database under a backup name: it comes back.
+    let backup = out_dir.join(".agentgraph.bak-4242-1.duckdb");
+    std::fs::rename(&db_path, &backup).unwrap();
+    let restored = extract_claude(&out_dir, &root, true);
+    assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
+    assert!(String::from_utf8_lossy(&restored.stderr).contains("Restored"));
+    assert!(!backup.exists());
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+
+    // With the database gone and a transcript deleted, the manifest still knows the session.
+    std::fs::remove_file(&db_path).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let refused = extract_claude(&out_dir, &root, true);
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("REFUSING full rebuild"), "{stderr}");
+    assert!(stderr.contains("b.jsonl"), "{stderr}");
+    assert!(!db_path.exists());
+}

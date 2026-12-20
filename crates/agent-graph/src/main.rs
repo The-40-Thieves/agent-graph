@@ -32,7 +32,7 @@ use agent_graph_core::inventory::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
-    history_at_risk_for_source, load_manifest, manifest_key, merge_files, os_path_key,
+    history_at_risk_for_source, history_at_risk_without_db, load_manifest, manifest_key, merge_files, os_path_key,
     stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{
@@ -69,8 +69,8 @@ use agent_graph_core::session_ops::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
-    partition_sessions_for_local_rebuild, print_report, write_store_meta,
+    default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
+    partition_sessions_for_local_rebuild, print_report, recover_missing_db, write_store_meta,
 };
 use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
@@ -1376,6 +1376,14 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         args.source_id.as_deref(),
     )?;
 
+    if let Some(backup) = recover_missing_db(&db_path)? {
+        eprintln!(
+            "Restored {} from {}, left by an interrupted database swap.",
+            db_path.display(),
+            backup.display()
+        );
+    }
+
     if args.from_archive {
         return run_extract_from_archive(
             &args,
@@ -1459,6 +1467,22 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     } else {
         None
     };
+
+    if plan.full && !db_path.exists() && !args.allow_history_loss {
+        // No database to ask: the manifest and the mirror still list what earlier runs kept.
+        let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        planned.extend(excluded_archived_paths.iter().cloned());
+        let mirror = load_mirror_index(&out_dir).ok();
+        let at_risk = history_at_risk_without_db(&prior_files, mirror.as_ref(), &planned);
+        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
+            eprintln!(
+                "  The database is missing; these sessions are known from manifest.json and the mirror. \
+                 A previous database may still be at {}.",
+                last_good_db_path(&db_path).display()
+            );
+            return Ok(ExitCode::from(3));
+        }
+    }
 
     let guard = plan.full && db_path.exists() && !args.allow_history_loss;
     if guard {
