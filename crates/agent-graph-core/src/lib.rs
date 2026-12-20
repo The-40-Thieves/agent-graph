@@ -5,6 +5,7 @@ pub mod analytics;
 pub mod board_events;
 pub mod cards;
 pub mod discovery;
+pub(crate) mod fsutil;
 pub mod git_anchor;
 pub mod git_hooks;
 pub mod hooks_install;

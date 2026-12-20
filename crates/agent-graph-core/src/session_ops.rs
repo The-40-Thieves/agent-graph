@@ -149,17 +149,7 @@ fn with_annotations_lock<T>(
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("persisting {}: {}", path.display(), e.error))?;
-    Ok(())
+    crate::fsutil::write_atomic(path, bytes)
 }
 
 /// Load `annotations.json` cleanly, returning an empty store when absent.

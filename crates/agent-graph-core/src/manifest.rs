@@ -195,12 +195,11 @@ pub fn load_manifest(path: &Path) -> Option<Manifest> {
     Some(m)
 }
 
-pub fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(manifest).map_err(std::io::Error::other)?;
-    std::fs::write(path, body)
+/// Write `manifest` atomically: a crash leaves the previous manifest or the new one, never a
+/// torn file that [`load_manifest`] would read as no manifest at all (and so plan a rebuild).
+pub fn write_manifest(path: &Path, manifest: &Manifest) -> anyhow::Result<()> {
+    let body = serde_json::to_string_pretty(manifest)?;
+    crate::fsutil::write_atomic(path, body.as_bytes())
 }
 
 pub(crate) fn system_time_to_ns(ts: std::time::SystemTime) -> Option<i128> {
