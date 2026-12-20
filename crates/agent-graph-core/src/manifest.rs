@@ -590,7 +590,14 @@ pub fn history_at_risk_without_db(
     mirror: Option<&crate::mirror::MirrorIndex>,
     present: &[PathBuf],
 ) -> Vec<(String, Option<String>)> {
-    let keep: HashSet<String> = present.iter().map(|p| manifest_key(p)).collect();
+    // Keys are lossy strings: two paths that are not valid UTF-8 can share one. Such a present
+    // path cannot vouch for a recorded source, so it keeps nothing; at worst a rebuild is
+    // refused that `--allow-history-loss` can still force.
+    let keep: HashSet<String> = present
+        .iter()
+        .filter(|p| p.to_str().is_some())
+        .map(|p| manifest_key(p))
+        .collect();
     let mut at_risk: BTreeMap<String, String> = BTreeMap::new();
     for (key, entry) in files {
         if !entry.sessions.is_empty() {
@@ -695,5 +702,29 @@ mod tests {
         assert_eq!(at_risk, expected);
 
         assert!(history_at_risk_without_db(&files, None, &[kept, gone]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_present_path_cannot_hide_a_different_missing_source() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir();
+        let gone = dir.join(OsStr::from_bytes(b"ag-\xff.jsonl"));
+        let present = dir.join(OsStr::from_bytes(b"ag-\xfe.jsonl"));
+        assert_eq!(manifest_key(&gone), manifest_key(&present), "lossy keys collide");
+        let files = BTreeMap::from([(
+            manifest_key(&gone),
+            FileEntry {
+                agent: "claude_code".to_string(),
+                size: 1,
+                mtime_ns: 1,
+                sessions: vec!["s".to_string()],
+                pruned: None,
+                pruned_at: None,
+            },
+        )]);
+        let at_risk = history_at_risk_without_db(&files, None, &[present]);
+        assert_eq!(at_risk.len(), 1, "the missing source must still be at risk");
     }
 }

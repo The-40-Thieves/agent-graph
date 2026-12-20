@@ -1132,3 +1132,69 @@ fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_res
     assert!(stderr.contains("b.jsonl"), "{stderr}");
     assert!(!db_path.exists());
 }
+
+#[test]
+fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let claude_root = tmp.path().join("claude_root");
+    let claude_proj = claude_root.join("projects").join("demo");
+    let codex_root = tmp.path().join("codex_root");
+    let codex_dir = codex_root.join("sessions").join("2026").join("12").join("08");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    write_claude_session(&claude_proj, "a.jsonl", "excl-a");
+    std::fs::write(
+        codex_dir.join("rollout-2026-12-08T10-00-00-excl.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-08T10:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "excl-cx", "cwd": tmp.path().display().to_string() }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-08T10:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "codex session" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = out_dir.display().to_string();
+    let root_cl = format!("claude_code={}", claude_root.display());
+    let root_cx = format!("codex={}", codex_root.display());
+    let extract = |incremental: bool| {
+        let mut args = vec![
+            "extract", "--out", &out, "--agents", "claude_code,codex", "--root", &root_cl,
+            "--root", &root_cx, "--no-mirror", "--quiet",
+        ];
+        if incremental {
+            args.push("--incremental");
+        }
+        Command::new(bin).args(args).output().unwrap()
+    };
+    assert!(extract(false).status.success());
+    let db_path = out_dir.join("agentgraph.duckdb");
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+    assert!(
+        Command::new(bin)
+            .args(["config", "exclude-agent", "codex", "--out", &out])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // With the database gone there are no archived rows to keep the excluded agent's sessions.
+    std::fs::remove_file(&db_path).unwrap();
+    let refused = extract(true);
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("codex"));
+}

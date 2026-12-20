@@ -70,7 +70,8 @@ use agent_graph_core::session_ops::{
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
     default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
-    partition_sessions_for_local_rebuild, print_report, recover_missing_db, write_store_meta,
+    partition_sessions_for_local_rebuild, print_report, recover_interrupted_swap, recover_missing_db,
+    write_store_meta,
 };
 use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
@@ -1376,6 +1377,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         args.source_id.as_deref(),
     )?;
 
+    if recover_interrupted_swap(&db_path)? && !args.quiet {
+        eprintln!("Finished a database swap that an earlier run left interrupted.");
+    }
     if let Some(backup) = recover_missing_db(&db_path)? {
         eprintln!(
             "Restored {} from {}, left by an interrupted database swap.",
@@ -1470,8 +1474,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     if plan.full && !db_path.exists() && !args.allow_history_loss {
         // No database to ask: the manifest and the mirror still list what earlier runs kept.
-        let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
-        planned.extend(excluded_archived_paths.iter().cloned());
+        // Excluded agents' sources do not count as present: with no database there are no
+        // archived rows to keep, so the rebuild would drop their sessions.
+        let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
         let mirror = load_mirror_index(&out_dir).ok();
         let at_risk = history_at_risk_without_db(&prior_files, mirror.as_ref(), &planned);
         if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
