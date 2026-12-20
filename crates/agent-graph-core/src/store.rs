@@ -1289,6 +1289,14 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
 /// database it does not belong to. It holds the writer lock, so neither changes during the copy.
 pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<()> {
     let _lock = DbWriterLockGuard::acquire(db_path)?;
+    // A backup over the database itself would replace it with its copy and leave nothing to
+    // restore once the caller changes it.
+    if backup_path.exists() && std::fs::canonicalize(backup_path)? == std::fs::canonicalize(db_path)? {
+        bail!(
+            "the backup path {} is the database itself; choose another path",
+            backup_path.display()
+        );
+    }
     // Both copies are made under staging names first: a copy that fails leaves an earlier
     // backup at `backup_path` whole.
     let staged = with_suffix(backup_path, ".partial");
@@ -1309,15 +1317,25 @@ pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<
         let _ = remove_if_exists(&staged_wal);
         return Err(err);
     }
-    std::fs::rename(&staged, backup_path)
-        .with_context(|| format!("replacing backup {}", backup_path.display()))?;
-    if staged_wal.is_file() {
-        std::fs::rename(&staged_wal, &backup_wal)
-            .with_context(|| format!("replacing backup {}", backup_wal.display()))?;
-    } else {
-        remove_if_exists(&backup_wal)?;
+    // The old WAL goes first: a step that fails after it leaves at worst a backup without its
+    // WAL, never a database beside a WAL from another copy.
+    let committed = remove_if_exists(&backup_wal)
+        .and_then(|()| {
+            std::fs::rename(&staged, backup_path)
+                .with_context(|| format!("replacing backup {}", backup_path.display()))
+        })
+        .and_then(|()| {
+            if staged_wal.is_file() {
+                std::fs::rename(&staged_wal, &backup_wal)
+                    .with_context(|| format!("replacing backup {}", backup_wal.display()))?;
+            }
+            Ok(())
+        });
+    if committed.is_err() {
+        let _ = remove_if_exists(&staged);
+        let _ = remove_if_exists(&staged_wal);
     }
-    Ok(())
+    committed
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
@@ -2663,5 +2681,35 @@ mod tests {
         assert_eq!(read(&backup), "old");
         assert_eq!(read(&wal_path(&backup)), "old-wal");
         assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+    }
+
+    #[test]
+    fn a_backup_never_pairs_a_new_db_with_an_old_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let backup = tmp.path().join("backup.duckdb");
+        std::fs::write(&backup, "old").unwrap();
+        // The old backup's WAL cannot be removed.
+        std::fs::create_dir(wal_path(&backup)).unwrap();
+        std::fs::write(wal_path(&backup).join("pinned"), "x").unwrap();
+        std::fs::write(&db, "new").unwrap();
+
+        backup_db_with_wal(&db, &backup).unwrap_err();
+        assert_eq!(read(&backup), "old", "the database was not replaced beside the old WAL");
+        assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+    }
+
+    #[test]
+    fn a_backup_over_the_database_itself_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        std::fs::write(&db, "live").unwrap();
+        std::fs::write(wal_path(&db), "live-wal").unwrap();
+        let err = backup_db_with_wal(&db, &db).unwrap_err();
+        assert!(format!("{err:#}").contains("database itself"), "{err:#}");
+        let same = tmp.path().join(".").join("agentgraph.duckdb");
+        backup_db_with_wal(&db, &same).unwrap_err();
+        assert_eq!(read(&db), "live");
+        assert_eq!(read(&wal_path(&db)), "live-wal");
     }
 }
