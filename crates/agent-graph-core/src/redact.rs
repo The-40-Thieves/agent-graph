@@ -207,7 +207,9 @@ fn secret_rules() -> &'static Vec<SecretRule> {
             ("bearer", r"\bBearer\s+[A-Za-z0-9_\-.=]{20,}", false),
             (
                 "assigned_secret",
-                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*["']?([A-Za-z0-9/_+=\-!@#$%^&*~]{16,})["']?"#,
+                // A quoted value may hold any symbol; an unquoted one stops at `&` and `#`
+                // so a `token=` inside a URL leaves the next query parameter alone.
+                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*(?:"([^"\s]{16,})"|'([^'\s]{16,})'|["']?([A-Za-z0-9/_+=\-!@$%^*~]{16,})["']?)"#,
                 true,
             ),
         ];
@@ -222,22 +224,67 @@ fn secret_rules() -> &'static Vec<SecretRule> {
     })
 }
 
+/// The value of an `assigned_secret` match: double-quoted, single-quoted or bare.
+fn assigned_value<'t>(caps: &regex::Captures<'t>) -> Option<regex::Match<'t>> {
+    caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4))
+}
+
+/// Redact whole assigned values that merely contain a token-shaped part.
+///
+/// Token rules run before `assigned_secret`, so in `PASSWORD=npm_<36 chars>/rest` the token
+/// rule would replace only its part, and the marker would keep `assigned_secret` from matching
+/// the value: `/rest` would survive. A value that is exactly a token is left to its token rule,
+/// which names the kind more precisely.
+fn redact_assignments_enclosing_tokens(
+    text: &str,
+    hits: &mut BTreeMap<String, usize>,
+    findings: &mut Vec<SecretFinding>,
+) -> String {
+    let rules = secret_rules();
+    let Some(assigned) = rules.iter().find(|r| r.assigned) else {
+        return text.to_string();
+    };
+    let mut count = 0usize;
+    let replaced = assigned.regex.replace_all(text, |caps: &regex::Captures<'_>| {
+        let whole = caps.get(0).map_or("", |m| m.as_str());
+        let Some(value) = assigned_value(caps) else {
+            return whole.to_string();
+        };
+        let value = value.as_str();
+        let encloses_token = rules
+            .iter()
+            .filter(|r| !r.assigned)
+            .any(|r| r.regex.find_iter(value).any(|m| m.len() < value.len()));
+        if !encloses_token {
+            return whole.to_string();
+        }
+        count += 1;
+        findings.push(SecretFinding {
+            kind: assigned.kind.to_string(),
+            fingerprint_prefix: digest(Some(value), 8).unwrap_or_else(|| "00000000".to_string()),
+        });
+        let var = caps.get(1).map_or("", |m| m.as_str());
+        format!("{var}=[REDACTED:assigned_secret]")
+    });
+    if count > 0 {
+        *hits.entry(assigned.kind.to_string()).or_insert(0) += count;
+    }
+    replaced.into_owned()
+}
+
 /// Strip credentials from `text`.
 /// Returns `(clean_text, {kind: hits}, non_secret_findings)`.
 #[must_use]
 pub fn redact_with_findings(text: &str) -> (String, BTreeMap<String, usize>, Vec<SecretFinding>) {
-    let mut current = text.to_string();
     let mut hits = BTreeMap::new();
     let mut findings = Vec::new();
+    let mut current = redact_assignments_enclosing_tokens(text, &mut hits, &mut findings);
     for rule in secret_rules() {
         let mut count = 0usize;
         if rule.assigned {
             let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
                 count += 1;
-                let secret_val = caps
-                    .get(2)
-                    .or_else(|| caps.get(0))
-                    .map_or("", |m| m.as_str());
+                let secret_val = assigned_value(caps).map_or("", |m| m.as_str());
                 findings.push(SecretFinding {
                     kind: rule.kind.to_string(),
                     fingerprint_prefix: digest(Some(secret_val), 8)
@@ -606,5 +653,32 @@ mod tests {
         assert!(out.contains("DB_PASSWORD=[REDACTED:assigned_secret]"), "{out}");
         assert!(!out.contains("horse"), "{out}");
         assert_eq!(hits.get("assigned_secret"), Some(&1));
+    }
+
+    #[test]
+    fn assigned_value_containing_a_token_is_redacted_whole() {
+        let src = format!("PASSWORD=npm_{}/privateSuffix123456", "a".repeat(36));
+        let (out, hits) = redact(&src);
+        assert_eq!(out, "PASSWORD=[REDACTED:assigned_secret]");
+        assert_eq!(hits.get("assigned_secret"), Some(&1));
+        assert_eq!(hits.get("npm_token"), None);
+    }
+
+    #[test]
+    fn assigned_value_that_is_exactly_a_token_keeps_the_token_kind() {
+        let src = format!("NPM_TOKEN=npm_{}", "a".repeat(36));
+        let (out, hits) = redact(&src);
+        assert_eq!(out, "NPM_TOKEN=[REDACTED:npm_token]");
+        assert_eq!(hits.get("npm_token"), Some(&1));
+        assert_eq!(hits.get("assigned_secret"), None);
+    }
+
+    #[test]
+    fn unquoted_assigned_secret_stops_at_url_separators() {
+        let (out, _) = redact("https://x.test/?token=abcdefghijklmnopqrstu&next=/home#top");
+        assert_eq!(
+            out,
+            "https://x.test/?token=[REDACTED:assigned_secret]&next=/home#top"
+        );
     }
 }
