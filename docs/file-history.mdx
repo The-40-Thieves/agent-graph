@@ -36,4 +36,17 @@ ORDER BY ts;
 
 Check `op` before attributing an edit. An agent can read a file without changing it. The `collection_method` column tells you where the path came from, such as a tool argument or shell command. A fidelity of `inferred` means the path involved an assumption, such as the working directory.
 
+## Compare sessions
+
+Group file touches by agent and session to find the most recent session for a path. Use the same full path as above. A session with repeated reads can have many touches without a single edit.
+
+```sql
+SELECT agent, session_id, min(ts) AS first_touch, max(ts) AS last_touch,
+       count(*) AS touches
+FROM file_history
+WHERE path_key = lower('C:/work/example-repo/packages/server/src/mcp/registry.ts')
+GROUP BY agent, session_id
+ORDER BY last_touch DESC, agent, session_id;
+```
+
 Use `session_id` to follow a row back to its session. The repository has [more SQL examples](https://github.com/The-40-Thieves/agent-graph/blob/main/queries.sql).
