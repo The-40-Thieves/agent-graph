@@ -173,7 +173,7 @@ struct SecretRule {
 fn secret_rules() -> &'static Vec<SecretRule> {
     static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let specs: [(&str, &str, bool); 13] = [
+        let specs: [(&str, &str, bool); 16] = [
             (
                 "private_key",
                 r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -191,6 +191,9 @@ fn secret_rules() -> &'static Vec<SecretRule> {
             ("gitlab_token", r"\bglpat-[A-Za-z0-9_\-]{20,}\b", false),
             ("google_key", r"\bAIza[0-9A-Za-z_\-]{35}\b", false),
             ("slack_token", r"\bxox[abprs]-[0-9A-Za-z\-]{10,}\b", false),
+            ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b", false),
+            ("npm_token", r"\bnpm_[A-Za-z0-9]{36,}\b", false),
+            ("hf_token", r"\bhf_[A-Za-z0-9]{30,}\b", false),
             (
                 "jwt",
                 r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
@@ -204,7 +207,7 @@ fn secret_rules() -> &'static Vec<SecretRule> {
             ("bearer", r"\bBearer\s+[A-Za-z0-9_\-.=]{20,}", false),
             (
                 "assigned_secret",
-                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*["']?([A-Za-z0-9/_+=\-]{16,})["']?"#,
+                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*["']?([A-Za-z0-9/_+=\-!@#$%^&*~]{16,})["']?"#,
                 true,
             ),
         ];
@@ -467,32 +470,34 @@ pub fn apply_text_policy(
         TextMode::None => (None, length),
         TextMode::Raw => (Some(take_chars(text, COMPAT_PREVIEW_CHARS).to_string()), length),
         TextMode::CompatPreview => {
-            let preview = take_chars(text, COMPAT_PREVIEW_CHARS);
-            let (clean, hits, findings) = redact_with_findings(preview);
+            // Redact the whole text before cutting it, so a secret that straddles the cut
+            // cannot survive as a fragment too short for its rule to match.
+            let (clean, hits, findings) = redact_with_findings(text);
             emit.note_redactions(hits);
             emit.note_findings(findings);
-            (Some(clean), length)
+            (Some(take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()), length)
         }
         TextMode::TieredRedacted => {
-            let sliced: String = if is_failed_tool {
-                if (length as usize) <= FAILED_TOOL_MAX_CHARS {
-                    text.to_string()
+            let (clean, hits, findings) = redact_with_findings(text);
+            emit.note_redactions(hits);
+            emit.note_findings(findings);
+            let clean_len = clean.chars().count();
+            let stored: String = if is_failed_tool {
+                if clean_len <= FAILED_TOOL_MAX_CHARS {
+                    clean
                 } else {
                     format!(
                         "{}\n...[truncated]...\n{}",
-                        take_chars(text, FAILED_TOOL_HALF_CHARS),
-                        take_last_chars(text, FAILED_TOOL_HALF_CHARS)
+                        take_chars(&clean, FAILED_TOOL_HALF_CHARS),
+                        take_last_chars(&clean, FAILED_TOOL_HALF_CHARS)
                     )
                 }
             } else if role == "user" || role == "assistant" {
-                take_chars(text, CHAT_TIER_MAX_CHARS).to_string()
+                take_chars(&clean, CHAT_TIER_MAX_CHARS).to_string()
             } else {
-                take_chars(text, COMPAT_PREVIEW_CHARS).to_string()
+                take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()
             };
-            let (clean, hits, findings) = redact_with_findings(&sliced);
-            emit.note_redactions(hits);
-            emit.note_findings(findings);
-            (Some(clean), length)
+            (Some(stored), length)
         }
     }
 }
@@ -540,5 +545,66 @@ mod tests {
         assert!(err_out.starts_with(&"A".repeat(8_192)));
         assert!(err_out.contains("...[truncated]..."));
         assert!(err_out.ends_with(&"Z".repeat(8_192)));
+    }
+
+    #[test]
+    fn secret_straddling_the_preview_cut_leaves_no_fragment() {
+        let secret = format!("sk-ant-{}", "Q".repeat(40));
+        // The cut at COMPAT_PREVIEW_CHARS falls 10 chars into the secret: truncating first
+        // would keep "sk-ant-QQQ", too short for the rule to match.
+        let src = format!("{}{secret} tail", "a".repeat(COMPAT_PREVIEW_CHARS - 10));
+        for mode in [TextMode::CompatPreview, TextMode::TieredRedacted] {
+            let mut emit = Emit::default();
+            let (out, len) = apply_text_policy(Some(&src), mode, "tool", false, &mut emit);
+            let out = out.unwrap();
+            assert!(!out.contains("sk-ant"), "{mode:?} kept a fragment: {out:?}");
+            assert!(!out.contains("QQQ"), "{mode:?} kept a fragment");
+            assert_eq!(out.chars().count(), COMPAT_PREVIEW_CHARS);
+            assert_eq!(len, src.chars().count() as i64);
+            assert_eq!(emit.redactions.get("anthropic_key"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn secret_straddling_the_failed_tool_tail_cut_leaves_no_fragment() {
+        let secret = format!("ghp_{}", "R".repeat(40));
+        // The tail window starts 10 chars before the secret ends.
+        let src = format!(
+            "{} {secret} {}",
+            "a".repeat(20_000),
+            "z".repeat(FAILED_TOOL_HALF_CHARS - 11)
+        );
+        let mut emit = Emit::default();
+        let (out, _) =
+            apply_text_policy(Some(&src), TextMode::TieredRedacted, "tool", true, &mut emit);
+        let out = out.unwrap();
+        assert!(out.contains("...[truncated]..."));
+        assert!(!out.contains("RRRR"), "tail kept a fragment of the token");
+        assert_eq!(emit.redactions.get("github_token"), Some(&1));
+    }
+
+    #[test]
+    fn redacts_stripe_npm_and_hf_tokens() {
+        let src = format!(
+            "stripe sk_live_{} npm npm_{} hf hf_{}",
+            "a1B2".repeat(6),
+            "c3D4".repeat(9),
+            "e5F6".repeat(9)
+        );
+        let (out, hits) = redact(&src);
+        assert!(out.contains("[REDACTED:stripe_key]"), "{out}");
+        assert!(out.contains("[REDACTED:npm_token]"), "{out}");
+        assert!(out.contains("[REDACTED:hf_token]"), "{out}");
+        for kind in ["stripe_key", "npm_token", "hf_token"] {
+            assert_eq!(hits.get(kind), Some(&1), "{kind}");
+        }
+    }
+
+    #[test]
+    fn assigned_secret_matches_passwords_with_symbols() {
+        let (out, hits) = redact(r#"DB_PASSWORD="Tr0ub4dor&3!@#%horse""#);
+        assert!(out.contains("DB_PASSWORD=[REDACTED:assigned_secret]"), "{out}");
+        assert!(!out.contains("horse"), "{out}");
+        assert_eq!(hits.get("assigned_secret"), Some(&1));
     }
 }
