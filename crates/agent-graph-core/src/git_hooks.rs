@@ -162,9 +162,12 @@ pub fn sign_git_note_payload(
     Ok(())
 }
 
-/// Verify a `GitNotePayload`'s embedded Ed25519 attestation against its canonical fields,
-/// binding `expected_commit_sha` (when `Some`) to prevent cross-commit note replay, and
-/// checking `trusted_pubkeys_b64` when non-empty.
+/// Verify a `GitNotePayload`'s embedded Ed25519 attestation against its canonical fields and
+/// `trusted_pubkeys_b64`.
+///
+/// A note can carry its own public key, so a valid signature alone proves nothing about who
+/// signed it. `Verified` therefore needs the key to be in `trusted_pubkeys_b64`: a valid
+/// signature by any other key, or with no trusted keys given, is `UntrustedKey`.
 #[must_use]
 pub fn verify_git_note_payload(
     payload: &GitNotePayload,
@@ -179,9 +182,6 @@ pub fn verify_git_note_payload(
     let Some(ref pk_b64) = env.public_key_b64 else {
         return NoteSignatureStatus::InvalidSignature;
     };
-    if !trusted_pubkeys_b64.is_empty() && !trusted_pubkeys_b64.iter().any(|k| k == pk_b64) {
-        return NoteSignatureStatus::UntrustedKey;
-    }
     let Ok(canonical) = canonical_note_bytes(payload) else {
         return NoteSignatureStatus::InvalidSignature;
     };
@@ -204,10 +204,13 @@ pub fn verify_git_note_payload(
         return NoteSignatureStatus::InvalidSignature;
     };
     let sig = Signature::from_bytes(&sig_arr);
-    if vk.verify_strict(&canonical, &sig).is_ok() {
+    if vk.verify_strict(&canonical, &sig).is_err() {
+        return NoteSignatureStatus::InvalidSignature;
+    }
+    if trusted_pubkeys_b64.iter().any(|k| k == pk_b64) {
         NoteSignatureStatus::Verified
     } else {
-        NoteSignatureStatus::InvalidSignature
+        NoteSignatureStatus::UntrustedKey
     }
 }
 
@@ -270,17 +273,7 @@ pub fn inspect_commit_note_signature(
     match read_git_note_status(repo, sha) {
         Ok(GitNoteRead::Corrupt) => NoteSignatureStatus::InvalidSignature,
         Ok(GitNoteRead::Parsed(payload)) => {
-            let crypto_status = verify_git_note_for_commit(&payload, sha, &[]);
-            match crypto_status {
-                NoteSignatureStatus::Verified => {
-                    if trusted_pubkeys_b64.is_empty() {
-                        NoteSignatureStatus::UntrustedKey
-                    } else {
-                        verify_git_note_for_commit(&payload, sha, trusted_pubkeys_b64)
-                    }
-                }
-                other => other,
-            }
+            verify_git_note_for_commit(&payload, sha, trusted_pubkeys_b64)
         }
         Ok(GitNoteRead::Missing) | Err(_) => NoteSignatureStatus::Unsigned,
     }
