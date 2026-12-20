@@ -1,6 +1,6 @@
 ---
 title: "Trace a file across agents"
-description: "Use DuckDB to see which sessions touched a file and how Agent Graph identified the path."
+description: "Trace file history in DuckDB. Use a literal filename suffix to keep underscores from matching other characters."
 ---
 
 After [building the graph](/getting-started), open the database with the DuckDB CLI.
@@ -11,12 +11,15 @@ duckdb ~/.agent-graph/agentgraph.duckdb
 
 ## Find a path
 
-Agent Graph stores `path_key` in lowercase. To find `README.md`, replace `registry.ts` with `readme.md` so the pattern reads `%/readme.md`. If several paths match, copy the full path you want for the next query.
+Use a literal filename suffix to keep underscores from matching other characters. In a SQL `LIKE` pattern, the underscore in `user_id.ts` also matches the `X` in `userXid.ts`. DuckDB’s `ends_with` treats it literally.
+
+Agent Graph stores `path_key` in lowercase. Replace `registry.ts` with your filename in lowercase and keep the leading slash. If several repositories match, add a directory to the suffix, such as `/server/src/registry.ts`. Copy the full path you want for the next query.
 
 ```sql
 SELECT DISTINCT path_key
 FROM file_history
-WHERE path_key LIKE '%/registry.ts'
+WHERE ends_with(path_key, '/registry.ts')
+ORDER BY path_key
 LIMIT 10;
 ```
 
