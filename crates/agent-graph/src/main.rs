@@ -2028,14 +2028,31 @@ fn run_extract_from_archive(
         selected.truncate(lim);
     }
 
-    if db_path.exists() && !args.allow_history_loss {
+    if !args.allow_history_loss {
         let present: Vec<PathBuf> = selected
             .iter()
             .map(|(_, s)| PathBuf::from(&s.source_path))
             .collect();
-        let at_risk = history_at_risk(db_path, &present)?;
-        if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
-            return Ok(ExitCode::from(3));
+        if db_path.exists() {
+            let at_risk = history_at_risk(db_path, &present)?;
+            if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
+                return Ok(ExitCode::from(3));
+            }
+        } else {
+            // No database to ask: the manifest and the whole mirror, including the snapshots
+            // this selection leaves out, list what earlier runs kept.
+            let prior_files = load_manifest(manifest_path)
+                .map(|m| m.files)
+                .unwrap_or_default();
+            let at_risk = history_at_risk_without_db(&prior_files, Some(&index), &present);
+            if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
+                eprintln!(
+                    "  The database is missing; these sessions are known from manifest.json and the mirror. \
+                     A previous database may still be at {}.",
+                    last_good_db_path(db_path).display()
+                );
+                return Ok(ExitCode::from(3));
+            }
         }
     }
 

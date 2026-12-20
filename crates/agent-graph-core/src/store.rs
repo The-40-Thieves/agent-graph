@@ -159,14 +159,20 @@ fn replace_db_file_resilient(staging_path: &Path, db_path: &Path) -> anyhow::Res
     let prev_wal = wal_path(&prev_path);
     let dst_wal = wal_path(db_path);
     let mut kept_prev = false;
-    if db_path.is_file() {
+    let had_db = db_path.is_file();
+    if had_db {
         remove_if_exists(&prev_path)?;
         remove_if_exists(&prev_wal)?;
         // Best effort: a filesystem without hard links still gets a safe swap, only no copy.
         kept_prev = std::fs::hard_link(db_path, &prev_path).is_ok();
     }
     let marker = swap_marker_path(db_path);
-    let moved_wal = dst_wal.is_file();
+    if !had_db {
+        // A WAL with no database beside it belongs to no database this swap keeps: it must
+        // neither meet the new database nor replace the last good copy's WAL.
+        remove_if_exists(&dst_wal)?;
+    }
+    let moved_wal = had_db && dst_wal.is_file();
     if moved_wal {
         // Between moving the WAL and the rename, the live database has no WAL. The marker
         // names the staging file, so [`recover_interrupted_swap`] can tell after a crash
@@ -2197,5 +2203,23 @@ mod tests {
             assert_eq!(read(&db), "backup");
             assert_eq!(read(&wal_path(&db)), "backup-wal");
         }
+    }
+
+    #[test]
+    fn a_swap_over_a_missing_db_keeps_the_last_good_copys_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        let prev = last_good_db_path(&db);
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        std::fs::write(wal_path(&db), "orphan-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+
+        replace_db_file_resilient(&staging, &db).unwrap();
+        assert_eq!(read(&db), "new");
+        assert!(!wal_path(&db).exists(), "the orphan WAL never meets the new database");
+        assert_eq!(read(&prev), "old");
+        assert_eq!(read(&wal_path(&prev)), "old-wal");
     }
 }
