@@ -1289,11 +1289,16 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
 /// database it does not belong to. It holds the writer lock, so neither changes during the copy.
 pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<()> {
     let _lock = DbWriterLockGuard::acquire(db_path)?;
-    // A backup over the database itself would replace it with its copy and leave nothing to
-    // restore once the caller changes it.
-    if backup_path.exists() && std::fs::canonicalize(backup_path)? == std::fs::canonicalize(db_path)? {
+    let wal = wal_path(db_path);
+    let backup_wal = wal_path(backup_path);
+    // A backup over the database or its WAL would replace a live file with a copy and leave
+    // nothing to restore once the caller changes it.
+    if same_path(backup_path, db_path)
+        || same_path(backup_path, &wal)
+        || same_path(&backup_wal, db_path)
+    {
         bail!(
-            "the backup path {} is the database itself; choose another path",
+            "the backup path {} is the database itself or its WAL; choose another path",
             backup_path.display()
         );
     }
@@ -1301,14 +1306,15 @@ pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<
     // backup at `backup_path` whole.
     let staged = with_suffix(backup_path, ".partial");
     let staged_wal = wal_path(&staged);
-    let wal = wal_path(db_path);
-    let backup_wal = wal_path(backup_path);
     let copied = std::fs::copy(db_path, &staged)
         .with_context(|| format!("creating backup {}", backup_path.display()))
         .and_then(|_| {
             if wal.is_file() {
                 std::fs::copy(&wal, &staged_wal)
                     .with_context(|| format!("creating backup {}", backup_wal.display()))?;
+            } else {
+                // A staged WAL left by an interrupted run belongs to another copy.
+                remove_if_exists(&staged_wal)?;
             }
             Ok(())
         });
@@ -1317,25 +1323,64 @@ pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<
         let _ = remove_if_exists(&staged_wal);
         return Err(err);
     }
-    // The old WAL goes first: a step that fails after it leaves at worst a backup without its
-    // WAL, never a database beside a WAL from another copy.
-    let committed = remove_if_exists(&backup_wal)
-        .and_then(|()| {
-            std::fs::rename(&staged, backup_path)
-                .with_context(|| format!("replacing backup {}", backup_path.display()))
-        })
-        .and_then(|()| {
-            if staged_wal.is_file() {
-                std::fs::rename(&staged_wal, &backup_wal)
-                    .with_context(|| format!("replacing backup {}", backup_wal.display()))?;
+    // The old WAL is moved aside, not deleted, until the new database is in place: a failed
+    // replacement puts it back beside the old database, and a step that fails later leaves at
+    // worst a backup without its WAL, never a database beside a WAL from another copy.
+    let aside = with_suffix(&backup_wal, ".old");
+    let mut replaced = false;
+    let committed = (|| -> anyhow::Result<()> {
+        remove_if_exists(&aside)?;
+        let moved_aside = backup_wal.exists();
+        if moved_aside {
+            std::fs::rename(&backup_wal, &aside)
+                .with_context(|| format!("replacing backup {}", backup_wal.display()))?;
+        }
+        if let Err(err) = std::fs::rename(&staged, backup_path) {
+            if moved_aside {
+                let _ = std::fs::rename(&aside, &backup_wal);
             }
-            Ok(())
-        });
+            return Err(anyhow::Error::new(err)
+                .context(format!("replacing backup {}", backup_path.display())));
+        }
+        replaced = true;
+        if staged_wal.is_file() {
+            std::fs::rename(&staged_wal, &backup_wal)
+                .with_context(|| format!("replacing backup {}", backup_wal.display()))?;
+        }
+        Ok(())
+    })();
     if committed.is_err() {
         let _ = remove_if_exists(&staged);
         let _ = remove_if_exists(&staged_wal);
     }
+    // Once the new database is in place, the old WAL belongs to nothing.
+    if replaced {
+        let _ = remove_if_exists(&aside);
+    }
     committed
+}
+
+/// Whether `a` and `b` name the same file, followed through links, whether or not it exists
+/// yet. A path whose folder cannot be resolved names no file to compare.
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        if let Ok(full) = std::fs::canonicalize(path) {
+            return Some(full);
+        }
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?))
+    }
+    match (resolved(a), resolved(b)) {
+        // Windows file names compare without regard to case.
+        (Some(a), Some(b)) if cfg!(windows) => {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
@@ -2689,14 +2734,48 @@ mod tests {
         let db = tmp.path().join("agentgraph.duckdb");
         let backup = tmp.path().join("backup.duckdb");
         std::fs::write(&backup, "old").unwrap();
-        // The old backup's WAL cannot be removed.
-        std::fs::create_dir(wal_path(&backup)).unwrap();
-        std::fs::write(wal_path(&backup).join("pinned"), "x").unwrap();
+        std::fs::write(wal_path(&backup), "old-wal").unwrap();
+        // The old backup's WAL cannot be moved aside.
+        let aside = with_suffix(&wal_path(&backup), ".old");
+        std::fs::create_dir(&aside).unwrap();
+        std::fs::write(aside.join("pinned"), "x").unwrap();
         std::fs::write(&db, "new").unwrap();
 
         backup_db_with_wal(&db, &backup).unwrap_err();
         assert_eq!(read(&backup), "old", "the database was not replaced beside the old WAL");
+        assert_eq!(read(&wal_path(&backup)), "old-wal");
         assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_backup_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let backup = tmp.path().join("backup.duckdb");
+        // The old backup cannot be replaced, but its WAL could be removed.
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("pinned"), "x").unwrap();
+        std::fs::write(wal_path(&backup), "old-wal").unwrap();
+        std::fs::write(&db, "new").unwrap();
+        std::fs::write(wal_path(&db), "new-wal").unwrap();
+
+        backup_db_with_wal(&db, &backup).unwrap_err();
+        assert_eq!(read(&wal_path(&backup)), "old-wal", "the old WAL is back in place");
+        assert!(!with_suffix(&wal_path(&backup), ".old").exists());
+        assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+    }
+
+    #[test]
+    fn a_staged_wal_left_by_an_interrupted_backup_is_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let backup = tmp.path().join("backup.duckdb");
+        std::fs::write(wal_path(&with_suffix(&backup, ".partial")), "stale-wal").unwrap();
+        std::fs::write(&db, "db").unwrap();
+
+        backup_db_with_wal(&db, &backup).unwrap();
+        assert_eq!(read(&backup), "db");
+        assert!(!wal_path(&backup).exists(), "the database had no WAL");
     }
 
     #[test]
@@ -2711,5 +2790,22 @@ mod tests {
         backup_db_with_wal(&db, &same).unwrap_err();
         assert_eq!(read(&db), "live");
         assert_eq!(read(&wal_path(&db)), "live-wal");
+    }
+
+    #[test]
+    fn a_backup_over_the_database_wal_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        std::fs::write(&db, "live").unwrap();
+        // Refused before a WAL exists too: a backup there would be read as the WAL.
+        let err = backup_db_with_wal(&db, &wal_path(&db)).unwrap_err();
+        assert!(format!("{err:#}").contains("or its WAL"), "{err:#}");
+        assert!(!wal_path(&db).exists());
+
+        std::fs::write(wal_path(&db), "live-wal").unwrap();
+        backup_db_with_wal(&db, &wal_path(&db)).unwrap_err();
+        assert_eq!(read(&db), "live");
+        assert_eq!(read(&wal_path(&db)), "live-wal");
+        assert!(!wal_path(&wal_path(&db)).exists());
     }
 }
