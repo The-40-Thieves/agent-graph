@@ -580,6 +580,44 @@ pub fn history_at_risk(
     history_at_risk_for_source(db_path, present, None)
 }
 
+/// Sources a full rebuild would erase when there is no database to ask: every file the
+/// manifest or the mirror records with sessions whose transcript is absent from `present`.
+///
+/// Returns `(agent, source_path)` pairs, one per source, like [`history_at_risk`].
+#[must_use]
+pub fn history_at_risk_without_db(
+    files: &BTreeMap<String, FileEntry>,
+    mirror: Option<&crate::mirror::MirrorIndex>,
+    present: &[PathBuf],
+) -> Vec<(String, Option<String>)> {
+    // Keys are lossy strings: two paths that are not valid UTF-8 can share one. Such a present
+    // path cannot vouch for a recorded source, so it keeps nothing; at worst a rebuild is
+    // refused that `--allow-history-loss` can still force.
+    let keep: HashSet<String> = present
+        .iter()
+        .filter(|p| p.to_str().is_some())
+        .map(|p| manifest_key(p))
+        .collect();
+    let mut at_risk: BTreeMap<String, String> = BTreeMap::new();
+    for (key, entry) in files {
+        if !entry.sessions.is_empty() {
+            at_risk.insert(manifest_key(Path::new(key)), entry.agent.clone());
+        }
+    }
+    for snap in mirror.into_iter().flat_map(|m| m.snapshots.values()) {
+        if !snap.sessions.is_empty() {
+            at_risk
+                .entry(manifest_key(Path::new(&snap.source_path)))
+                .or_insert_with(|| snap.agent.clone());
+        }
+    }
+    at_risk
+        .into_iter()
+        .filter(|(path, _)| !keep.contains(path))
+        .map(|(path, agent)| (agent, Some(path)))
+        .collect()
+}
+
 /// Helper returning all valid agent names.
 #[must_use]
 pub fn default_agents() -> Vec<String> {
@@ -612,5 +650,81 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         let parsed: FileEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.mtime_ns, -9_876_543_210);
+    }
+
+    #[test]
+    fn history_without_db_lists_manifest_and_mirror_sources_that_are_gone() {
+        use crate::mirror::{MirrorIndex, SnapshotEntry};
+        let tmp = std::env::temp_dir();
+        let kept = tmp.join("ag-kept.jsonl");
+        let gone = tmp.join("ag-gone.jsonl");
+        let empty = tmp.join("ag-empty.jsonl");
+        let mirrored = tmp.join("ag-mirrored.jsonl");
+        let entry = |agent: &str, sessions: &[&str]| FileEntry {
+            agent: agent.to_string(),
+            size: 1,
+            mtime_ns: 1,
+            sessions: sessions.iter().map(|s| (*s).to_string()).collect(),
+            pruned: None,
+            pruned_at: None,
+        };
+        let files = BTreeMap::from([
+            (manifest_key(&kept), entry("claude_code", &["s1"])),
+            (manifest_key(&gone), entry("claude_code", &["s2"])),
+            (manifest_key(&empty), entry("codex", &[])),
+        ]);
+        let mut mirror = MirrorIndex::default();
+        for (path, agent) in [(&gone, "claude_code"), (&mirrored, "codex")] {
+            mirror.snapshots.insert(
+                manifest_key(path),
+                SnapshotEntry {
+                    source_key: manifest_key(path),
+                    source_path: path.display().to_string(),
+                    agent: agent.to_string(),
+                    size: 1,
+                    mtime_ns: 1,
+                    file_sha256: String::new(),
+                    chunks: Vec::new(),
+                    captured_at: String::new(),
+                    verified_at: None,
+                    sessions: vec!["m".to_string()],
+                    sidecars: Vec::new(),
+                },
+            );
+        }
+
+        let at_risk = history_at_risk_without_db(&files, Some(&mirror), std::slice::from_ref(&kept));
+        let mut expected = vec![
+            ("claude_code".to_string(), Some(manifest_key(&gone))),
+            ("codex".to_string(), Some(manifest_key(&mirrored))),
+        ];
+        expected.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(at_risk, expected);
+
+        assert!(history_at_risk_without_db(&files, None, &[kept, gone]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_present_path_cannot_hide_a_different_missing_source() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir();
+        let gone = dir.join(OsStr::from_bytes(b"ag-\xff.jsonl"));
+        let present = dir.join(OsStr::from_bytes(b"ag-\xfe.jsonl"));
+        assert_eq!(manifest_key(&gone), manifest_key(&present), "lossy keys collide");
+        let files = BTreeMap::from([(
+            manifest_key(&gone),
+            FileEntry {
+                agent: "claude_code".to_string(),
+                size: 1,
+                mtime_ns: 1,
+                sessions: vec!["s".to_string()],
+                pruned: None,
+                pruned_at: None,
+            },
+        )]);
+        let at_risk = history_at_risk_without_db(&files, None, &[present]);
+        assert_eq!(at_risk.len(), 1, "the missing source must still be at risk");
     }
 }

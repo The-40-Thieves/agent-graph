@@ -1062,3 +1062,234 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
     assert_eq!(store["bookmarks"][0]["session_id"], scoped.as_str());
     assert_eq!(store["bookmarks"][0]["step_id"], format!("{scoped}:0").as_str());
 }
+
+fn write_claude_session(dir: &std::path::Path, name: &str, session_id: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{session_id}"),
+                "sessionId": session_id,
+                "cwd": dir.display().to_string(),
+                "timestamp": "2026-12-08T10:00:00Z",
+                "message": { "role": "user", "content": "hello" }
+            })
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn extract_claude(out_dir: &std::path::Path, root: &std::path::Path, incremental: bool) -> std::process::Output {
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    let mut args = vec!["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--no-mirror", "--quiet"];
+    if incremental {
+        args.push("--incremental");
+    }
+    Command::new(env!("CARGO_BIN_EXE_agent-graph")).args(args).output().unwrap()
+}
+
+#[test]
+fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_restored() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "swap-a");
+    let gone = write_claude_session(&proj, "b.jsonl", "swap-b");
+    let db_path = out_dir.join("agentgraph.duckdb");
+
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+    assert!(
+        out_dir.join("agentgraph.duckdb.prev").is_file(),
+        "a swap over an existing database keeps it as the last good copy"
+    );
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+
+    // An interrupted legacy swap left the database under a backup name: it comes back.
+    let backup = out_dir.join(".agentgraph.bak-4242-1.duckdb");
+    std::fs::rename(&db_path, &backup).unwrap();
+    let restored = extract_claude(&out_dir, &root, true);
+    assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
+    assert!(
+        !String::from_utf8_lossy(&restored.stderr).contains("Restored"),
+        "--quiet silences the restore notice"
+    );
+    assert!(!backup.exists());
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+
+    // With the database gone and a transcript deleted, the manifest still knows the session.
+    std::fs::remove_file(&db_path).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let refused = extract_claude(&out_dir, &root, true);
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("REFUSING full rebuild"), "{stderr}");
+    assert!(stderr.contains("b.jsonl"), "{stderr}");
+    assert!(!db_path.exists());
+}
+
+#[test]
+fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let claude_root = tmp.path().join("claude_root");
+    let claude_proj = claude_root.join("projects").join("demo");
+    let codex_root = tmp.path().join("codex_root");
+    let codex_dir = codex_root.join("sessions").join("2026").join("12").join("08");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    write_claude_session(&claude_proj, "a.jsonl", "excl-a");
+    std::fs::write(
+        codex_dir.join("rollout-2026-12-08T10-00-00-excl.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-08T10:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "excl-cx", "cwd": tmp.path().display().to_string() }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-08T10:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "codex session" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = out_dir.display().to_string();
+    let root_cl = format!("claude_code={}", claude_root.display());
+    let root_cx = format!("codex={}", codex_root.display());
+    let extract = |incremental: bool| {
+        let mut args = vec![
+            "extract", "--out", &out, "--agents", "claude_code,codex", "--root", &root_cl,
+            "--root", &root_cx, "--no-mirror", "--quiet",
+        ];
+        if incremental {
+            args.push("--incremental");
+        }
+        Command::new(bin).args(args).output().unwrap()
+    };
+    assert!(extract(false).status.success());
+    let db_path = out_dir.join("agentgraph.duckdb");
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+    assert!(
+        Command::new(bin)
+            .args(["config", "exclude-agent", "codex", "--out", &out])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // With the database gone there are no archived rows to keep the excluded agent's sessions.
+    std::fs::remove_file(&db_path).unwrap();
+    let refused = extract(true);
+    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("codex"));
+}
+
+#[test]
+fn missing_db_with_an_unreadable_mirror_index_refuses_a_rebuild() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "mirror-a");
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    std::fs::remove_file(&db_path).unwrap();
+    let index = out_dir.join("mirror").join("index.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, "{ not json").unwrap();
+
+    let refused = extract_claude(&out_dir, &root, true);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains("mirror index"), "{stderr}");
+    assert!(!db_path.exists(), "nothing was rebuilt");
+}
+
+#[test]
+fn missing_db_refuses_an_archive_rebuild_that_leaves_snapshots_out() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "arch-a");
+    write_claude_session(&proj, "b.jsonl", "arch-b");
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    let mirrored = Command::new(bin)
+        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .output()
+        .unwrap();
+    assert!(mirrored.status.success(), "{}", String::from_utf8_lossy(&mirrored.stderr));
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    std::fs::remove_file(&db_path).unwrap();
+    let refused = Command::new(bin)
+        .args(["extract", "--out", &out, "--from-archive", "--limit", "1", "--quiet"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("REFUSING"), "{stderr}");
+    assert!(!db_path.exists(), "nothing was rebuilt");
+}
+
+#[test]
+fn missing_db_with_an_unreadable_manifest_refuses_a_rebuild() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "manifest-a");
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    let mirrored = Command::new(bin)
+        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .output()
+        .unwrap();
+    assert!(mirrored.status.success(), "{}", String::from_utf8_lossy(&mirrored.stderr));
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    std::fs::remove_file(&db_path).unwrap();
+    std::fs::write(out_dir.join("manifest.json"), "{ not json").unwrap();
+
+    for archive in [true, false] {
+        let mut args = vec!["extract", "--out", &out, "--quiet"];
+        if archive {
+            args.push("--from-archive");
+        } else {
+            args.extend(["--agents", "claude_code", "--root", &root_arg, "--incremental"]);
+        }
+        let refused = Command::new(bin).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "archive={archive}: {stderr}");
+        assert!(stderr.contains("manifest.json"), "archive={archive}: {stderr}");
+        assert!(!db_path.exists(), "archive={archive}: nothing was rebuilt");
+    }
+}

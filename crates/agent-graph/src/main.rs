@@ -32,7 +32,7 @@ use agent_graph_core::inventory::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
-    history_at_risk_for_source, load_manifest, manifest_key, merge_files, os_path_key,
+    history_at_risk_for_source, history_at_risk_without_db, load_manifest, manifest_key, merge_files, os_path_key,
     stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{
@@ -69,8 +69,9 @@ use agent_graph_core::session_ops::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    default_local_source_id, is_schema_v1, mark_pruned_flags, migrate_in_place,
-    partition_sessions_for_local_rebuild, print_report, write_store_meta,
+    default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
+    partition_sessions_for_local_rebuild, print_report, recover_interrupted_swap, recover_missing_db,
+    write_store_meta,
 };
 use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
@@ -1380,6 +1381,19 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         args.source_id.as_deref(),
     )?;
 
+    if recover_interrupted_swap(&db_path)? && !args.quiet {
+        eprintln!("Finished a database swap that an earlier run left interrupted.");
+    }
+    if let Some(backup) = recover_missing_db(&db_path)?
+        && !args.quiet
+    {
+        eprintln!(
+            "Restored {} from {}, left by an interrupted database swap.",
+            db_path.display(),
+            backup.display()
+        );
+    }
+
     if args.from_archive {
         return run_extract_from_archive(
             &args,
@@ -1463,6 +1477,28 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     } else {
         None
     };
+
+    if plan.full && !db_path.exists() && !args.allow_history_loss {
+        require_readable_manifest(&manifest_path, prior_manifest.is_some())?;
+        // No database to ask: the manifest and the mirror still list what earlier runs kept.
+        // Excluded agents' sources do not count as present: with no database there are no
+        // archived rows to keep, so the rebuild would drop their sessions.
+        let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        // An unreadable mirror must stop the run: it may be the only record of a session.
+        let mirror = load_mirror_index(&out_dir).context(
+            "the database is missing, and the mirror index is needed to tell which sessions \
+             a rebuild would drop; repair it, or pass --allow-history-loss to rebuild anyway",
+        )?;
+        let at_risk = history_at_risk_without_db(&prior_files, Some(&mirror), &planned);
+        if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
+            eprintln!(
+                "  The database is missing; these sessions are known from manifest.json and the mirror. \
+                 A previous database may still be at {}.",
+                last_good_db_path(&db_path).display()
+            );
+            return Ok(ExitCode::from(3));
+        }
+    }
 
     let guard = plan.full && db_path.exists() && !args.allow_history_loss;
     if guard {
@@ -1959,6 +1995,21 @@ fn load_provenance_and_source(
     Ok((cfg, source_id))
 }
 
+/// With no database to ask, the manifest is one of the two records of what earlier runs kept:
+/// one that exists but cannot be loaded may list sessions nothing else does, so it stops the
+/// run instead of counting as empty.
+fn require_readable_manifest(manifest_path: &Path, loaded: bool) -> anyhow::Result<()> {
+    if !loaded && manifest_path.exists() {
+        bail!(
+            "the database is missing and {} cannot be read (or is from another version), so the \
+             sessions it lists cannot be checked; repair it, or pass --allow-history-loss to \
+             rebuild anyway",
+            manifest_path.display()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_extract_from_archive(
     args: &ExtractArgs,
@@ -1997,14 +2048,31 @@ fn run_extract_from_archive(
         selected.truncate(lim);
     }
 
-    if db_path.exists() && !args.allow_history_loss {
+    if !args.allow_history_loss {
         let present: Vec<PathBuf> = selected
             .iter()
             .map(|(_, s)| PathBuf::from(&s.source_path))
             .collect();
-        let at_risk = history_at_risk(db_path, &present)?;
-        if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
-            return Ok(ExitCode::from(3));
+        if db_path.exists() {
+            let at_risk = history_at_risk(db_path, &present)?;
+            if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
+                return Ok(ExitCode::from(3));
+            }
+        } else {
+            // No database to ask: the manifest and the whole mirror, including the snapshots
+            // this selection leaves out, list what earlier runs kept.
+            let prior = load_manifest(manifest_path);
+            require_readable_manifest(manifest_path, prior.is_some())?;
+            let prior_files = prior.map(|m| m.files).unwrap_or_default();
+            let at_risk = history_at_risk_without_db(&prior_files, Some(&index), &present);
+            if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
+                eprintln!(
+                    "  The database is missing; these sessions are known from manifest.json and the mirror. \
+                     A previous database may still be at {}.",
+                    last_good_db_path(db_path).display()
+                );
+                return Ok(ExitCode::from(3));
+            }
         }
     }
 

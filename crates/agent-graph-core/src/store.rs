@@ -117,94 +117,294 @@ pub fn open_duckdb_readonly_resilient(db_path: &Path) -> anyhow::Result<Connecti
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed opening {}", db_path.display())))
 }
 
-fn replace_db_file_resilient(staging_path: &Path, db_path: &Path) -> anyhow::Result<()> {
-    let st_wal = wal_path(staging_path);
-    if st_wal.exists() {
-        let _ = std::fs::remove_file(&st_wal);
+/// Path of the last good database kept beside `db_path` by each swap.
+#[must_use]
+pub fn last_good_db_path(db_path: &Path) -> PathBuf {
+    if db_path.file_name().is_none() {
+        return db_path.with_file_name("agentgraph.duckdb.prev");
     }
+    with_suffix(db_path, ".prev")
+}
 
-    #[cfg(unix)]
-    {
-        let dst_wal = wal_path(db_path);
-        if dst_wal.exists() {
-            let _ = std::fs::remove_file(&dst_wal);
-        }
-        std::fs::rename(staging_path, db_path).with_context(|| {
+/// `path` with `suffix` appended to its last component, keeping every byte of `path`: a
+/// lossy rendering would name a different file when the path is not valid UTF-8.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(anyhow::Error::new(err).context(format!("removing {}", path.display()))),
+    }
+}
+
+/// Swap `staging_path` into `db_path` with one replacing rename, so `db_path` always names a
+/// complete database: a crash leaves either the old one or the new one, never neither.
+///
+/// The old database stays reachable as [`last_good_db_path`] (a hard link, so this copies
+/// nothing), and its WAL moves beside it: a WAL must never be replayed onto another database.
+fn replace_db_file_resilient(staging_path: &Path, db_path: &Path) -> anyhow::Result<()> {
+    const BACKOFFS_MS: [u64; 10] = [20, 40, 60, 100, 140, 180, 220, 250, 250, 250];
+
+    // A swap interrupted earlier may still hold the live database's WAL beside `.prev`:
+    // give it back before this swap clears `.prev`.
+    finish_interrupted_swap(db_path)?;
+    // Nothing is touched for a swap that cannot happen: the last good copy is only replaced
+    // once there is a new database to replace the live one with.
+    if !staging_path.is_file() {
+        anyhow::bail!(
+            "staging database {} is missing; {} and its last good copy were left as they were",
+            staging_path.display(),
+            db_path.display()
+        );
+    }
+    remove_if_exists(&wal_path(staging_path))?;
+
+    let prev_path = last_good_db_path(db_path);
+    let prev_wal = wal_path(&prev_path);
+    let dst_wal = wal_path(db_path);
+    let mut kept_prev = false;
+    let had_db = db_path.is_file();
+    if had_db {
+        remove_if_exists(&prev_path)?;
+        remove_if_exists(&prev_wal)?;
+        // Best effort: a filesystem without hard links still gets a safe swap, only no copy.
+        kept_prev = std::fs::hard_link(db_path, &prev_path).is_ok();
+    }
+    let marker = swap_marker_path(db_path);
+    if !had_db {
+        // A WAL with no database beside it belongs to no database this swap keeps: it must
+        // neither meet the new database nor replace the last good copy's WAL.
+        remove_if_exists(&dst_wal)?;
+    }
+    let moved_wal = had_db && dst_wal.is_file();
+    if moved_wal {
+        // Between moving the WAL and the rename, the live database has no WAL. The marker
+        // names the staging file, so [`recover_interrupted_swap`] can tell after a crash
+        // whether the rename happened and give the WAL back if it did not.
+        write_synced(&marker, &encode_swap_marker(staging_path))?;
+        std::fs::rename(&dst_wal, &prev_wal).with_context(|| {
             format!(
-                "atomically replacing {} with {}",
-                db_path.display(),
-                staging_path.display()
+                "moving {} aside before swapping in a new database",
+                dst_wal.display()
             )
         })?;
-        Ok(())
     }
 
-    #[cfg(not(unix))]
-    {
-        const BACKOFFS_MS: [u64; 10] = [20, 40, 60, 100, 140, 180, 220, 250, 250, 250];
-        let parent = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let backup_path = parent.join(format!(
-            ".agentgraph.bak-{}-{}.duckdb",
-            std::process::id(),
-            next_staging_seq()
-        ));
-
-        for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
-            let had_dst = db_path.exists();
-            if had_dst {
-                if backup_path.exists() {
-                    let _ = std::fs::remove_file(&backup_path);
+    for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
+        // `rename` replaces an existing destination on every platform (MoveFileExW with
+        // MOVEFILE_REPLACE_EXISTING on Windows), so there is no moment without a database.
+        match std::fs::rename(staging_path, db_path) {
+            Ok(()) => {
+                // The swap is done: cleanup failures must not report it as failed.
+                if moved_wal && !kept_prev {
+                    let _ = remove_if_exists(&prev_wal);
                 }
-                if let Err(err) = std::fs::rename(db_path, &backup_path) {
-                    let msg = err.to_string();
-                    if is_transient_db_lock_error(&msg) && idx + 1 < BACKOFFS_MS.len() {
-                        std::thread::sleep(Duration::from_millis(*delay));
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(err).context(format!(
-                        "moving existing {} to backup before swap",
-                        db_path.display()
-                    )));
-                }
+                let _ = remove_if_exists(&marker);
+                return Ok(());
             }
-
-            let dst_wal = wal_path(db_path);
-            if dst_wal.exists() {
-                let _ = std::fs::remove_file(&dst_wal);
-            }
-
-            match std::fs::rename(staging_path, db_path) {
-                Ok(()) => {
-                    if had_dst && backup_path.exists() {
-                        let _ = std::fs::remove_file(&backup_path);
-                    }
-                    return Ok(());
+            Err(err) => {
+                if is_transient_db_lock_error(&err.to_string()) && idx + 1 < BACKOFFS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(*delay));
+                    continue;
                 }
-                Err(err) => {
-                    if had_dst && backup_path.exists() {
-                        let _ = std::fs::rename(&backup_path, db_path);
+                let mut failure = anyhow::Error::new(err).context(format!(
+                    "renaming staging {} to {}",
+                    staging_path.display(),
+                    db_path.display()
+                ));
+                if moved_wal {
+                    match std::fs::rename(&prev_wal, &dst_wal) {
+                        Ok(()) => {
+                            let _ = remove_if_exists(&marker);
+                        }
+                        // The marker stays, so the next run gives the WAL back.
+                        Err(restore) => {
+                            failure = failure.context(format!(
+                                "and could not move its WAL back from {} to {}: {restore}",
+                                prev_wal.display(),
+                                dst_wal.display()
+                            ));
+                        }
                     }
-                    let msg = err.to_string();
-                    if is_transient_db_lock_error(&msg) && idx + 1 < BACKOFFS_MS.len() {
-                        std::thread::sleep(Duration::from_millis(*delay));
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(err).context(format!(
-                        "renaming staging {} to {}",
-                        staging_path.display(),
-                        db_path.display()
-                    )));
                 }
+                return Err(failure);
             }
         }
-        anyhow::bail!(
-            "exhausted retries swapping staging DB into {}",
-            db_path.display()
-        )
     }
+    unreachable!("the last attempt always returns")
+}
+
+/// Marker that exists only while a swap has moved the live database's WAL aside.
+fn swap_marker_path(db_path: &Path) -> PathBuf {
+    with_suffix(db_path, ".swap")
+}
+
+/// The staging path as the marker stores it: the path's own bytes (UTF-16LE on Windows), so
+/// recovery finds the same file even when a directory name is not valid UTF-8.
+fn encode_swap_marker(staging_path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        staging_path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        staging_path
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        staging_path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Inverse of [`encode_swap_marker`].
+fn decode_swap_marker(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut f = std::fs::File::create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Finish a swap that stopped after moving the live database's WAL aside.
+///
+/// If the staging database the marker names still exists, the rename never happened: the
+/// live database is still the old one, so its WAL moves back and the staging file goes.
+/// Otherwise the rename happened and the WAL rightly stays with `.prev`. Returns whether a
+/// marker was found. It takes the database writer lock, so it never undoes a swap another
+/// process is in the middle of; call it before anything writes to the database.
+pub fn recover_interrupted_swap(db_path: &Path) -> anyhow::Result<bool> {
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
+    finish_interrupted_swap(db_path)
+}
+
+/// [`recover_interrupted_swap`] for a caller that already holds the writer lock.
+fn finish_interrupted_swap(db_path: &Path) -> anyhow::Result<bool> {
+    let marker = swap_marker_path(db_path);
+    let staging = match std::fs::read(&marker) {
+        Ok(bytes) => decode_swap_marker(&bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // The marker is the only record that the live database's WAL was moved aside:
+        // carrying on as if there were none could let the next swap delete that WAL.
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "reading swap marker {}, which records a swap that moved the live database's \
+                 WAL aside",
+                marker.display()
+            )));
+        }
+    };
+    let prev_wal = wal_path(&last_good_db_path(db_path));
+    let live_wal = wal_path(db_path);
+    let rename_never_happened = !staging.as_os_str().is_empty() && staging.is_file();
+    if rename_never_happened && prev_wal.is_file() && !live_wal.exists() {
+        std::fs::rename(&prev_wal, &live_wal).with_context(|| {
+            format!(
+                "giving {} its WAL back from {} after an interrupted swap",
+                db_path.display(),
+                prev_wal.display()
+            )
+        })?;
+    }
+    if rename_never_happened {
+        let _ = remove_if_exists(&wal_path(&staging));
+        let _ = remove_if_exists(&staging);
+    }
+    remove_if_exists(&marker)?;
+    Ok(true)
+}
+
+/// Legacy swaps (before the single-rename swap) moved the live database to
+/// `.agentgraph.bak-<pid>-<seq>.duckdb` first; a crash there left no database at all.
+fn legacy_backups(db_path: &Path) -> Vec<PathBuf> {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(".agentgraph.bak-")
+                && name.ends_with(".duckdb")
+                && e.file_type().is_ok_and(|t| t.is_file())
+        })
+        .map(|e| {
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (mtime, e.path())
+        })
+        .collect();
+    found.sort();
+    found.into_iter().rev().map(|(_, p)| p).collect()
+}
+
+/// When `db_path` is missing because a legacy swap was interrupted, move its backup back.
+///
+/// Restores the newest `.agentgraph.bak-*.duckdb` and returns its path, or `None` when the
+/// database exists or no backup is left. It never restores [`last_good_db_path`]: the
+/// current swap cannot leave the database missing, so a missing database next to that copy
+/// was deleted on purpose. It holds the database writer lock, so two processes never move
+/// the same backup.
+pub fn recover_missing_db(db_path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if db_path.exists() {
+        return Ok(None);
+    }
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
+    // Another process may have restored it while this one waited for the lock.
+    if db_path.exists() {
+        return Ok(None);
+    }
+    let Some(src) = legacy_backups(db_path).into_iter().next() else {
+        return Ok(None);
+    };
+    let src_wal = wal_path(&src);
+    if src_wal.is_file() {
+        std::fs::rename(&src_wal, wal_path(db_path)).with_context(|| {
+            format!("restoring {} beside {}", src_wal.display(), db_path.display())
+        })?;
+    }
+    std::fs::rename(&src, db_path)
+        .with_context(|| format!("restoring {} from {}", db_path.display(), src.display()))?;
+    Ok(Some(src))
 }
 
 pub const TABLES: [&str; 4] = ["sessions", "steps", "tool_calls", "file_touches"];
@@ -903,7 +1103,7 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.wal", db_path.display()))
+    with_suffix(db_path, ".wal")
 }
 
 fn delete_stale_sessions(
@@ -1111,6 +1311,7 @@ impl IncrementalStreamLoader {
     /// file locks, never bypassing active RW writers) and begin a single incremental transaction.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
         let writer_lock = DbWriterLockGuard::acquire(db_path)?;
+        finish_interrupted_swap(db_path)?;
         let (con, staging_path) = match Connection::open(db_path) {
             Ok(c) => (c, None),
             Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
@@ -1786,5 +1987,264 @@ mod tests {
             1
         );
         assert_eq!(history_at_risk_sources(&v1_db).unwrap().len(), 1);
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn swap_replaces_the_db_and_keeps_the_old_one_with_its_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(wal_path(&db), "old-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+        std::fs::write(wal_path(&staging), "staging-wal").unwrap();
+
+        replace_db_file_resilient(&staging, &db).unwrap();
+
+        let prev = last_good_db_path(&db);
+        assert_eq!(read(&db), "new");
+        assert!(!wal_path(&db).exists(), "the old WAL must not meet the new database");
+        assert_eq!(read(&prev), "old");
+        assert_eq!(read(&wal_path(&prev)), "old-wal");
+        assert!(!staging.exists());
+        assert!(!wal_path(&staging).exists());
+
+        // The next swap replaces the last good copy with the database it displaces.
+        std::fs::write(&staging, "newer").unwrap();
+        replace_db_file_resilient(&staging, &db).unwrap();
+        assert_eq!(read(&db), "newer");
+        assert_eq!(read(&prev), "new");
+        assert!(!wal_path(&prev).exists(), "a stale WAL must not follow the next copy");
+    }
+
+    #[test]
+    fn failed_swap_leaves_the_db_and_its_wal_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(wal_path(&db), "old-wal").unwrap();
+
+        let missing = tmp.path().join("missing-staging.duckdb");
+        replace_db_file_resilient(&missing, &db).unwrap_err();
+
+        assert_eq!(read(&db), "old");
+        assert_eq!(read(&wal_path(&db)), "old-wal");
+    }
+
+    #[test]
+    fn swap_into_an_empty_dir_creates_the_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        std::fs::write(&staging, "new").unwrap();
+        replace_db_file_resilient(&staging, &db).unwrap();
+        assert_eq!(read(&db), "new");
+        assert!(!last_good_db_path(&db).exists());
+    }
+
+    #[test]
+    fn recover_restores_the_newest_legacy_backup_only_when_the_db_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let older = tmp.path().join(".agentgraph.bak-1-1.duckdb");
+        let newer = tmp.path().join(".agentgraph.bak-2-1.duckdb");
+        std::fs::write(&older, "older").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&newer, "newer").unwrap();
+        std::fs::write(wal_path(&newer), "newer-wal").unwrap();
+
+        assert_eq!(recover_missing_db(&db).unwrap(), Some(newer.clone()));
+        assert_eq!(read(&db), "newer");
+        assert_eq!(read(&wal_path(&db)), "newer-wal");
+        assert!(!newer.exists());
+        assert!(older.exists(), "older backups are left for the user");
+
+        // With the database present, nothing moves.
+        assert_eq!(recover_missing_db(&db).unwrap(), None);
+        assert_eq!(read(&db), "newer");
+    }
+
+    #[test]
+    fn recover_leaves_a_deliberately_deleted_db_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        std::fs::write(last_good_db_path(&db), "prev").unwrap();
+        assert_eq!(recover_missing_db(&db).unwrap(), None);
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn interrupted_swap_before_the_rename_gives_the_live_db_its_wal_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        let prev = last_good_db_path(&db);
+        // The state a crash leaves between moving the WAL aside and the rename.
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+        std::fs::write(swap_marker_path(&db), encode_swap_marker(&staging)).unwrap();
+
+        assert!(recover_interrupted_swap(&db).unwrap());
+        assert_eq!(read(&db), "old");
+        assert_eq!(read(&wal_path(&db)), "old-wal");
+        assert!(!wal_path(&prev).exists());
+        assert!(!staging.exists(), "the unswapped staging database is dropped");
+        assert!(!swap_marker_path(&db).exists());
+        assert!(!recover_interrupted_swap(&db).unwrap(), "nothing left to recover");
+    }
+
+    #[test]
+    fn interrupted_swap_after_the_rename_leaves_the_wal_with_the_last_good_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        let prev = last_good_db_path(&db);
+        // The state a crash leaves after the rename, before the marker is removed.
+        std::fs::write(&db, "new").unwrap();
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        std::fs::write(swap_marker_path(&db), encode_swap_marker(&staging)).unwrap();
+
+        assert!(recover_interrupted_swap(&db).unwrap());
+        assert_eq!(read(&db), "new");
+        assert!(!wal_path(&db).exists(), "the old WAL must not meet the new database");
+        assert_eq!(read(&wal_path(&prev)), "old-wal");
+        assert!(!swap_marker_path(&db).exists());
+    }
+
+    #[test]
+    fn a_completed_swap_leaves_no_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(wal_path(&db), "old-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+        replace_db_file_resilient(&staging, &db).unwrap();
+        assert!(!swap_marker_path(&db).exists());
+        let missing = tmp.path().join("missing.duckdb");
+        std::fs::write(wal_path(&db), "new-wal").unwrap();
+        replace_db_file_resilient(&missing, &db).unwrap_err();
+        assert!(!swap_marker_path(&db).exists(), "a failed swap that restored its WAL");
+        assert_eq!(read(&wal_path(&db)), "new-wal");
+    }
+
+    #[test]
+    fn an_unreadable_swap_marker_stops_recovery_instead_of_dropping_the_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let prev = last_good_db_path(&db);
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        // A marker that exists but cannot be read as a file.
+        std::fs::create_dir(swap_marker_path(&db)).unwrap();
+
+        let err = recover_interrupted_swap(&db).unwrap_err();
+        assert!(format!("{err:#}").contains("swap marker"), "{err:#}");
+        let staging = tmp.path().join("staging.duckdb");
+        std::fs::write(&staging, "new").unwrap();
+        replace_db_file_resilient(&staging, &db).unwrap_err();
+        assert_eq!(read(&wal_path(&prev)), "old-wal", "the moved WAL is never deleted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupted_swap_under_a_non_utf8_directory_gives_the_wal_back() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"store-\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("agentgraph.duckdb");
+        let staging = dir.join("staging.duckdb");
+        let prev = last_good_db_path(&db);
+        assert!(prev.starts_with(&dir) && wal_path(&db).starts_with(&dir));
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+        std::fs::write(swap_marker_path(&db), encode_swap_marker(&staging)).unwrap();
+
+        assert!(recover_interrupted_swap(&db).unwrap());
+        assert_eq!(read(&wal_path(&db)), "old-wal");
+        assert!(!staging.exists());
+        assert!(!swap_marker_path(&db).exists());
+    }
+
+    #[test]
+    fn swap_markers_round_trip_the_staging_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("dir with spaces").join("st\u{e9}ging.duckdb");
+        assert_eq!(decode_swap_marker(&encode_swap_marker(&staging)), staging);
+    }
+
+    #[test]
+    fn concurrent_recoveries_restore_a_legacy_backup_once() {
+        for _ in 0..10 {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = tmp.path().join("agentgraph.duckdb");
+            let backup = tmp.path().join(".agentgraph.bak-1-1.duckdb");
+            std::fs::write(&backup, "backup").unwrap();
+            std::fs::write(wal_path(&backup), "backup-wal").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (db, barrier) = (db.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        recover_missing_db(&db)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let restored = results
+                .iter()
+                .map(|r| r.as_ref().expect("neither recovery fails"))
+                .filter(|r| r.is_some())
+                .count();
+            assert_eq!(restored, 1);
+            assert_eq!(read(&db), "backup");
+            assert_eq!(read(&wal_path(&db)), "backup-wal");
+        }
+    }
+
+    #[test]
+    fn a_swap_over_a_missing_db_keeps_the_last_good_copys_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let staging = tmp.path().join("staging.duckdb");
+        let prev = last_good_db_path(&db);
+        std::fs::write(&prev, "old").unwrap();
+        std::fs::write(wal_path(&prev), "old-wal").unwrap();
+        std::fs::write(wal_path(&db), "orphan-wal").unwrap();
+        std::fs::write(&staging, "new").unwrap();
+
+        replace_db_file_resilient(&staging, &db).unwrap();
+        assert_eq!(read(&db), "new");
+        assert!(!wal_path(&db).exists(), "the orphan WAL never meets the new database");
+        assert_eq!(read(&prev), "old");
+        assert_eq!(read(&wal_path(&prev)), "old-wal");
+    }
+
+    #[test]
+    fn a_swap_with_no_staging_database_keeps_the_older_last_good_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let prev = last_good_db_path(&db);
+        std::fs::write(&db, "live").unwrap();
+        std::fs::write(&prev, "older").unwrap();
+        std::fs::write(wal_path(&prev), "older-wal").unwrap();
+
+        let err = replace_db_file_resilient(&tmp.path().join("missing.duckdb"), &db).unwrap_err();
+        assert!(format!("{err:#}").contains("staging database"), "{err:#}");
+        assert_eq!(read(&db), "live");
+        assert_eq!(read(&prev), "older");
+        assert_eq!(read(&wal_path(&prev)), "older-wal");
     }
 }
