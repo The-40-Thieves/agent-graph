@@ -261,13 +261,18 @@ pub fn save_mirror_index_and_release(
     let _lock = lock_mirror_index(out_dir)?;
     let mut stats = ReleaseStats::default();
     let mut merged = load_mirror_index(out_dir)?;
-    if index.origin != IndexOrigin::Missing && merged.origin == IndexOrigin::Missing {
-        bail!(
+    match (index.origin, merged.origin) {
+        (IndexOrigin::Index, IndexOrigin::Missing | IndexOrigin::Backup) => bail!(
             "mirror index {} vanished after it was loaded; refusing to save over it, which \
              would drop every snapshot this run did not capture",
             mirror_index_path(out_dir).display()
-        );
+        ),
+        (_, IndexOrigin::Backup) => bail!("{}", lost_index_message(out_dir, "save")),
+        _ => {}
     }
+    // The index on disk becomes the backup: keep its chunks until the next save rotates it.
+    let new_backup_refs = chunk_refs(&merged);
+    let old_backup_refs = backup_chunk_refs(out_dir);
     let mut replaced = std::mem::take(&mut index.pending.replaced_chunks);
     for (key, chunk_size) in std::mem::take(&mut index.pending.captured) {
         let Some(mut entry) = index.snapshots.get(&key).cloned() else {
@@ -305,8 +310,10 @@ pub fn save_mirror_index_and_release(
     index.version = merged.version;
     index.snapshots = merged.snapshots;
     index.origin = IndexOrigin::Index;
+    // Chunks only the rotated-out backup still held are released now.
+    replaced.extend(old_backup_refs);
     index.pending.replaced_chunks = replaced;
-    delete_unreferenced(out_dir, index, &HashSet::new(), &mut stats);
+    delete_unreferenced(out_dir, index, &new_backup_refs, &mut stats);
     Ok(stats)
 }
 
@@ -320,13 +327,37 @@ pub fn release_replaced_chunks(out_dir: &Path, index: &mut MirrorIndex) -> anyho
         return Ok(stats);
     }
     let _lock = lock_mirror_index(out_dir)?;
-    let on_disk: HashSet<String> = load_mirror_index(out_dir)?
+    let mut on_disk = chunk_refs(&load_mirror_index(out_dir)?);
+    on_disk.extend(backup_chunk_refs(out_dir));
+    delete_unreferenced(out_dir, index, &on_disk, &mut stats);
+    Ok(stats)
+}
+
+fn chunk_refs(index: &MirrorIndex) -> HashSet<String> {
+    index
         .snapshots
         .values()
         .flat_map(|s| snapshot_chunk_hashes(s).map(str::to_string))
-        .collect();
-    delete_unreferenced(out_dir, index, &on_disk, &mut stats);
-    Ok(stats)
+        .collect()
+}
+
+/// Chunks `index.json.bak` references. An unreadable backup protects nothing.
+fn backup_chunk_refs(out_dir: &Path) -> HashSet<String> {
+    std::fs::read_to_string(mirror_index_backup_path(out_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<MirrorIndex>(&text).ok())
+        .map(|b| chunk_refs(&b))
+        .unwrap_or_default()
+}
+
+fn lost_index_message(out_dir: &Path, action: &str) -> String {
+    format!(
+        "refusing to {action}: {} is missing and {} is one save behind it, so the snapshots of \
+         that last save are not listed anywhere. Restore {0}, or copy {1} over it to accept \
+         losing them.",
+        mirror_index_path(out_dir).display(),
+        mirror_index_backup_path(out_dir).display()
+    )
 }
 
 /// Delete pending chunks that neither `index` nor `also_referenced` names. Call it holding the
@@ -506,6 +537,14 @@ pub fn save_mirror_index(out_dir: &Path, index: &MirrorIndex) -> anyhow::Result<
     atomic_write_bytes(&path, &body)
 }
 
+/// Save `index` as both `index.json` and its backup, for a prune or forget: their deletions
+/// are deliberate, so the backup must not keep listing the snapshots whose chunks go next.
+fn save_mirror_index_without_history(out_dir: &Path, index: &MirrorIndex) -> anyhow::Result<()> {
+    let body = serde_json::to_vec_pretty(index)?;
+    atomic_write_bytes(&mirror_index_path(out_dir), &body)?;
+    atomic_write_bytes(&mirror_index_backup_path(out_dir), &body)
+}
+
 /// Refuse to delete chunks as orphans when no index was found but chunks exist: with the
 /// index lost, every chunk looks unreferenced, and they may hold the only copy of transcripts
 /// deleted since.
@@ -514,6 +553,9 @@ fn require_index_for_chunk_deletion(
     index: &MirrorIndex,
     chunks_on_disk: usize,
 ) -> anyhow::Result<()> {
+    if index.origin == IndexOrigin::Backup {
+        bail!("{}", lost_index_message(out_dir, "prune"));
+    }
     if index.origin == IndexOrigin::Missing && chunks_on_disk > 0 {
         bail!(
             "refusing to prune: {} holds {chunks_on_disk} chunks but neither {} nor {} exists, \
@@ -814,7 +856,12 @@ fn commit_verify_outcomes(
             Err(err) => report.failed.push((key, err)),
         }
     }
-    save_mirror_index(out_dir, &index)?;
+    // Stamping `verified_at` changes no chunks: rewrite the index in place and leave the
+    // backup (and the chunks it protects) as the last real save left them. An index read
+    // from the backup is reported on but never written back as `index.json`.
+    if index.origin != IndexOrigin::Backup {
+        atomic_write_bytes(&mirror_index_path(out_dir), &serde_json::to_vec_pretty(&index)?)?;
+    }
     Ok(report)
 }
 
@@ -1162,7 +1209,7 @@ pub fn plan_forget(
             for k in &matched_sources {
                 index.snapshots.remove(k);
             }
-            save_mirror_index(out_dir, &index)?;
+            save_mirror_index_without_history(out_dir, &index)?;
         }
         for hash in &orphan_chunks {
             if let Some((path, _)) = disk_chunks.get(hash) {
@@ -1298,7 +1345,7 @@ pub fn plan_mirror_prune_bytes(
             index.snapshots.remove(key);
         }
         if mirror_index_path(out_dir).exists() || !matched_sources.is_empty() {
-            save_mirror_index(out_dir, &index)?;
+            save_mirror_index_without_history(out_dir, &index)?;
         }
         for hash in &orphan_chunks {
             if let Some((path, _)) = disk_chunks.get(hash) {
@@ -1481,15 +1528,15 @@ mod tests {
         // Two processes load the same index.
         let mut a = load_mirror_index(&out).unwrap();
         let mut b = load_mirror_index(&out).unwrap();
-        // A captures a new `x` and releases the old tail chunk.
+        // A captures a new `x`; the backup keeps the old chunks until the next save.
         std::fs::write(&x, vec![b'B'; chunk_sz + 10]).unwrap();
         let (new_x, _) =
             capture_file_into_index_with_chunk_size(&mut a, &out, "codex", &x, &[], chunk_sz).unwrap();
-        assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 2);
-        // B, still holding the old `x`, captures `y` and saves.
+        assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 0);
+        // B, still holding the old `x`, captures `y` and saves, rotating the old `x` out.
         std::fs::write(&y, b"y").unwrap();
         capture_file_into_index_with_chunk_size(&mut b, &out, "codex", &y, &[], chunk_sz).unwrap();
-        save_mirror_index_and_release(&out, &mut b).unwrap();
+        assert_eq!(save_mirror_index_and_release(&out, &mut b).unwrap().chunks_deleted, 2);
 
         let saved = load_mirror_index(&out).unwrap();
         assert_eq!(saved.snapshots.len(), 2);
@@ -1518,9 +1565,11 @@ mod tests {
         let (y_snap, st) =
             capture_file_into_index_with_chunk_size(&mut b, &out, "codex", &y, &[], chunk_sz).unwrap();
         assert_eq!((st.chunks_reused, y_snap.chunks.clone()), (1, old_x.chunks.clone()));
-        // A replaces `x` and, as nothing saved references the old chunk, deletes it.
+        // A replaces `x`; its next save rotates the old chunk out of the backup and, as
+        // nothing saved references it any more, deletes it.
         std::fs::write(&x, b"new bytes").unwrap();
         capture_file_into_index_with_chunk_size(&mut a, &out, "codex", &x, &[], chunk_sz).unwrap();
+        assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 0);
         assert_eq!(save_mirror_index_and_release(&out, &mut a).unwrap().chunks_deleted, 1);
         assert!(!chunk_path(&out, &old_x.chunks[0]).unwrap().exists());
 
@@ -1543,6 +1592,8 @@ mod tests {
         save_mirror_index_and_release(&out, &mut index).unwrap();
         std::fs::write(&src, b"second").unwrap();
         capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
+        // This save keeps the old chunk for the backup; the next one rotates it out.
+        save_mirror_index_and_release(&out, &mut index).unwrap();
 
         let old_path = chunk_path(&out, &old.chunks[0]).unwrap();
         // Windows: an open handle that does not share delete access blocks removal.
@@ -1607,7 +1658,10 @@ mod tests {
         let (new, _) =
             capture_file_into_index_with_chunk_size(&mut index, &out, "codex", &src, &[], chunk_sz).unwrap();
         save_mirror_index_and_release(&out, &mut index).unwrap();
-        assert!(!chunk_path(&out, &old.chunks[1]).unwrap().exists());
+        assert!(
+            chunk_path(&out, &old.chunks[1]).unwrap().exists(),
+            "the backup keeps the old tail until the next save"
+        );
 
         let report = commit_verify_outcomes(&out, outcomes, "2026-12-19T00:00:00+00:00").unwrap();
         assert_eq!(report.verified, 0);
@@ -1952,5 +2006,92 @@ mod tests {
         let err = save_mirror_index_and_release(&out, &mut index).unwrap_err();
         assert!(format!("{err:#}").contains("vanished"), "{err:#}");
         assert!(!mirror_index_path(&out).exists(), "nothing is saved over the lost index");
+    }
+
+    fn read_backup(out: &Path) -> MirrorIndex {
+        serde_json::from_str(&std::fs::read_to_string(mirror_index_backup_path(out)).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn every_save_replaces_the_existing_backup() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        for (i, body) in ["one", "two", "three"].iter().enumerate() {
+            let f = tmp.path().join(format!("s{i}.jsonl"));
+            std::fs::write(&f, body.as_bytes()).unwrap();
+            capture_file(&out, "codex", &f, &[format!("s{i}")]).unwrap();
+        }
+        // The third save renamed a new backup over an existing one.
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 3);
+        assert_eq!(read_backup(&out).snapshots.len(), 2);
+    }
+
+    #[test]
+    fn an_index_read_from_its_backup_is_never_pruned_or_saved_over() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let a = tmp.path().join("a.jsonl");
+        let b = tmp.path().join("b.jsonl");
+        let c = tmp.path().join("c.jsonl");
+        std::fs::write(&a, b"transcript a").unwrap();
+        std::fs::write(&b, b"transcript b, only in the lost index").unwrap();
+        std::fs::write(&c, b"transcript c").unwrap();
+        capture_file(&out, "codex", &a, &["a".to_string()]).unwrap();
+        capture_file(&out, "codex", &b, &["b".to_string()]).unwrap();
+        std::fs::remove_file(mirror_index_path(&out)).unwrap();
+        assert_eq!(load_mirror_index(&out).unwrap().origin, IndexOrigin::Backup);
+
+        let prune = plan_mirror_prune_bytes(&out, None, None, true, None).unwrap_err();
+        assert!(format!("{prune:#}").contains("refusing to prune"), "{prune:#}");
+        let forget = plan_forget(&out, "*", true, None).unwrap_err();
+        assert!(format!("{forget:#}").contains("refusing to prune"), "{forget:#}");
+        let save = capture_file(&out, "codex", &c, &["c".to_string()]).unwrap_err();
+        assert!(format!("{save:#}").contains("refusing to save"), "{save:#}");
+
+        assert_eq!(collect_disk_chunks(&out).len(), 3, "b's chunk survives");
+        assert!(!mirror_index_path(&out).exists(), "the stale backup is not saved as the index");
+        verify_all(&out).unwrap();
+        assert!(!mirror_index_path(&out).exists(), "verify does not reconcile it either");
+    }
+
+    #[test]
+    fn the_backup_keeps_its_chunks_until_the_next_save_rotates_it_out() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let f = tmp.path().join("s.jsonl");
+        std::fs::write(&f, b"version one").unwrap();
+        capture_file(&out, "codex", &f, &["s".to_string()]).unwrap();
+        std::fs::write(&f, b"version two, a changed transcript").unwrap();
+        capture_file(&out, "codex", &f, &["s".to_string()]).unwrap();
+
+        let backup = read_backup(&out);
+        let old = backup.snapshots.values().next().unwrap();
+        assert_eq!(read_snapshot_bytes(&out, old).unwrap(), b"version one");
+        assert_eq!(collect_disk_chunks(&out).len(), 2);
+
+        std::fs::write(&f, b"version three").unwrap();
+        capture_file(&out, "codex", &f, &["s".to_string()]).unwrap();
+        // Version one is in neither the index nor the new backup: released, not leaked.
+        assert_eq!(collect_disk_chunks(&out).len(), 2);
+        let backup = read_backup(&out);
+        let prev = backup.snapshots.values().next().unwrap();
+        assert_eq!(read_snapshot_bytes(&out, prev).unwrap(), b"version two, a changed transcript");
+    }
+
+    #[test]
+    fn prune_leaves_a_backup_that_matches_the_pruned_index() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        let a = tmp.path().join("a.jsonl");
+        let b = tmp.path().join("b.jsonl");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        capture_file(&out, "codex", &a, &["a".to_string()]).unwrap();
+        capture_file(&out, "codex", &b, &["b".to_string()]).unwrap();
+        plan_mirror_prune_bytes(&out, None, Some(0), true, None).unwrap();
+        assert_eq!(load_mirror_index(&out).unwrap().snapshots.len(), 0);
+        assert_eq!(read_backup(&out).snapshots.len(), 0);
+        assert_eq!(collect_disk_chunks(&out).len(), 0);
     }
 }

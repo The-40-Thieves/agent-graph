@@ -56,9 +56,20 @@ pub(crate) fn keep_backup(path: &Path, backup: &Path) -> anyhow::Result<()> {
         .into_temp_path();
     std::fs::remove_file(&tmp).ok();
     if std::fs::hard_link(path, &tmp).is_err() {
-        std::fs::copy(path, &tmp)
-            .with_context(|| format!("copying {} to {}", path.display(), tmp.display()))?;
+        match std::fs::copy(path, &tmp) {
+            Ok(_) => {}
+            // `path` went away after the check: there is nothing to keep.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.exists() => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("copying {} to {}", path.display(), tmp.display())));
+            }
+        }
     }
+    // `rename` replaces an existing backup on every platform (MoveFileExW with
+    // MOVEFILE_REPLACE_EXISTING on Windows).
     std::fs::rename(&tmp, backup)
         .with_context(|| format!("replacing {}", backup.display()))?;
     tmp.keep().ok();
