@@ -921,7 +921,7 @@ struct HooksInstallCliArgs {
     no_claude: bool,
     #[arg(long)]
     no_scheduler: bool,
-    #[arg(long, default_value = "15")]
+    #[arg(long, default_value = "60")]
     interval_minutes: u32,
     #[arg(long)]
     nightly_verify: bool,

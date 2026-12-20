@@ -302,3 +302,8 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
         .unwrap();
     assert!(ps_runner.contains("win''s path"));
 }
+
+#[test]
+fn scheduler_defaults_to_hourly() {
+    assert_eq!(HooksInstallOptions::default().interval_minutes, 60);
+}
