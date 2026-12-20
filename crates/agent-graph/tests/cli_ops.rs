@@ -1118,7 +1118,10 @@ fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_res
     std::fs::rename(&db_path, &backup).unwrap();
     let restored = extract_claude(&out_dir, &root, true);
     assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
-    assert!(String::from_utf8_lossy(&restored.stderr).contains("Restored"));
+    assert!(
+        !String::from_utf8_lossy(&restored.stderr).contains("Restored"),
+        "--quiet silences the restore notice"
+    );
     assert!(!backup.exists());
     assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
 
@@ -1197,4 +1200,28 @@ fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
     let refused = extract(true);
     assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("codex"));
+}
+
+#[test]
+fn missing_db_with_an_unreadable_mirror_index_refuses_a_rebuild() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "mirror-a");
+    assert!(extract_claude(&out_dir, &root, false).status.success());
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    std::fs::remove_file(&db_path).unwrap();
+    let index = out_dir.join("mirror").join("index.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, "{ not json").unwrap();
+
+    let refused = extract_claude(&out_dir, &root, true);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains("mirror index"), "{stderr}");
+    assert!(!db_path.exists(), "nothing was rebuilt");
 }

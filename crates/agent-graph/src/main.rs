@@ -1380,7 +1380,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if recover_interrupted_swap(&db_path)? && !args.quiet {
         eprintln!("Finished a database swap that an earlier run left interrupted.");
     }
-    if let Some(backup) = recover_missing_db(&db_path)? {
+    if let Some(backup) = recover_missing_db(&db_path)?
+        && !args.quiet
+    {
         eprintln!(
             "Restored {} from {}, left by an interrupted database swap.",
             db_path.display(),
@@ -1477,8 +1479,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         // Excluded agents' sources do not count as present: with no database there are no
         // archived rows to keep, so the rebuild would drop their sessions.
         let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
-        let mirror = load_mirror_index(&out_dir).ok();
-        let at_risk = history_at_risk_without_db(&prior_files, mirror.as_ref(), &planned);
+        // An unreadable mirror must stop the run: it may be the only record of a session.
+        let mirror = load_mirror_index(&out_dir).context(
+            "the database is missing, and the mirror index is needed to tell which sessions \
+             a rebuild would drop; repair it, or pass --allow-history-loss to rebuild anyway",
+        )?;
+        let at_risk = history_at_risk_without_db(&prior_files, Some(&mirror), &planned);
         if refuse_rebuild(&at_risk, &plan.reason, "on disk") {
             eprintln!(
                 "  The database is missing; these sessions are known from manifest.json and the mirror. \
