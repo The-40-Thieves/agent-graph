@@ -4,7 +4,7 @@ use agent_graph_core::git_anchor::{
 use agent_graph_core::git_hooks::sign_git_note_payload;
 use agent_graph_core::host::{
     verify_evidence_pack, ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext,
-    LocalDuckDbStore, LocalIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity,
+    Identity, LocalDuckDbStore, LocalIdentity, LocalWriterIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity,
     StaticKeySpec,
 };
 use agent_graph_core::inventory::{set_lesson_state, LessonLifecycleState};
@@ -1773,10 +1773,10 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
 
     // The local stdio caller reads every root, even one that names other subjects, but
     // changes nothing unless the host opted in to writes.
-    let local = |identity: LocalIdentity| {
+    let local = |identity: Arc<dyn Identity>| {
         McpService::new(
             HostContext {
-                identity: Arc::new(identity),
+                identity,
                 roots: Arc::new(ConfigRootRegistry::from_roots(vec![RegisteredRoot {
                     id: "root-a".to_string(),
                     path: repo_a.to_string_lossy().into_owned(),
@@ -1798,7 +1798,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
         candidate_id: Some("lesson-repo-a-1".to_string()),
         ..Default::default()
     };
-    let read_only = local(LocalIdentity::default());
+    let read_only = local(Arc::new(LocalIdentity::default()));
     let listed = read_only.lessons(&LessonsRequest {
         root_id: Some("root-a".to_string()),
         ..Default::default()
@@ -1808,7 +1808,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
     let denied = read_only.lessons(&lifecycle("deprecate"));
     assert_eq!(denied.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
 
-    let writer = local(LocalIdentity::with_writes());
+    let writer = local(Arc::new(LocalWriterIdentity::default()));
     let refused = writer.lessons(&lifecycle("verify"));
     assert_eq!(refused.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
     let deprecated = writer.lessons(&lifecycle("deprecate"));

@@ -2,7 +2,7 @@
 
 use agent_graph_core::adapters::home_dir;
 use agent_graph_core::host::{
-    ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, LocalIdentity,
+    ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, LocalWriterIdentity,
     StaticKeyIdentity,
     StaticKeySpec,
 };
@@ -60,7 +60,7 @@ fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> 
 
     // The local caller is read-only unless the host opts in to writes.
     if env_flag("AGENT_GRAPH_MCP_ALLOW_WRITES") {
-        ctx = ctx.with_identity(Arc::new(LocalIdentity::with_writes()));
+        ctx = ctx.with_identity(Arc::new(LocalWriterIdentity::default()));
     }
 
     if let Some(roots_override) = std::env::var_os("AGENT_GRAPH_ROOTS_CONFIG") {

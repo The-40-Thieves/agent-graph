@@ -42,47 +42,54 @@ pub trait Identity: Send + Sync {
 
 /// Default local caller identity when running standalone without authentication.
 ///
-/// The local caller reads every registered root but writes nothing unless `allow_writes` is
-/// set: an agent on the other end of the stdio MCP acts on transcript text that others can
-/// influence, so a write it makes must be opted into.
+/// The local caller reads every registered root but writes nothing: an agent on the other end
+/// of the stdio MCP acts on transcript text that others can influence, so a write it makes
+/// must be opted into with [`LocalWriterIdentity`].
 #[derive(Debug, Clone)]
 pub struct LocalIdentity {
     pub subject: String,
-    pub allow_writes: bool,
 }
 
 impl Default for LocalIdentity {
     fn default() -> Self {
         Self {
             subject: "local".to_string(),
-            allow_writes: false,
-        }
-    }
-}
-
-impl LocalIdentity {
-    /// The local caller with write scope, for a host that opted in.
-    #[must_use]
-    pub fn with_writes() -> Self {
-        Self {
-            allow_writes: true,
-            ..Self::default()
         }
     }
 }
 
 impl Identity for LocalIdentity {
     fn resolve_caller(&self, _credential: Option<&str>) -> anyhow::Result<CallerIdentity> {
-        let mut scopes = vec!["read".to_string()];
-        if self.allow_writes {
-            scopes.push("write".to_string());
+        Ok(local_caller(&self.subject, &["read"]))
+    }
+}
+
+/// The local caller with write scope, for a host that opted in to writes.
+#[derive(Debug, Clone)]
+pub struct LocalWriterIdentity {
+    pub subject: String,
+}
+
+impl Default for LocalWriterIdentity {
+    fn default() -> Self {
+        Self {
+            subject: "local".to_string(),
         }
-        Ok(CallerIdentity {
-            subject: self.subject.clone(),
-            persona: None,
-            scopes,
-            auth_kind: "local".to_string(),
-        })
+    }
+}
+
+impl Identity for LocalWriterIdentity {
+    fn resolve_caller(&self, _credential: Option<&str>) -> anyhow::Result<CallerIdentity> {
+        Ok(local_caller(&self.subject, &["read", "write"]))
+    }
+}
+
+fn local_caller(subject: &str, scopes: &[&str]) -> CallerIdentity {
+    CallerIdentity {
+        subject: subject.to_string(),
+        persona: None,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        auth_kind: "local".to_string(),
     }
 }
 
