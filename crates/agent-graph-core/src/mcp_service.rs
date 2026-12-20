@@ -1284,7 +1284,7 @@ impl McpService {
                 {"name": "get_analytics", "description": "Session, step, token, and tool analytics scoped to authorized roots with by_source & source_id filtering."},
                 {"name": "get_memory", "description": "Read instruction and memory files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."},
                 {"name": "brief", "description": "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root."},
-                {"name": "lessons", "description": "Mine and list redacted experiential lessons inside authorized roots, or update lesson lifecycle state (verify/deprecate/candidate) with write scope."},
+                {"name": "lessons", "description": "Mine and list redacted experiential lessons inside authorized roots, or deprecate a lesson or reset it to candidate with write scope. Lessons are verified from the CLI only."},
                 {"name": "blame", "description": "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root."},
                 {"name": "verify_pr", "description": "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root."},
                 {"name": "handoff", "description": "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session."},
@@ -3964,7 +3964,23 @@ impl McpService {
             .to_ascii_lowercase();
 
         match action.as_str() {
-            "verify" | "deprecate" | "candidate" => {
+            "verify" => {
+                // Lessons are mined from transcripts that others can influence, and a verified
+                // lesson is fed into every new session's brief: only a person promotes one.
+                self.finish_err(
+                    "lessons",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    StructuredError::new(
+                        "forbidden",
+                        "lessons are verified from the agent-graph CLI only, not over MCP",
+                        Some("Ask the user to run `agent-graph lessons --verify <candidate_id>`."),
+                        false,
+                    ),
+                    &req.budget,
+                )
+            }
+            "deprecate" | "candidate" => {
                 if !Self::caller_can_write(&caller) {
                     return self.finish_err(
                         "lessons",
@@ -3999,9 +4015,7 @@ impl McpService {
                     );
                 }
 
-                let target_state = if action == "verify" {
-                    LessonLifecycleState::Verified
-                } else if action == "deprecate" {
+                let target_state = if action == "deprecate" {
                     LessonLifecycleState::Deprecated
                 } else {
                     LessonLifecycleState::Candidate

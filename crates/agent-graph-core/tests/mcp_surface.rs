@@ -1742,21 +1742,77 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
     assert!(!cross_mutate.ok);
     assert_eq!(cross_mutate.error.as_ref().unwrap().kind, "forbidden");
 
-    // alice-writer can verify a new root-a lesson with note redaction, then deprecate it
+    // Even a caller with write scope cannot verify over MCP: verification is CLI-only.
     let verify_new = svc.lessons(&LessonsRequest {
         credential: Some("alice-write".to_string()),
         root_id: Some("root-a".to_string()),
         action: Some("verify".to_string()),
         candidate_id: Some("lesson-manual-a".to_string()),
-        note: Some(format!("Verified with token {}", synthetic_secret())),
         ..Default::default()
     });
-    assert!(verify_new.ok, "verify failed: {:?}", verify_new.error);
-    assert!(verify_new.meta.redacted);
-    let note_out = verify_new.data.as_ref().unwrap()["updated"]["note"]
+    assert!(!verify_new.ok);
+    let err = verify_new.error.as_ref().unwrap();
+    assert_eq!(err.kind, "forbidden");
+    assert!(err.hint.as_deref().unwrap_or("").contains("agent-graph lessons --verify"));
+
+    // alice-writer can deprecate a root-a lesson, with the note redacted
+    let deprecate_new = svc.lessons(&LessonsRequest {
+        credential: Some("alice-write".to_string()),
+        root_id: Some("root-a".to_string()),
+        action: Some("deprecate".to_string()),
+        candidate_id: Some("lesson-manual-a".to_string()),
+        note: Some(format!("Deprecated with token {}", synthetic_secret())),
+        ..Default::default()
+    });
+    assert!(deprecate_new.ok, "deprecate failed: {:?}", deprecate_new.error);
+    assert!(deprecate_new.meta.redacted);
+    let note_out = deprecate_new.data.as_ref().unwrap()["updated"]["note"]
         .as_str()
         .unwrap();
     assert!(!note_out.contains(SYNTHETIC_TOKEN_BODY));
+
+    // The local stdio caller reads every root, even one that names other subjects, but
+    // changes nothing unless the host opted in to writes.
+    let local = |identity: LocalIdentity| {
+        McpService::new(
+            HostContext {
+                identity: Arc::new(identity),
+                roots: Arc::new(ConfigRootRegistry::from_roots(vec![RegisteredRoot {
+                    id: "root-a".to_string(),
+                    path: repo_a.to_string_lossy().into_owned(),
+                    label: Some("Repo A".to_string()),
+                    allow_subjects: vec!["alice".to_string()],
+                    allow_inferred: true,
+                }])),
+                store: Arc::new(LocalDuckDbStore::new(out_dir.join("agentgraph.duckdb"))),
+                signer: Arc::new(Ed25519Signer::from_seed_bytes("test-key-1", [7u8; 32])),
+                redactor: Arc::new(agent_graph_core::host::BuiltinRedactionPolicy),
+                embedder: Arc::new(NoopEmbedder),
+            },
+            Some(out_dir.clone()),
+        )
+    };
+    let lifecycle = |action: &str| LessonsRequest {
+        root_id: Some("root-a".to_string()),
+        action: Some(action.to_string()),
+        candidate_id: Some("lesson-repo-a-1".to_string()),
+        ..Default::default()
+    };
+    let read_only = local(LocalIdentity::default());
+    let listed = read_only.lessons(&LessonsRequest {
+        root_id: Some("root-a".to_string()),
+        ..Default::default()
+    });
+    assert!(listed.ok, "local lessons list failed: {:?}", listed.error);
+    assert!(serde_json::to_string(&listed.data).unwrap().contains("lesson-repo-a-1"));
+    let denied = read_only.lessons(&lifecycle("deprecate"));
+    assert_eq!(denied.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
+
+    let writer = local(LocalIdentity::with_writes());
+    let refused = writer.lessons(&lifecycle("verify"));
+    assert_eq!(refused.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
+    let deprecated = writer.lessons(&lifecycle("deprecate"));
+    assert!(deprecated.ok, "opted-in deprecate failed: {:?}", deprecated.error);
 }
 
 #[test]

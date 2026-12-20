@@ -2,7 +2,8 @@
 
 use agent_graph_core::adapters::home_dir;
 use agent_graph_core::host::{
-    ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, StaticKeyIdentity,
+    ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, LocalIdentity,
+    StaticKeyIdentity,
     StaticKeySpec,
 };
 use agent_graph_core::mcp_service::{
@@ -47,8 +48,20 @@ fn decode_hex_32(raw: &str) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Whether an environment variable is set to a true value (`1`, `true`, `yes` or `on`).
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
 fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> {
     let mut ctx = HostContext::standalone(out_dir)?;
+
+    // The local caller is read-only unless the host opts in to writes.
+    if env_flag("AGENT_GRAPH_MCP_ALLOW_WRITES") {
+        ctx = ctx.with_identity(Arc::new(LocalIdentity::with_writes()));
+    }
 
     if let Some(roots_override) = std::env::var_os("AGENT_GRAPH_ROOTS_CONFIG") {
         let path = PathBuf::from(roots_override);
@@ -567,7 +580,7 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Mine and list redacted experiential lessons inside authorized roots, or update lesson lifecycle state (verify/deprecate/candidate) with write scope.")]
+    #[tool(description = "Mine and list redacted experiential lessons inside authorized roots, or deprecate a lesson or reset it to candidate with write scope. Lessons are verified from the agent-graph CLI only.")]
     fn lessons(&self, Parameters(p): Parameters<LessonsParams>) -> String {
         serialize_response(&self.service.lessons(&LessonsRequest {
             credential: p.credential,

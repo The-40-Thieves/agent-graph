@@ -189,7 +189,12 @@ fn standalone_defaults_pass_conformance_without_external_host() {
     assert!(build_signed_pack(&ctx_signed, &bad).is_err());
 
     // LocalIdentity resolves directly too.
-    assert_eq!(LocalIdentity::default().resolve_caller(None).unwrap().subject, "local");
+    let local = LocalIdentity::default().resolve_caller(None).unwrap();
+    assert_eq!(local.subject, "local");
+    // Read-only unless the host opts in.
+    assert_eq!(local.scopes, ["read"]);
+    let writer = LocalIdentity::with_writes().resolve_caller(None).unwrap();
+    assert_eq!(writer.scopes, ["read", "write"]);
     let _ = NoopSigner;
 }
 

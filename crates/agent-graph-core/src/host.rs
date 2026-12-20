@@ -41,25 +41,46 @@ pub trait Identity: Send + Sync {
 }
 
 /// Default local caller identity when running standalone without authentication.
+///
+/// The local caller reads every registered root but writes nothing unless `allow_writes` is
+/// set: an agent on the other end of the stdio MCP acts on transcript text that others can
+/// influence, so a write it makes must be opted into.
 #[derive(Debug, Clone)]
 pub struct LocalIdentity {
     pub subject: String,
+    pub allow_writes: bool,
 }
 
 impl Default for LocalIdentity {
     fn default() -> Self {
         Self {
             subject: "local".to_string(),
+            allow_writes: false,
+        }
+    }
+}
+
+impl LocalIdentity {
+    /// The local caller with write scope, for a host that opted in.
+    #[must_use]
+    pub fn with_writes() -> Self {
+        Self {
+            allow_writes: true,
+            ..Self::default()
         }
     }
 }
 
 impl Identity for LocalIdentity {
     fn resolve_caller(&self, _credential: Option<&str>) -> anyhow::Result<CallerIdentity> {
+        let mut scopes = vec!["read".to_string()];
+        if self.allow_writes {
+            scopes.push("write".to_string());
+        }
         Ok(CallerIdentity {
             subject: self.subject.clone(),
             persona: None,
-            scopes: vec!["*".to_string()],
+            scopes,
             auth_kind: "local".to_string(),
         })
     }
@@ -204,6 +225,8 @@ fn caller_allowed(caller: &CallerIdentity, root: &RegisteredRoot) -> bool {
     if root.allow_subjects.is_empty()
         || root.allow_subjects.iter().any(|s| s == "*")
         || caller.scopes.iter().any(|s| s == "*")
+        // The local caller is the machine's own user, who can read every root anyway.
+        || caller.auth_kind == "local"
     {
         return true;
     }
