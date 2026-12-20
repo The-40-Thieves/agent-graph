@@ -216,7 +216,7 @@ impl Default for HooksInstallOptions {
         Self {
             install_claude: true,
             install_scheduler: true,
-            interval_minutes: 15,
+            interval_minutes: 60,
             nightly_verify: false,
             dry_run: false,
         }

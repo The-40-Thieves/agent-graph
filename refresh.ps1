@@ -10,7 +10,7 @@
 
 .EXAMPLE
     .\refresh.ps1
-    .\refresh.ps1 -Register                  # every 15 minutes at low priority while logged in
+    .\refresh.ps1 -Register                  # every hour at low priority while logged in
     .\refresh.ps1 -Register -IntervalMinutes 5
     .\refresh.ps1 -RegisterNightlyVerify     # daily 03:30 AM mirror verify + doctor check
     .\refresh.ps1 -Status
@@ -19,7 +19,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Register')][switch]$Register,
-    [Parameter(ParameterSetName = 'Register')][ValidateRange(1, 1440)][int]$IntervalMinutes = 15,
+    [Parameter(ParameterSetName = 'Register')][ValidateRange(1, 1440)][int]$IntervalMinutes = 60,
     [Parameter(ParameterSetName = 'RegisterNightly')][switch]$RegisterNightlyVerify,
     [Parameter(ParameterSetName = 'Unregister')][switch]$Unregister,
     [Parameter(ParameterSetName = 'Status')][switch]$Status,
