@@ -247,6 +247,31 @@ fn is_ag_tool(kind: &str) -> bool {
     )
 }
 
+/// Class of a tool call nested in a record's `tool_calls` list, as current transcripts write
+/// them: lower-case names, some of which other agents do not use.
+fn ag_call_class(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "read_file" => "read",
+        "write_file" => "write",
+        "call_mcp_tool" => "mcp",
+        _ => classify_tool(Some(name)),
+    }
+}
+
+/// File paths a nested tool call names: its `Path`, and the `Path` of each of its `Edits`.
+fn ag_call_paths(args: &Value) -> Vec<&str> {
+    let edits: Vec<&Value> = match args.get("Edits") {
+        Some(Value::Array(edits)) => edits.iter().collect(),
+        Some(edit @ Value::Object(_)) => vec![edit],
+        _ => Vec::new(),
+    };
+    std::iter::once(args)
+        .chain(edits)
+        .filter_map(|obj| obj.get("Path").and_then(Value::as_str))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 fn is_ag_result(kind: &str) -> bool {
     matches!(
         kind,
@@ -467,6 +492,94 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             native_seen.insert(nk);
         }
 
+        // Current transcripts keep a step's tool calls in its `tool_calls` list rather than
+        // writing one record per tool step.
+        if let Some(calls) = rec.get("tool_calls").and_then(Value::as_array) {
+            for (index, call) in calls.iter().enumerate() {
+                let Some(name) = call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let args = call.get("args").unwrap_or(&Value::Null);
+                let tool_class = ag_call_class(name);
+                let call_id = format!("{step_id}:t{index}");
+                let command = args
+                    .get("CommandLine")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty());
+                let args_json = if args.is_null() {
+                    String::new()
+                } else {
+                    args.to_string()
+                };
+                let digest_input = command.unwrap_or_else(|| take_chars(&args_json, 4000));
+                // Whole: the policy cuts the preview after redacting, so a secret across the
+                // cut leaves no fragment.
+                let preview_input = command.unwrap_or(&args_json);
+                let (arg_preview, _) = apply_text_policy(
+                    if preview_input.is_empty() {
+                        None
+                    } else {
+                        Some(preview_input)
+                    },
+                    text_mode,
+                    "tool",
+                    false,
+                    emit,
+                );
+                emit.tool_calls.push(ToolCallRow {
+                    call_id: call_id.clone(),
+                    native_call_id: value_to_opt_str(call.get("id")),
+                    step_id: step_id.clone(),
+                    session_id: session_id.clone(),
+                    agent: agent.to_string(),
+                    tool_class: tool_class.to_string(),
+                    raw_tool: name.to_string(),
+                    ts,
+                    ok: None,
+                    nested: false,
+                    arg_digest: digest(Some(digest_input), 16),
+                    arg_preview,
+                });
+                n_tools += 1;
+
+                let op = class_op(tool_class);
+                for found in ag_call_paths(args) {
+                    add_touch(
+                        emit,
+                        Some(found),
+                        op,
+                        "tool_arg",
+                        Some(&call_id),
+                        Some(&step_id),
+                        &session_id,
+                        agent,
+                        ts,
+                        &mut touch_seen,
+                    );
+                }
+                if let Some(cmd) = command {
+                    for (found, op, how) in mine_paths(Some(cmd), op, 40, "shell") {
+                        add_touch(
+                            emit,
+                            Some(&found),
+                            &op,
+                            &how,
+                            Some(&call_id),
+                            Some(&step_id),
+                            &session_id,
+                            agent,
+                            ts,
+                            &mut touch_seen,
+                        );
+                    }
+                }
+            }
+        }
+
         if !is_tool {
             return;
         }
@@ -480,7 +593,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         };
         let preview_input = match command.as_deref() {
             Some(c) if !c.is_empty() => c,
-            _ => take_chars(&content, 2000),
+            _ => &content,
         };
         let (arg_preview, _) = apply_text_policy(
             if preview_input.is_empty() {
@@ -822,6 +935,100 @@ mod tests {
 
         let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
         assert_eq!(emit.sessions[0].thread_id.as_deref(), Some("sess-casual-4444"));
+    }
+
+    #[test]
+    fn tool_calls_nested_in_a_planner_response_are_read() {
+        // The record shape current transcripts write (issue #42).
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp
+            .path()
+            .join("antigravity")
+            .join("brain")
+            .join("11111111-2222-3333-4444-555555555555")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        let records = [
+            serde_json::json!({"step_index":0,"source":"USER","type":"USER_INPUT","status":"DONE",
+                "created_at":"2026-12-17T10:00:00Z","content":"write some notes"}),
+            serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+                "created_at":"2026-12-17T10:00:01Z",
+                "tool_calls":[
+                    {"name":"write_file","args":{"Path":"/tmp/demo/notes.md","Content":"x","Overwrite":false}},
+                    {"name":"run_command","args":{"CommandLine":"cat /tmp/demo/notes.md","WaitMsBeforeAsync":0}},
+                    {"name":"read_file","args":{"Path":"/tmp/demo/readme.md"}},
+                    {"name":"edit_file","args":{"Edits":[{"Path":"/tmp/demo/lib.rs","Old":"a","New":"b"}]}},
+                    {"name":"call_mcp_tool","args":{"ServerName":"x","ToolName":"y"}}
+                ]}),
+            serde_json::json!({"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE",
+                "created_at":"2026-12-17T10:00:02Z","content":"ok"}),
+        ];
+        let mut f = std::fs::File::create(&path).unwrap();
+        for rec in &records {
+            writeln!(f, "{rec}").unwrap();
+        }
+        drop(f);
+
+        let emit = parse_antigravity(&path, TextMode::None).unwrap();
+        let calls: Vec<(&str, &str)> = emit
+            .tool_calls
+            .iter()
+            .map(|c| (c.raw_tool.as_str(), c.tool_class.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("write_file", "write"),
+                ("run_command", "shell"),
+                ("read_file", "read"),
+                ("edit_file", "edit"),
+                ("call_mcp_tool", "mcp"),
+            ]
+        );
+        assert!(emit.tool_calls.iter().all(|c| c.step_id.ends_with(":1")));
+        assert!(emit.tool_calls.iter().all(|c| c.arg_preview.is_none()), "--text none");
+        assert_eq!(emit.sessions[0].n_tool_calls, 5);
+
+        let touch = |p: &str| {
+            emit.file_touches
+                .iter()
+                .find(|t| t.path == p)
+                .map(|t| t.op.as_str())
+                .unwrap_or_else(|| panic!("no touch for {p}: {:?}", emit.file_touches))
+        };
+        assert_eq!(touch("/tmp/demo/notes.md"), "write");
+        assert_eq!(touch("/tmp/demo/readme.md"), "read");
+        assert_eq!(touch("/tmp/demo/lib.rs"), "edit");
+    }
+
+    #[test]
+    fn a_secret_across_the_nested_preview_cut_leaves_no_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp
+            .path()
+            .join("antigravity")
+            .join("brain")
+            .join("11111111-2222-3333-4444-666666666666")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        let secret = format!("sk-ant-{}", "Q".repeat(40));
+        // `{"Content":"` is 12 characters, so the secret starts 10 before the 2,000 cut.
+        let content = format!("{}{secret} tail", "a".repeat(1978));
+        let rec = serde_json::json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE",
+            "created_at":"2026-12-17T10:00:01Z",
+            "tool_calls":[{"name":"write_file","args":{"Content":content}}]});
+        std::fs::write(&path, format!("{rec}\n")).unwrap();
+
+        for mode in [TextMode::TieredRedacted, TextMode::CompatPreview] {
+            let emit = parse_antigravity(&path, mode).unwrap();
+            let preview = emit.tool_calls[0].arg_preview.as_deref().unwrap();
+            assert!(!preview.contains("sk-ant"), "{mode:?} kept a fragment: {preview}");
+            assert!(!preview.contains("QQQ"), "{mode:?} kept a fragment");
+        }
     }
 
     #[test]
