@@ -173,7 +173,7 @@ struct SecretRule {
 fn secret_rules() -> &'static Vec<SecretRule> {
     static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let specs: [(&str, &str, bool); 13] = [
+        let specs: [(&str, &str, bool); 16] = [
             (
                 "private_key",
                 r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -191,6 +191,9 @@ fn secret_rules() -> &'static Vec<SecretRule> {
             ("gitlab_token", r"\bglpat-[A-Za-z0-9_\-]{20,}\b", false),
             ("google_key", r"\bAIza[0-9A-Za-z_\-]{35}\b", false),
             ("slack_token", r"\bxox[abprs]-[0-9A-Za-z\-]{10,}\b", false),
+            ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b", false),
+            ("npm_token", r"\bnpm_[A-Za-z0-9]{36,}\b", false),
+            ("hf_token", r"\bhf_[A-Za-z0-9]{30,}\b", false),
             (
                 "jwt",
                 r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
@@ -204,7 +207,9 @@ fn secret_rules() -> &'static Vec<SecretRule> {
             ("bearer", r"\bBearer\s+[A-Za-z0-9_\-.=]{20,}", false),
             (
                 "assigned_secret",
-                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*["']?([A-Za-z0-9/_+=\-]{16,})["']?"#,
+                // A quoted value may hold any symbol; an unquoted one stops at `&` and `#`
+                // so a `token=` inside a URL leaves the next query parameter alone.
+                r#"(?i)\b([a-z0-9_\-]*(?:api[_\-]?key|secret|passwd|password|token|credential)s?)\s*[:=]\s*(?:"([^"\s]{16,})"|'([^'\s]{16,})'|["']?([A-Za-z0-9/_+=\-!@$%^*~]{16,})["']?)"#,
                 true,
             ),
         ];
@@ -219,22 +224,67 @@ fn secret_rules() -> &'static Vec<SecretRule> {
     })
 }
 
+/// The value of an `assigned_secret` match: double-quoted, single-quoted or bare.
+fn assigned_value<'t>(caps: &regex::Captures<'t>) -> Option<regex::Match<'t>> {
+    caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4))
+}
+
+/// Redact whole assigned values that merely contain a token-shaped part.
+///
+/// Token rules run before `assigned_secret`, so in `PASSWORD=npm_<36 chars>/rest` the token
+/// rule would replace only its part, and the marker would keep `assigned_secret` from matching
+/// the value: `/rest` would survive. A value that is exactly a token is left to its token rule,
+/// which names the kind more precisely.
+fn redact_assignments_enclosing_tokens(
+    text: &str,
+    hits: &mut BTreeMap<String, usize>,
+    findings: &mut Vec<SecretFinding>,
+) -> String {
+    let rules = secret_rules();
+    let Some(assigned) = rules.iter().find(|r| r.assigned) else {
+        return text.to_string();
+    };
+    let mut count = 0usize;
+    let replaced = assigned.regex.replace_all(text, |caps: &regex::Captures<'_>| {
+        let whole = caps.get(0).map_or("", |m| m.as_str());
+        let Some(value) = assigned_value(caps) else {
+            return whole.to_string();
+        };
+        let value = value.as_str();
+        let encloses_token = rules
+            .iter()
+            .filter(|r| !r.assigned)
+            .any(|r| r.regex.find_iter(value).any(|m| m.len() < value.len()));
+        if !encloses_token {
+            return whole.to_string();
+        }
+        count += 1;
+        findings.push(SecretFinding {
+            kind: assigned.kind.to_string(),
+            fingerprint_prefix: digest(Some(value), 8).unwrap_or_else(|| "00000000".to_string()),
+        });
+        let var = caps.get(1).map_or("", |m| m.as_str());
+        format!("{var}=[REDACTED:assigned_secret]")
+    });
+    if count > 0 {
+        *hits.entry(assigned.kind.to_string()).or_insert(0) += count;
+    }
+    replaced.into_owned()
+}
+
 /// Strip credentials from `text`.
 /// Returns `(clean_text, {kind: hits}, non_secret_findings)`.
 #[must_use]
 pub fn redact_with_findings(text: &str) -> (String, BTreeMap<String, usize>, Vec<SecretFinding>) {
-    let mut current = text.to_string();
     let mut hits = BTreeMap::new();
     let mut findings = Vec::new();
+    let mut current = redact_assignments_enclosing_tokens(text, &mut hits, &mut findings);
     for rule in secret_rules() {
         let mut count = 0usize;
         if rule.assigned {
             let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
                 count += 1;
-                let secret_val = caps
-                    .get(2)
-                    .or_else(|| caps.get(0))
-                    .map_or("", |m| m.as_str());
+                let secret_val = assigned_value(caps).map_or("", |m| m.as_str());
                 findings.push(SecretFinding {
                     kind: rule.kind.to_string(),
                     fingerprint_prefix: digest(Some(secret_val), 8)
@@ -467,32 +517,34 @@ pub fn apply_text_policy(
         TextMode::None => (None, length),
         TextMode::Raw => (Some(take_chars(text, COMPAT_PREVIEW_CHARS).to_string()), length),
         TextMode::CompatPreview => {
-            let preview = take_chars(text, COMPAT_PREVIEW_CHARS);
-            let (clean, hits, findings) = redact_with_findings(preview);
+            // Redact the whole text before cutting it, so a secret that straddles the cut
+            // cannot survive as a fragment too short for its rule to match.
+            let (clean, hits, findings) = redact_with_findings(text);
             emit.note_redactions(hits);
             emit.note_findings(findings);
-            (Some(clean), length)
+            (Some(take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()), length)
         }
         TextMode::TieredRedacted => {
-            let sliced: String = if is_failed_tool {
-                if (length as usize) <= FAILED_TOOL_MAX_CHARS {
-                    text.to_string()
+            let (clean, hits, findings) = redact_with_findings(text);
+            emit.note_redactions(hits);
+            emit.note_findings(findings);
+            let clean_len = clean.chars().count();
+            let stored: String = if is_failed_tool {
+                if clean_len <= FAILED_TOOL_MAX_CHARS {
+                    clean
                 } else {
                     format!(
                         "{}\n...[truncated]...\n{}",
-                        take_chars(text, FAILED_TOOL_HALF_CHARS),
-                        take_last_chars(text, FAILED_TOOL_HALF_CHARS)
+                        take_chars(&clean, FAILED_TOOL_HALF_CHARS),
+                        take_last_chars(&clean, FAILED_TOOL_HALF_CHARS)
                     )
                 }
             } else if role == "user" || role == "assistant" {
-                take_chars(text, CHAT_TIER_MAX_CHARS).to_string()
+                take_chars(&clean, CHAT_TIER_MAX_CHARS).to_string()
             } else {
-                take_chars(text, COMPAT_PREVIEW_CHARS).to_string()
+                take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()
             };
-            let (clean, hits, findings) = redact_with_findings(&sliced);
-            emit.note_redactions(hits);
-            emit.note_findings(findings);
-            (Some(clean), length)
+            (Some(stored), length)
         }
     }
 }
@@ -540,5 +592,93 @@ mod tests {
         assert!(err_out.starts_with(&"A".repeat(8_192)));
         assert!(err_out.contains("...[truncated]..."));
         assert!(err_out.ends_with(&"Z".repeat(8_192)));
+    }
+
+    #[test]
+    fn secret_straddling_the_preview_cut_leaves_no_fragment() {
+        let secret = format!("sk-ant-{}", "Q".repeat(40));
+        // The cut at COMPAT_PREVIEW_CHARS falls 10 chars into the secret: truncating first
+        // would keep "sk-ant-QQQ", too short for the rule to match.
+        let src = format!("{}{secret} tail", "a".repeat(COMPAT_PREVIEW_CHARS - 10));
+        for mode in [TextMode::CompatPreview, TextMode::TieredRedacted] {
+            let mut emit = Emit::default();
+            let (out, len) = apply_text_policy(Some(&src), mode, "tool", false, &mut emit);
+            let out = out.unwrap();
+            assert!(!out.contains("sk-ant"), "{mode:?} kept a fragment: {out:?}");
+            assert!(!out.contains("QQQ"), "{mode:?} kept a fragment");
+            assert_eq!(out.chars().count(), COMPAT_PREVIEW_CHARS);
+            assert_eq!(len, src.chars().count() as i64);
+            assert_eq!(emit.redactions.get("anthropic_key"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn secret_straddling_the_failed_tool_tail_cut_leaves_no_fragment() {
+        let secret = format!("ghp_{}", "R".repeat(40));
+        // The tail window starts 10 chars before the secret ends.
+        let src = format!(
+            "{} {secret} {}",
+            "a".repeat(20_000),
+            "z".repeat(FAILED_TOOL_HALF_CHARS - 11)
+        );
+        let mut emit = Emit::default();
+        let (out, _) =
+            apply_text_policy(Some(&src), TextMode::TieredRedacted, "tool", true, &mut emit);
+        let out = out.unwrap();
+        assert!(out.contains("...[truncated]..."));
+        assert!(!out.contains("RRRR"), "tail kept a fragment of the token");
+        assert_eq!(emit.redactions.get("github_token"), Some(&1));
+    }
+
+    #[test]
+    fn redacts_stripe_npm_and_hf_tokens() {
+        let src = format!(
+            "stripe sk_live_{} npm npm_{} hf hf_{}",
+            "a1B2".repeat(6),
+            "c3D4".repeat(9),
+            "e5F6".repeat(9)
+        );
+        let (out, hits) = redact(&src);
+        assert!(out.contains("[REDACTED:stripe_key]"), "{out}");
+        assert!(out.contains("[REDACTED:npm_token]"), "{out}");
+        assert!(out.contains("[REDACTED:hf_token]"), "{out}");
+        for kind in ["stripe_key", "npm_token", "hf_token"] {
+            assert_eq!(hits.get(kind), Some(&1), "{kind}");
+        }
+    }
+
+    #[test]
+    fn assigned_secret_matches_passwords_with_symbols() {
+        let (out, hits) = redact(r#"DB_PASSWORD="Tr0ub4dor&3!@#%horse""#);
+        assert!(out.contains("DB_PASSWORD=[REDACTED:assigned_secret]"), "{out}");
+        assert!(!out.contains("horse"), "{out}");
+        assert_eq!(hits.get("assigned_secret"), Some(&1));
+    }
+
+    #[test]
+    fn assigned_value_containing_a_token_is_redacted_whole() {
+        let src = format!("PASSWORD=npm_{}/privateSuffix123456", "a".repeat(36));
+        let (out, hits) = redact(&src);
+        assert_eq!(out, "PASSWORD=[REDACTED:assigned_secret]");
+        assert_eq!(hits.get("assigned_secret"), Some(&1));
+        assert_eq!(hits.get("npm_token"), None);
+    }
+
+    #[test]
+    fn assigned_value_that_is_exactly_a_token_keeps_the_token_kind() {
+        let src = format!("NPM_TOKEN=npm_{}", "a".repeat(36));
+        let (out, hits) = redact(&src);
+        assert_eq!(out, "NPM_TOKEN=[REDACTED:npm_token]");
+        assert_eq!(hits.get("npm_token"), Some(&1));
+        assert_eq!(hits.get("assigned_secret"), None);
+    }
+
+    #[test]
+    fn unquoted_assigned_secret_stops_at_url_separators() {
+        let (out, _) = redact("https://x.test/?token=abcdefghijklmnopqrstu&next=/home#top");
+        assert_eq!(
+            out,
+            "https://x.test/?token=[REDACTED:assigned_secret]&next=/home#top"
+        );
     }
 }
