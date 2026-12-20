@@ -10,7 +10,8 @@ use agent_graph_core::session_ops::{
     AddBookmarkRequest, ExpandContextOptions, ExportFormat, ExportOptions, ResumeOptions,
     TransferMode, TransferOptions, add_bookmark, build_resume_plan, decrypt_export_envelope,
     decrypt_export_file, execute_resume, expand_context, export_session, list_bookmarks,
-    list_session_annotations, remove_bookmark, transfer_session, update_session_annotation,
+    list_session_annotations, remove_bookmark, rename_annotation_sessions, transfer_session,
+    update_session_annotation,
 };
 use agent_graph_core::store::load_full;
 use chrono::{NaiveDate, Utc};
@@ -1164,4 +1165,67 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
         assert!(plan.program.is_empty());
         assert!(plan.fallback_hint.is_some());
     }
+}
+
+#[test]
+fn renamed_sessions_keep_their_annotations_and_bookmarks() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    update_session_annotation(
+        &out_dir,
+        "agent-a1",
+        &["triage".to_string()],
+        &[],
+        Some(Some("/work/demo")),
+        Some(Some("worth a look")),
+    )
+    .unwrap();
+    update_session_annotation(&out_dir, "B/agent-a1", &["kept".to_string()], &[], None, None)
+        .unwrap();
+    add_bookmark(
+        &out_dir,
+        AddBookmarkRequest {
+            session_id: "agent-a1".to_string(),
+            step_id: Some("agent-a1:3".to_string()),
+            seq: Some(3),
+            note: "here".to_string(),
+            tags: Vec::new(),
+        },
+    )
+    .unwrap();
+    add_bookmark(
+        &out_dir,
+        AddBookmarkRequest {
+            session_id: "other".to_string(),
+            step_id: Some("other:1".to_string()),
+            seq: Some(1),
+            note: "untouched".to_string(),
+            tags: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let renames = std::collections::BTreeMap::from([(
+        "agent-a1".to_string(),
+        "B/agent-a1".to_string(),
+    )]);
+    assert_eq!(rename_annotation_sessions(&out_dir, &renames).unwrap(), 2);
+
+    let anns = list_session_annotations(&out_dir, None, None).unwrap();
+    assert_eq!(anns.len(), 1);
+    let ann = &anns[0];
+    assert_eq!(ann.session_id, "B/agent-a1");
+    assert_eq!(ann.tags, vec!["kept".to_string(), "triage".to_string()]);
+    assert_eq!(ann.manual_project.as_deref(), Some("/work/demo"));
+    assert_eq!(ann.note.as_deref(), Some("worth a look"));
+
+    let moved = list_bookmarks(&out_dir, Some("B/agent-a1"), None).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].step_id.as_deref(), Some("B/agent-a1:3"));
+    let other = list_bookmarks(&out_dir, Some("other"), None).unwrap();
+    assert_eq!(other[0].step_id.as_deref(), Some("other:1"));
+    assert!(list_bookmarks(&out_dir, Some("agent-a1"), None).unwrap().is_empty());
+
+    // Nothing left to move: a second run changes nothing.
+    assert_eq!(rename_annotation_sessions(&out_dir, &renames).unwrap(), 0);
 }

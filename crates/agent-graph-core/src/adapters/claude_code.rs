@@ -89,6 +89,34 @@ fn extract_usage(message: Option<&Map<String, Value>>) -> Option<TokenUsage> {
     }
 }
 
+/// The first `sessionId` a transcript's records carry, if any.
+///
+/// Records without one (summaries, snapshots) can come first, so the scan reads on until
+/// a record names its session rather than stopping after a fixed number of lines.
+fn recorded_session_id(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find_map(|rec| value_to_opt_str(rec.get("sessionId")))
+}
+
+/// Row id of a subagent transcript `<parent>/subagents/**/<stem>.jsonl`.
+///
+/// A subagent's `agent-<id>` stem is unique only inside its parent session, and Claude Code
+/// can leave the same file under a second session when one is forked or resumed. The file
+/// under the session that ran it, which its records name as `sessionId`, keeps the bare stem,
+/// so ids already stored stay as they are. Any other copy is scoped as `<parent>/<stem>`.
+fn subagent_session_id(stem: &str, parent: &str, recorded: Option<&str>) -> String {
+    if recorded == Some(parent) {
+        stem.to_string()
+    } else {
+        format!("{parent}/{stem}")
+    }
+}
+
 /// Parse a Claude Code JSONL transcript into an `Emit`.
 pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut emit = Emit::default();
@@ -108,10 +136,14 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         }
     });
 
-    let session_id = path
+    let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let session_id = match parent_session_id.as_deref() {
+        Some(parent) => subagent_session_id(&stem, parent, recorded_session_id(path).as_deref()),
+        None => stem,
+    };
 
     let mut thread_id: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -461,4 +493,91 @@ mod tests {
             "E:/Projects/second-repo/src/lib.rs"
         );
     }
+
+    fn write_lines(path: &Path, session: Option<&str>) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut rec = serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "message": { "role": "user", "content": "run the check" }
+        });
+        if let Some(s) = session {
+            rec["sessionId"] = Value::String(s.to_string());
+        }
+        std::fs::write(path, format!("{rec}\n")).unwrap();
+    }
+
+    #[test]
+    fn a_subagent_copied_under_a_second_session_gets_its_own_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("projects").join("-tmp-demo");
+        let original = proj.join("A").join("subagents").join("agent-a0000000000000001.jsonl");
+        let copy = proj.join("B").join("subagents").join("agent-a0000000000000001.jsonl");
+        write_lines(&original, Some("A"));
+        write_lines(&copy, Some("A"));
+
+        let a = parse_claude_code(&original, TextMode::None).unwrap();
+        let b = parse_claude_code(&copy, TextMode::None).unwrap();
+        // The file under the session that ran it keeps the id already stored for it.
+        assert_eq!(a.sessions[0].session_id, "agent-a0000000000000001");
+        assert_eq!(a.sessions[0].parent_session_id.as_deref(), Some("A"));
+        assert_eq!(b.sessions[0].session_id, "B/agent-a0000000000000001");
+        assert_eq!(b.sessions[0].parent_session_id.as_deref(), Some("B"));
+        assert!(b.steps.iter().all(|s| s.session_id == "B/agent-a0000000000000001"));
+        assert!(b.steps[0].step_id.starts_with("B/agent-a0000000000000001:"));
+    }
+
+    #[test]
+    fn subagent_ids_without_a_recorded_session_are_scoped_to_their_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp
+            .path()
+            .join("projects")
+            .join("-tmp-demo")
+            .join("A")
+            .join("subagents")
+            .join("workflows")
+            .join("wf_1")
+            .join("agent-a2.jsonl");
+        write_lines(&nested, None);
+        let e = parse_claude_code(&nested, TextMode::None).unwrap();
+        assert_eq!(e.sessions[0].session_id, "A/agent-a2");
+        assert_eq!(e.sessions[0].parent_session_id.as_deref(), Some("A"));
+
+        // A top-level transcript is never scoped.
+        let top = tmp.path().join("projects").join("-tmp-demo").join("A.jsonl");
+        write_lines(&top, Some("A"));
+        assert_eq!(parse_claude_code(&top, TextMode::None).unwrap().sessions[0].session_id, "A");
+    }
+
+    #[test]
+    fn a_subagent_whose_session_id_comes_late_keeps_its_bare_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp
+            .path()
+            .join("projects")
+            .join("-tmp-demo")
+            .join("A")
+            .join("subagents")
+            .join("agent-a3.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        for i in 0..80 {
+            let rec = serde_json::json!({ "type": "summary", "summary": format!("note {i}") });
+            body.push_str(&format!("{rec}\n"));
+        }
+        let rec = serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "A",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "message": { "role": "user", "content": "run the check" }
+        });
+        body.push_str(&format!("{rec}\n"));
+        std::fs::write(&path, body).unwrap();
+        let e = parse_claude_code(&path, TextMode::None).unwrap();
+        assert_eq!(e.sessions[0].session_id, "agent-a3");
+    }
+
 }
