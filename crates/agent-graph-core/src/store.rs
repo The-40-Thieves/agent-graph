@@ -25,8 +25,86 @@ std::thread_local! {
     /// Writer locks this thread holds, by lock-file path, with how many guards share each.
     /// The OS lock belongs to one open handle: a nested acquire on the same thread shares it,
     /// where a second handle would wait on the first until it timed out.
-    static HELD_WRITER_LOCKS: std::cell::RefCell<HashMap<PathBuf, (std::fs::File, usize)>> =
+    static HELD_WRITER_LOCKS: std::cell::RefCell<HashMap<PathBuf, HeldWriterLock>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+/// One writer lock as this thread holds it. Fields drop in order: the legacy lock file goes
+/// before the OS lock is released, so no writer ever sees the OS lock free but that file
+/// still claimed.
+struct HeldWriterLock {
+    _legacy: LegacyLockFile,
+    _os_lock: std::fs::File,
+    count: usize,
+}
+
+/// How often a held legacy lock file is touched, well inside [`LEGACY_LOCK_STALE`].
+const LEGACY_LOCK_REFRESH: Duration = Duration::from_secs(30);
+
+/// The legacy lock file, claimed for as long as the OS lock is held, so releases before the
+/// OS lock keep waiting too. Those releases broke a lock file by age, so a thread touches it
+/// while held; it is deleted on release, as they did.
+struct LegacyLockFile {
+    path: PathBuf,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    refresher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LegacyLockFile {
+    /// Claim the legacy lock file the way releases before the OS lock did, with `create_new`,
+    /// waiting while a live one exists and replacing one they would have broken by age.
+    fn claim(db_path: &Path, deadline: Instant) -> anyhow::Result<Self> {
+        let path = legacy_writer_lock_path(db_path);
+        let mut file = loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => break file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !legacy_writer_active(db_path) {
+                        // Abandoned by a crashed writer: what those releases did with it too.
+                        remove_if_exists(&path)?;
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "an older agent-graph process is writing {} (it holds {}); try \
+                             again when it has finished",
+                            db_path.display(),
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("creating legacy writer lock {}", path.display())));
+                }
+            }
+        };
+        let _ = writeln!(file, "pid={}", std::process::id());
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let refresher = std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(LEGACY_LOCK_REFRESH)
+            {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        });
+        Ok(Self {
+            path,
+            stop: Some(stop),
+            refresher: Some(refresher),
+        })
+    }
+}
+
+impl Drop for LegacyLockFile {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(refresher) = self.refresher.take() {
+            let _ = refresher.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Exclusive right to write one database: its file, its WAL, the swap that replaces it, and
@@ -95,7 +173,7 @@ impl DbWriterLockGuard {
         let nested = HELD_WRITER_LOCKS.with(|held| {
             held.borrow_mut()
                 .get_mut(&lock_path)
-                .map(|(_, count)| *count += 1)
+                .map(|held| held.count += 1)
                 .is_some()
         });
         if !nested {
@@ -129,20 +207,19 @@ impl DbWriterLockGuard {
                     }
                 }
             }
-            // A process still running a release before the OS lock never takes it: wait for
-            // that release's own lock file, by its own rules, before writing.
-            while legacy_writer_active(db_path) {
-                if Instant::now() >= deadline {
-                    bail!(
-                        "an older agent-graph process is writing {} (it holds {}); try again \
-                         when it has finished",
-                        db_path.display(),
-                        legacy_writer_lock_path(db_path).display()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            HELD_WRITER_LOCKS.with(|held| held.borrow_mut().insert(lock_path.clone(), (file, 1)));
+            // A process still running a release before the OS lock never takes it: claim that
+            // release's own lock file too, by its own rules, so each waits for the other.
+            let legacy = LegacyLockFile::claim(db_path, deadline)?;
+            HELD_WRITER_LOCKS.with(|held| {
+                held.borrow_mut().insert(
+                    lock_path.clone(),
+                    HeldWriterLock {
+                        _legacy: legacy,
+                        _os_lock: file,
+                        count: 1,
+                    },
+                )
+            });
         }
         Ok(Self {
             lock_path,
@@ -155,10 +232,11 @@ impl Drop for DbWriterLockGuard {
     fn drop(&mut self) {
         HELD_WRITER_LOCKS.with(|held| {
             let mut held = held.borrow_mut();
-            if let Some((_, count)) = held.get_mut(&self.lock_path) {
-                *count -= 1;
-                if *count == 0 {
-                    // Closing the handle releases the OS lock; the file stays.
+            if let Some(entry) = held.get_mut(&self.lock_path) {
+                entry.count -= 1;
+                if entry.count == 0 {
+                    // Removes the legacy lock file, then closing the handle releases the OS
+                    // lock; the OS lock file stays.
                     held.remove(&self.lock_path);
                 }
             }
@@ -1197,8 +1275,9 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
 
 /// Copy `db_path` and its WAL to `backup_path` as a pair: committed changes may still be only
 /// in the WAL, and a WAL left beside the backup from an earlier copy must not stay with a
-/// database it does not belong to. Hold the writer lock so neither changes during the copy.
+/// database it does not belong to. It holds the writer lock, so neither changes during the copy.
 pub fn backup_db_with_wal(db_path: &Path, backup_path: &Path) -> anyhow::Result<()> {
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
     std::fs::copy(db_path, backup_path)
         .with_context(|| format!("creating backup {}", backup_path.display()))?;
     let wal = wal_path(db_path);
@@ -2383,9 +2462,14 @@ mod tests {
         let inner = DbWriterLockGuard::acquire(&db).unwrap();
         drop(inner);
         assert!(lock_held_elsewhere(&db), "the outer guard still holds it");
+        assert!(
+            legacy_writer_lock_path(&db).is_file(),
+            "releases before the OS lock see it claimed"
+        );
         drop(outer);
         assert!(!lock_held_elsewhere(&db));
-        assert!(writer_lock_path(&db).is_file(), "the lock file is never deleted");
+        assert!(writer_lock_path(&db).is_file(), "the OS lock file is never deleted");
+        assert!(!legacy_writer_lock_path(&db).exists(), "the legacy lock file is released");
     }
 
     #[test]
@@ -2484,5 +2568,39 @@ mod tests {
         assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
         assert!(started.elapsed() >= WRITER_LOCK_WAIT);
         assert!(!db.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn a_release_before_the_os_lock_cannot_claim_a_held_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let held = DbWriterLockGuard::acquire(&db).unwrap();
+        // What such a release does to take the lock.
+        let err = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(legacy_writer_lock_path(&db))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(legacy_writer_active(&db), "fresh, so it is not broken by age");
+        drop(held);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(legacy_writer_lock_path(&db))
+            .unwrap();
+    }
+
+    #[test]
+    fn backing_up_a_db_waits_for_the_writer_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        std::fs::write(&db, "db").unwrap();
+        let other = std::fs::File::create(writer_lock_path(&db)).unwrap();
+        other.lock().unwrap();
+        let backup = tmp.path().join("backup.duckdb");
+        let err = backup_db_with_wal(&db, &backup).unwrap_err();
+        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        assert!(!backup.exists(), "nothing was copied");
     }
 }
