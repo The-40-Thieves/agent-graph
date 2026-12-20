@@ -1256,3 +1256,40 @@ fn missing_db_refuses_an_archive_rebuild_that_leaves_snapshots_out() {
     assert!(stderr.contains("REFUSING"), "{stderr}");
     assert!(!db_path.exists(), "nothing was rebuilt");
 }
+
+#[test]
+fn missing_db_with_an_unreadable_manifest_refuses_a_rebuild() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "manifest-a");
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    let mirrored = Command::new(bin)
+        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .output()
+        .unwrap();
+    assert!(mirrored.status.success(), "{}", String::from_utf8_lossy(&mirrored.stderr));
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    std::fs::remove_file(&db_path).unwrap();
+    std::fs::write(out_dir.join("manifest.json"), "{ not json").unwrap();
+
+    for archive in [true, false] {
+        let mut args = vec!["extract", "--out", &out, "--quiet"];
+        if archive {
+            args.push("--from-archive");
+        } else {
+            args.extend(["--agents", "claude_code", "--root", &root_arg, "--incremental"]);
+        }
+        let refused = Command::new(bin).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "archive={archive}: {stderr}");
+        assert!(stderr.contains("manifest.json"), "archive={archive}: {stderr}");
+        assert!(!db_path.exists(), "archive={archive}: nothing was rebuilt");
+    }
+}

@@ -153,6 +153,15 @@ fn replace_db_file_resilient(staging_path: &Path, db_path: &Path) -> anyhow::Res
     // A swap interrupted earlier may still hold the live database's WAL beside `.prev`:
     // give it back before this swap clears `.prev`.
     finish_interrupted_swap(db_path)?;
+    // Nothing is touched for a swap that cannot happen: the last good copy is only replaced
+    // once there is a new database to replace the live one with.
+    if !staging_path.is_file() {
+        anyhow::bail!(
+            "staging database {} is missing; {} and its last good copy were left as they were",
+            staging_path.display(),
+            db_path.display()
+        );
+    }
     remove_if_exists(&wal_path(staging_path))?;
 
     let prev_path = last_good_db_path(db_path);
@@ -2221,5 +2230,21 @@ mod tests {
         assert!(!wal_path(&db).exists(), "the orphan WAL never meets the new database");
         assert_eq!(read(&prev), "old");
         assert_eq!(read(&wal_path(&prev)), "old-wal");
+    }
+
+    #[test]
+    fn a_swap_with_no_staging_database_keeps_the_older_last_good_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let prev = last_good_db_path(&db);
+        std::fs::write(&db, "live").unwrap();
+        std::fs::write(&prev, "older").unwrap();
+        std::fs::write(wal_path(&prev), "older-wal").unwrap();
+
+        let err = replace_db_file_resilient(&tmp.path().join("missing.duckdb"), &db).unwrap_err();
+        assert!(format!("{err:#}").contains("staging database"), "{err:#}");
+        assert_eq!(read(&db), "live");
+        assert_eq!(read(&prev), "older");
+        assert_eq!(read(&wal_path(&prev)), "older-wal");
     }
 }

@@ -1475,6 +1475,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     };
 
     if plan.full && !db_path.exists() && !args.allow_history_loss {
+        require_readable_manifest(&manifest_path, prior_manifest.is_some())?;
         // No database to ask: the manifest and the mirror still list what earlier runs kept.
         // Excluded agents' sources do not count as present: with no database there are no
         // archived rows to keep, so the rebuild would drop their sessions.
@@ -1990,6 +1991,21 @@ fn load_provenance_and_source(
     Ok((cfg, source_id))
 }
 
+/// With no database to ask, the manifest is one of the two records of what earlier runs kept:
+/// one that exists but cannot be loaded may list sessions nothing else does, so it stops the
+/// run instead of counting as empty.
+fn require_readable_manifest(manifest_path: &Path, loaded: bool) -> anyhow::Result<()> {
+    if !loaded && manifest_path.exists() {
+        bail!(
+            "the database is missing and {} cannot be read (or is from another version), so the \
+             sessions it lists cannot be checked; repair it, or pass --allow-history-loss to \
+             rebuild anyway",
+            manifest_path.display()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_extract_from_archive(
     args: &ExtractArgs,
@@ -2041,9 +2057,9 @@ fn run_extract_from_archive(
         } else {
             // No database to ask: the manifest and the whole mirror, including the snapshots
             // this selection leaves out, list what earlier runs kept.
-            let prior_files = load_manifest(manifest_path)
-                .map(|m| m.files)
-                .unwrap_or_default();
+            let prior = load_manifest(manifest_path);
+            require_readable_manifest(manifest_path, prior.is_some())?;
+            let prior_files = prior.map(|m| m.files).unwrap_or_default();
             let at_risk = history_at_risk_without_db(&prior_files, Some(&index), &present);
             if refuse_rebuild(&at_risk, "archive rebuild requested", "in mirror") {
                 eprintln!(
