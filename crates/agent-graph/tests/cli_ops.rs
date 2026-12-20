@@ -1293,3 +1293,29 @@ fn missing_db_with_an_unreadable_manifest_refuses_a_rebuild() {
         assert!(!db_path.exists(), "archive={archive}: nothing was rebuilt");
     }
 }
+
+#[test]
+fn extract_waits_for_another_writer_and_then_refuses() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "lock-a");
+    let db_path = out_dir.join("agentgraph.duckdb");
+
+    // This test process stands in for another writer holding the lock.
+    let holder = std::fs::File::create(agent_graph_core::store::writer_lock_path(&db_path)).unwrap();
+    holder.lock().unwrap();
+    let blocked = extract_claude(&out_dir, &root, false);
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(!blocked.status.success(), "{stderr}");
+    assert!(stderr.contains("another agent-graph process"), "{stderr}");
+    assert!(!db_path.exists() && !out_dir.join("manifest.json").exists(), "nothing was written");
+
+    drop(holder);
+    let ran = extract_claude(&out_dir, &root, false);
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 1);
+}

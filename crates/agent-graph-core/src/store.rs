@@ -18,59 +18,116 @@ use std::time::{Duration, Instant};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct DbWriterLockGuard(PathBuf);
+/// How long a writer waits for another process to finish before giving up.
+const WRITER_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+std::thread_local! {
+    /// Writer locks this thread holds, by lock-file path, with how many guards share each.
+    /// The OS lock belongs to one open handle: a nested acquire on the same thread shares it,
+    /// where a second handle would wait on the first until it timed out.
+    static HELD_WRITER_LOCKS: std::cell::RefCell<HashMap<PathBuf, (std::fs::File, usize)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Exclusive right to write one database: its file, its WAL, the swap that replaces it, and
+/// the manifest and mirror that describe it.
+///
+/// It is an OS advisory lock (`LockFileEx` on Windows, `flock` elsewhere) on a lock file
+/// beside the database, so it is released when the holder exits or crashes and is never
+/// broken by age. The lock file itself is never deleted: deleting it while another process
+/// holds it would let a third process lock a new file of the same name. Guards on one thread
+/// nest; another thread or process waits up to [`WRITER_LOCK_WAIT`] and then fails.
+pub struct DbWriterLockGuard {
+    lock_path: PathBuf,
+    /// Tied to the thread whose table holds the lock.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl std::fmt::Debug for DbWriterLockGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbWriterLockGuard").field("lock_path", &self.lock_path).finish()
+    }
+}
+
+/// Path of the writer lock file for `db_path`.
+#[must_use]
+pub fn writer_lock_path(db_path: &Path) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut name = std::ffi::OsString::from(".");
+    name.push(db_path.file_name().unwrap_or_else(|| "agentgraph.duckdb".as_ref()));
+    name.push(".writer.lock");
+    parent.join(name)
+}
 
 impl DbWriterLockGuard {
-    fn acquire(db_path: &Path) -> anyhow::Result<Self> {
-        let parent = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let fname = db_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("agentgraph.duckdb");
-        let lock_path = parent.join(format!(".{fname}.writer.lock"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match OpenOptions::new()
+    /// Take the writer lock for `db_path`, waiting for another holder to finish.
+    pub fn acquire(db_path: &Path) -> anyhow::Result<Self> {
+        Self::acquire_waiting(db_path, WRITER_LOCK_WAIT)
+    }
+
+    fn acquire_waiting(db_path: &Path, wait: Duration) -> anyhow::Result<Self> {
+        let lock_path = writer_lock_path(db_path);
+        let nested = HELD_WRITER_LOCKS.with(|held| {
+            held.borrow_mut()
+                .get_mut(&lock_path)
+                .map(|(_, count)| *count += 1)
+                .is_some()
+        });
+        if !nested {
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            let file = OpenOptions::new()
+                .read(true)
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(false)
                 .open(&lock_path)
-            {
-                Ok(mut lf) => {
-                    let _ = writeln!(lf, "pid={}", std::process::id());
-                    return Ok(Self(lock_path));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = std::fs::metadata(&lock_path)
-                        && let Ok(modified) = meta.modified()
-                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(120)
-                    {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
+                .with_context(|| format!("opening writer lock {}", lock_path.display()))?;
+            let deadline = Instant::now() + wait;
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
                     }
-                    if Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "timed out waiting for exclusive DuckDB writer lock at {}",
-                            lock_path.display()
-                        );
+                    Err(std::fs::TryLockError::WouldBlock) => bail!(
+                        "another agent-graph process is writing {} (it holds {}); try again \
+                         when it has finished",
+                        db_path.display(),
+                        lock_path.display()
+                    ),
+                    Err(std::fs::TryLockError::Error(err)) => {
+                        return Err(anyhow::Error::new(err)
+                            .context(format!("locking {}", lock_path.display())));
                     }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(err) => {
-                    return Err(anyhow::Error::new(err)
-                        .context(format!("acquiring DuckDB writer lock {}", lock_path.display())));
                 }
             }
+            HELD_WRITER_LOCKS.with(|held| held.borrow_mut().insert(lock_path.clone(), (file, 1)));
         }
+        Ok(Self {
+            lock_path,
+            _not_send: std::marker::PhantomData,
+        })
     }
 }
 
 impl Drop for DbWriterLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        HELD_WRITER_LOCKS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some((_, count)) = held.get_mut(&self.lock_path) {
+                *count -= 1;
+                if *count == 0 {
+                    // Closing the handle releases the OS lock; the file stays.
+                    held.remove(&self.lock_path);
+                }
+            }
+        });
     }
 }
 
@@ -1063,6 +1120,7 @@ pub fn read_counts(db_path: &Path) -> anyhow::Result<TableCounts> {
 
 /// Persist key/value metadata (`redaction_mode`, `text_mode`, `schema_version`, etc.) inside `db_path`.
 pub fn write_store_meta(db_path: &Path, entries: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)
         .with_context(|| format!("opening {} for metadata write", db_path.display()))?;
     con.execute_batch(
@@ -1100,6 +1158,12 @@ pub fn read_store_meta(db_path: &Path) -> anyhow::Result<BTreeMap<String, String
         out.insert(k, v);
     }
     Ok(out)
+}
+
+/// Path of the write-ahead log DuckDB keeps beside `db_path`.
+#[must_use]
+pub fn db_wal_path(db_path: &Path) -> PathBuf {
+    wal_path(db_path)
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
@@ -1623,6 +1687,7 @@ pub fn delete_sessions(db_path: &Path, session_ids: &[String]) -> anyhow::Result
         return read_counts(db_path);
     }
     let set: BTreeSet<String> = session_ids.iter().cloned().collect();
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)?;
     con.execute_batch("BEGIN TRANSACTION")?;
     delete_stale_sessions(&con, &set)?;
@@ -1640,6 +1705,7 @@ pub fn mark_pruned_flags(
     if newly_pruned_sessions.is_empty() && restored_sessions.is_empty() {
         return Ok(());
     }
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)?;
     let has_col: i64 = con.query_row(
         "SELECT count(*) FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'source_pruned'",
@@ -1660,6 +1726,7 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
     if !db_path.exists() {
         bail!("database does not exist: {}", db_path.display());
     }
+    let _lock = DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)?;
     let before = query_counts(&con)?;
 
@@ -2246,5 +2313,92 @@ mod tests {
         assert_eq!(read(&db), "live");
         assert_eq!(read(&prev), "older");
         assert_eq!(read(&wal_path(&prev)), "older-wal");
+    }
+
+    fn lock_held_elsewhere(db: &Path) -> bool {
+        // A second handle stands in for another process: the OS lock is per handle.
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(writer_lock_path(db))
+            .unwrap();
+        match other.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(err)) => panic!("{err}"),
+        }
+    }
+
+    #[test]
+    fn the_writer_lock_nests_on_one_thread_and_is_released_by_the_last_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let outer = DbWriterLockGuard::acquire(&db).unwrap();
+        let inner = DbWriterLockGuard::acquire(&db).unwrap();
+        drop(inner);
+        assert!(lock_held_elsewhere(&db), "the outer guard still holds it");
+        drop(outer);
+        assert!(!lock_held_elsewhere(&db));
+        assert!(writer_lock_path(&db).is_file(), "the lock file is never deleted");
+    }
+
+    #[test]
+    fn a_held_writer_lock_is_never_broken_by_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let lock = writer_lock_path(&db);
+        let other = std::fs::File::create(&lock).unwrap();
+        other.lock().unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        other.set_modified(long_ago).unwrap();
+
+        let err = DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap_err();
+        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        drop(other);
+        DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_left_by_a_crashed_writer_does_not_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        // What the age-based lock left behind; no process holds it.
+        std::fs::write(writer_lock_path(&db), "pid=4242\n").unwrap();
+        DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn another_thread_waits_for_the_writer_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let held = DbWriterLockGuard::acquire(&db).unwrap();
+        let other_db = db.clone();
+        let blocked = std::thread::spawn(move || {
+            DbWriterLockGuard::acquire_waiting(&other_db, Duration::from_millis(100)).map(drop)
+        })
+        .join()
+        .unwrap();
+        assert!(blocked.is_err(), "a guard on one thread does not admit another");
+        drop(held);
+        let other_db = db.clone();
+        std::thread::spawn(move || DbWriterLockGuard::acquire(&other_db).map(drop))
+            .join()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn writes_outside_extract_take_the_writer_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let other = std::fs::File::create(writer_lock_path(&db)).unwrap();
+        other.lock().unwrap();
+        // Bounded by the default wait: a write that skipped the lock would succeed at once.
+        let started = Instant::now();
+        let err = write_store_meta(&db, &BTreeMap::from([("k".to_string(), "v".to_string())]))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        assert!(started.elapsed() >= WRITER_LOCK_WAIT);
+        assert!(!db.exists(), "nothing was written");
     }
 }

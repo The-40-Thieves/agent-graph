@@ -69,7 +69,7 @@ use agent_graph_core::session_ops::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
+    DbWriterLockGuard, db_wal_path, default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
     partition_sessions_for_local_rebuild, print_report, recover_interrupted_swap, recover_missing_db,
     write_store_meta,
 };
@@ -1377,6 +1377,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         args.source_id.as_deref(),
     )?;
 
+    // Held to the end of the run: the database, its swap, the annotations, the manifest and
+    // the mirror are written as one unit that no other writer may interleave with.
+    let _db_write_lock = DbWriterLockGuard::acquire(&db_path)?;
     if recover_interrupted_swap(&db_path)? && !args.quiet {
         eprintln!("Finished a database swap that an earlier run left interrupted.");
     }
@@ -1902,8 +1905,17 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
     let backup_path = args
         .backup
         .unwrap_or_else(|| db_path.with_file_name(format!("agentgraph.pre-v2-{stamp}.duckdb")));
+    // No other writer may change the database or its WAL while they are copied and migrated.
+    let _db_write_lock = DbWriterLockGuard::acquire(&db_path)?;
     std::fs::copy(&db_path, &backup_path)
         .with_context(|| format!("creating backup {}", backup_path.display()))?;
+    // Committed changes may still be only in the WAL: the backup is the pair or it is not one.
+    let wal = db_wal_path(&db_path);
+    if wal.is_file() {
+        let backup_wal = db_wal_path(&backup_path);
+        std::fs::copy(&wal, &backup_wal)
+            .with_context(|| format!("creating backup {}", backup_wal.display()))?;
+    }
     println!("Backup created: {}", backup_path.display());
 
     let counts = migrate_in_place(&db_path)?;

@@ -13,7 +13,7 @@ Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA25
 - **Prebuilt binaries**: Download the archive for your platform from [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases), verify it against `SHA256SUMS.txt`, and place `agent-graph` and `agent-graph-mcp` on your `PATH`.
 - **`cargo-binstall`**: `cargo binstall agent-graph agent-graph-mcp`
 - **Homebrew / Scoop**: Install directly from the `agent-graph.rb` formula or `agent-graph.json` manifest attached to each GitHub Release.
-- **From source**: Requires Rust `1.88+` — run `cargo build --release --workspace` (binaries land in `target/release/`).
+- **From source**: Requires Rust `1.89+` — run `cargo build --release --workspace` (binaries land in `target/release/`).
 
 ## Run it
 

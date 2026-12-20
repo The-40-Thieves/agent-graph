@@ -1027,6 +1027,7 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
     if !db_path.is_file() {
         anyhow::bail!("DuckDB database does not exist at {}", db_path.display());
     }
+    let _lock = crate::store::DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)?;
     ensure_git_anchor_tables(&con)?;
 

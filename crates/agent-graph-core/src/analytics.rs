@@ -764,6 +764,7 @@ pub fn backfill_step_costs(db_path: &Path, out_dir: Option<&Path>) -> anyhow::Re
             still_unpriced_steps: 0,
         });
     }
+    let _lock = crate::store::DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)?;
     ensure_step_cost_columns(&con)?;
 
