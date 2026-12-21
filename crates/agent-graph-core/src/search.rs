@@ -6,7 +6,8 @@ use crate::host::{Embedder, NoopEmbedder};
 use crate::manifest::stat_entry;
 use crate::paths::{normalize_path, path_key};
 use crate::store::{
-    has_provenance_columns, is_schema_v1, load_full, open_duckdb_readonly_resilient, read_counts,
+    DbWriterLockGuard, has_provenance_columns, is_schema_v1, is_transient_db_lock_error, load_full,
+    open_duckdb_readonly_resilient, read_counts,
 };
 use crate::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use anyhow::{Context, bail};
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const SEARCH_INDEX_VERSION: u32 = 3;
+pub const SEARCH_INDEX_VERSION: u32 = 4;
 const RRF_K: f64 = 60.0;
 const HALF_LIFE_DAYS: f64 = 30.0;
 const MAX_ARG_PREVIEW_CHARS: usize = 1024;
@@ -30,6 +31,9 @@ const MAX_EXACT_CANDIDATES: usize = 5_000;
 const MAX_LEXICAL_CANDIDATES: usize = 500;
 const MAX_SEMANTIC_CANDIDATES: usize = 500;
 const VOCAB_SCAN_LIMIT: usize = 25_000;
+/// An index refresh updates changed sessions in place up to this many; past it, or past half
+/// of all sessions, it rebuilds the whole index instead.
+const INCREMENTAL_MAX_SESSIONS: usize = 5_000;
 
 static SKILL_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[/\\])skills[/\\]([A-Za-z0-9._-]+)[/\\]SKILL\.md\b").expect("valid regex")
@@ -226,6 +230,12 @@ pub struct IndexStats {
     pub embedder_model_changed: bool,
     #[serde(default)]
     pub embed_batches_failed: usize,
+    /// The index was updated in place for changed sessions rather than rebuilt whole.
+    #[serde(default)]
+    pub incremental: bool,
+    /// Sessions added, changed or removed by an in-place update.
+    #[serde(default)]
+    pub sessions_updated: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +476,10 @@ fn create_index_schema(con: &SqlConnection) -> anyhow::Result<()> {
              day TEXT,
              source_pruned INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS session_sigs (
+             session_id TEXT PRIMARY KEY,
+             sig TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS session_files_idx (
              session_id TEXT NOT NULL,
              path_key TEXT NOT NULL,
@@ -517,7 +531,13 @@ fn open_duckdb_ro(db_path: &Path) -> anyhow::Result<DuckConnection> {
 
 type CachedEmbeddings = HashMap<(String, String), (usize, Vec<u8>)>;
 
-fn load_cached_embeddings(index_path: &Path) -> (CachedEmbeddings, Option<(String, usize)>) {
+/// Embeddings a full rebuild can reuse from the index at `index_path`: only those of the
+/// active embedder's model or, with no embedder, of the model the index was built with.
+/// Returns them with the index's prior model and dimension.
+fn load_cached_embeddings(
+    index_path: &Path,
+    embedder: Option<&dyn Embedder>,
+) -> (CachedEmbeddings, Option<(String, usize)>) {
     let mut cached = HashMap::new();
     if !index_path.is_file() {
         return (cached, None);
@@ -536,11 +556,21 @@ fn load_cached_embeddings(index_path: &Path) -> (CachedEmbeddings, Option<(Strin
         .get("embedder_dim")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let Ok(mut stmt) = con.prepare("SELECT model, content_hash, dim, vec FROM doc_embeddings") else {
-        return (cached, None);
+    let prior = prior_model.clone().map(|m| (m, prior_dim));
+    let wanted = embedder
+        .filter(|e| e.is_available())
+        .map(|e| e.model_id().to_string())
+        .or(prior_model);
+    let Some(wanted) = wanted else {
+        return (cached, prior);
     };
-    let Ok(mut rows) = stmt.query([]) else {
-        return (cached, None);
+    let Ok(mut stmt) =
+        con.prepare("SELECT model, content_hash, dim, vec FROM doc_embeddings WHERE model = ?1")
+    else {
+        return (cached, prior);
+    };
+    let Ok(mut rows) = stmt.query([wanted.as_str()]) else {
+        return (cached, prior);
     };
     while let Ok(Some(r)) = rows.next() {
         if let (Ok(model), Ok(chash), Ok(dim_i), Ok(vec)) = (
@@ -553,8 +583,246 @@ fn load_cached_embeddings(index_path: &Path) -> (CachedEmbeddings, Option<(Strin
             cached.insert((model, chash), (dim, vec));
         }
     }
-    let prior = prior_model.map(|m| (m, prior_dim));
     (cached, prior)
+}
+
+/// `'a','b'` for an SQL `IN (...)` list, quotes doubled.
+fn sql_in_list<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
+    ids.into_iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// An SQL expression joining `fields` (each a VARCHAR expression, never NULL) so that no two
+/// different lists of values give the same string: each value is preceded by its length.
+fn sql_encode_fields(fields: &[&str]) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|f| format!("length({f})::VARCHAR, ':', {f}"))
+        .collect();
+    format!("concat({})", parts.join(", "))
+}
+
+/// One signature per session over every row the index derives from it: its session row, steps,
+/// tool calls and file touches. A session whose signature changed is re-indexed.
+fn db_session_signatures(
+    dcon: &DuckConnection,
+    src_expr: &str,
+    pruned_expr: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let src = format!("({src_expr})::VARCHAR");
+    let pruned = format!("({pruned_expr})::VARCHAR");
+    let session_row = sql_encode_fields(&[
+        "coalesce(s.agent, '')",
+        &src,
+        "coalesce(s.title, '')",
+        "coalesce(s.project, '')",
+        "coalesce(s.project_key, '')",
+        "coalesce(s.started_at::VARCHAR, '')",
+        "coalesce(s.ended_at::VARCHAR, '')",
+        "coalesce(s.source_path, '')",
+        &pruned,
+        "coalesce(st.sig, '')",
+        "coalesce(tc.sig, '')",
+        "coalesce(ft.sig, '')",
+    ]);
+    let step_row = sql_encode_fields(&[
+        "step_id",
+        "coalesce(agent, '')",
+        "coalesce(seq, 0)::VARCHAR",
+        "coalesce(role, '')",
+        "coalesce(kind, '')",
+        "coalesce(ts::VARCHAR, '')",
+        "coalesce(text_len, 0)::VARCHAR",
+        "coalesce(text, '')",
+        "coalesce(prev_step_id, '')",
+        "coalesce(native_id, '')",
+    ]);
+    let call_row = sql_encode_fields(&[
+        "step_id",
+        "coalesce(native_call_id, '')",
+        "coalesce(raw_tool, '')",
+        "coalesce(tool_class, '')",
+        "coalesce(ok, TRUE)::VARCHAR",
+        "coalesce(arg_preview, '')",
+    ]);
+    let touch_row = sql_encode_fields(&[
+        "coalesce(path_key, '')",
+        "coalesce(path, '')",
+        "coalesce(collection_method, '')",
+        "coalesce(fidelity, '')",
+    ]);
+    let sql = format!(
+        "SELECT s.session_id, {session_row} \
+         FROM sessions s \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({step_row}))::VARCHAR AS sig \
+                    FROM steps GROUP BY session_id) st ON st.session_id = s.session_id \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({call_row}))::VARCHAR AS sig \
+                    FROM tool_calls GROUP BY session_id) tc ON tc.session_id = s.session_id \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({touch_row}))::VARCHAR AS sig \
+                    FROM file_touches GROUP BY session_id) ft ON ft.session_id = s.session_id"
+    );
+    let mut stmt = dcon.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let sid: String = r.get(0)?;
+        let raw: String = r.get(1)?;
+        out.insert(sid, sha256_str(&raw));
+    }
+    Ok(out)
+}
+
+/// `agent_graph_meta.db_generation`, which every full rebuild of the database rotates.
+fn db_generation(dcon: &DuckConnection) -> String {
+    dcon.query_row(
+        "SELECT value FROM agent_graph_meta WHERE key = 'db_generation'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+}
+
+/// The JSON a memory scan config is stamped with, or "" for the default scan.
+fn memory_config_json(cfg: Option<&crate::inventory::MemoryScanConfig>) -> String {
+    cfg.and_then(|c| serde_json::to_string(c).ok()).unwrap_or_default()
+}
+
+/// Sessions an in-place refresh adds or changes, and those it removes.
+struct IncrementalScope {
+    changed: BTreeSet<String>,
+    removed: BTreeSet<String>,
+}
+
+/// What an in-place refresh of the index would cover, or `None` when the index needs a full
+/// rebuild: its schema, database generation, embedder model or memory scan config differs,
+/// or too many sessions changed.
+fn plan_incremental(
+    sql_con: &SqlConnection,
+    db_sigs: &HashMap<String, String>,
+    db_gen: &str,
+    embedder: Option<&dyn Embedder>,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
+) -> Option<IncrementalScope> {
+    let meta = read_meta_map(sql_con);
+    if meta.get("schema_version").map(String::as_str) != Some(SEARCH_INDEX_VERSION.to_string().as_str())
+        || db_gen.is_empty()
+        || meta.get("db_generation").map(String::as_str) != Some(db_gen)
+    {
+        return None;
+    }
+    if let Some(emb) = embedder.filter(|e| e.is_available())
+        && meta.get("embedder_model").map(String::as_str) != Some(emb.model_id())
+    {
+        return None;
+    }
+    let custom = if custom_mem_cfg.is_some() { "true" } else { "false" };
+    if meta.get("memory_scan_config_custom").map(String::as_str).unwrap_or("false") != custom
+        || meta.get("memory_scan_config").map(String::as_str).unwrap_or("")
+            != memory_config_json(custom_mem_cfg)
+    {
+        return None;
+    }
+    let mut index_sigs: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = sql_con.prepare("SELECT session_id, sig FROM session_sigs").ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            index_sigs.insert(r.get(0).ok()?, r.get(1).ok()?);
+        }
+    }
+    let mut changed: BTreeSet<String> = db_sigs
+        .iter()
+        .filter(|(sid, sig)| index_sigs.get(*sid) != Some(*sig))
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    // With an embedder, a session whose documents still lack vectors (an earlier batch failed,
+    // or the index was refreshed with no embedder) is refreshed too, so they get them now.
+    if embedder.is_some_and(|e| e.is_available()) {
+        let mut stmt = sql_con
+            .prepare(
+                "SELECT DISTINCT d.session_id FROM docs d \
+                 LEFT JOIN doc_embeddings e ON e.doc_id = d.doc_id \
+                 WHERE e.doc_id IS NULL AND d.content_kind = 'transcript' \
+                   AND (trim(d.text) != '' OR d.tool_names != '' OR d.skill_names != '')",
+            )
+            .ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            let sid: String = r.get(0).ok()?;
+            if db_sigs.contains_key(&sid) {
+                changed.insert(sid);
+            }
+        }
+    }
+    let removed: BTreeSet<String> = index_sigs
+        .keys()
+        .filter(|sid| !db_sigs.contains_key(*sid))
+        .cloned()
+        .collect();
+    let affected = changed.len() + removed.len();
+    if affected > INCREMENTAL_MAX_SESSIONS || affected * 2 > db_sigs.len().max(200) {
+        return None;
+    }
+    Some(IncrementalScope { changed, removed })
+}
+
+/// Load the embeddings of `scope`'s sessions and of every memory document, then remove those
+/// documents, their FTS rows and embeddings, and the sessions' rows, inside `tx`.
+fn delete_incremental_scope(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &IncrementalScope,
+    cached: &mut CachedEmbeddings,
+) -> anyhow::Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS affected_sessions (session_id TEXT PRIMARY KEY);
+         DELETE FROM affected_sessions;",
+    )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO affected_sessions (session_id) VALUES (?1)")?;
+        for sid in scope.changed.iter().chain(scope.removed.iter()) {
+            ins.execute([sid])?;
+        }
+    }
+    const DOC_SCOPE: &str = "(session_id IN (SELECT session_id FROM affected_sessions) \
+                             OR content_kind != 'transcript')";
+    {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT e.model, e.content_hash, e.dim, e.vec FROM doc_embeddings e \
+             JOIN docs d ON d.doc_id = e.doc_id WHERE {DOC_SCOPE}"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let model: String = r.get(0)?;
+            let chash: String = r.get(1)?;
+            let dim: i64 = r.get(2)?;
+            let vec: Vec<u8> = r.get(3)?;
+            if let Ok(dim) = usize::try_from(dim) {
+                cached.insert((model, chash), (dim, vec));
+            }
+        }
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO docs_fts(docs_fts, rowid, text, tool_names, skill_names, arg_previews) \
+             SELECT 'delete', doc_id, text, tool_names, skill_names, arg_previews FROM docs WHERE {DOC_SCOPE}"
+        ),
+        [],
+    )
+    .context("removing changed sessions from docs_fts")?;
+    tx.execute(
+        &format!("DELETE FROM doc_embeddings WHERE doc_id IN (SELECT doc_id FROM docs WHERE {DOC_SCOPE})"),
+        [],
+    )?;
+    tx.execute(&format!("DELETE FROM docs WHERE {DOC_SCOPE}"), [])?;
+    tx.execute_batch(
+        "DELETE FROM sessions_idx WHERE session_id IN (SELECT session_id FROM affected_sessions);
+         DELETE FROM session_files_idx WHERE session_id IN (SELECT session_id FROM affected_sessions);
+         DELETE FROM session_sigs WHERE session_id IN (SELECT session_id FROM affected_sessions);
+         DROP TABLE affected_sessions;",
+    )?;
+    Ok(())
 }
 
 struct PopulateCounts {
@@ -568,17 +836,26 @@ struct PopulateCounts {
     embeddings_computed: usize,
     embedder_model_changed: bool,
     embed_batches_failed: usize,
+    incremental: bool,
+    sessions_updated: usize,
 }
 
+/// Fill `sql_con` from `db_path`: the whole index, or with `incremental`, only the sessions
+/// that changed since it was built (and every memory document), in place. Returns `None`,
+/// having changed nothing, when an incremental refresh is not possible and the index needs a
+/// full rebuild.
 fn populate_index_connection(
     db_path: &Path,
     sql_con: &mut SqlConnection,
-    cached_embs: &HashMap<(String, String), (usize, Vec<u8>)>,
+    mut cached_embs: CachedEmbeddings,
     prior_embed: Option<&(String, usize)>,
     embedder: Option<&dyn Embedder>,
     custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
-) -> anyhow::Result<PopulateCounts> {
-    create_index_schema(sql_con)?;
+    incremental: bool,
+) -> anyhow::Result<Option<PopulateCounts>> {
+    if !incremental {
+        create_index_schema(sql_con)?;
+    }
 
     let (db_size, db_mtime_ns) = stat_entry(db_path).unwrap_or((0, 0));
     let csig = counts_signature(db_path)?;
@@ -596,16 +873,39 @@ fn populate_index_connection(
     };
 
     let dcon = open_duckdb_ro(db_path)?;
+    let db_sigs = db_session_signatures(&dcon, src_expr, pruned_expr)?;
+    let db_gen = db_generation(&dcon);
+    let scope = if incremental {
+        match plan_incremental(sql_con, &db_sigs, &db_gen, embedder, custom_mem_cfg) {
+            Some(scope) => Some(scope),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    // Every DuckDB read below covers only the changed sessions on an incremental refresh:
+    // `scoped(keyword, column)` is ` WHERE column IN (...)` (or ` AND ...`), or nothing on a
+    // full rebuild. The column is named here, never found by rewriting the predicate's text,
+    // which holds the session ids themselves.
+    let scope_list: Option<String> = scope.as_ref().map(|sc| sql_in_list(&sc.changed));
+    let scoped = |keyword: &str, column: &str| -> String {
+        match &scope_list {
+            None => String::new(),
+            Some(list) if list.is_empty() => format!(" {keyword} FALSE"),
+            Some(list) => format!(" {keyword} {column} IN ({list})"),
+        }
+    };
 
     // 1. Collect per-step tool call metadata first so docs table is complete in one pass.
     let mut step_tools: HashMap<String, StepToolMeta> = HashMap::new();
     let mut failed_step_ids: HashSet<String> = HashSet::new();
     let mut failed_native_calls: HashSet<(String, String)> = HashSet::new();
     {
-        let mut tc_stmt = dcon.prepare(
+        let mut tc_stmt = dcon.prepare(&format!(
             "SELECT step_id, session_id, coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
-             FROM tool_calls",
-        )?;
+             FROM tool_calls{}",
+            scoped("WHERE", "session_id")
+        ))?;
         let mut tc_rows = tc_stmt.query([])?;
         while let Some(r) = tc_rows.next()? {
             let step_id: String = r.get(0)?;
@@ -656,6 +956,12 @@ fn populate_index_connection(
         .unwrap_or(0);
 
     let tx = sql_con.transaction()?;
+    if let Some(sc) = &scope {
+        delete_incremental_scope(&tx, sc, &mut cached_embs)?;
+    }
+    let first_doc_id: i64 =
+        tx.query_row("SELECT coalesce(max(doc_id), 0) + 1 FROM docs", [], |r| r.get(0))?;
+    let mut next_doc_id = first_doc_id;
     let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) = (0usize, 0usize, 0usize, 0usize);
     let mut n_reused = 0usize;
     let mut n_computed = 0usize;
@@ -671,7 +977,8 @@ fn populate_index_connection(
         let sess_sql = format!(
             "SELECT s.session_id, coalesce(s.agent, ''), {src_expr}, s.title, s.project, s.project_key, \
                     s.started_at::VARCHAR, s.ended_at::VARCHAR, {pruned_expr} \
-             FROM sessions s"
+             FROM sessions s{}",
+            scoped("WHERE", "s.session_id")
         );
         let mut s_stmt = dcon.prepare(&sess_sql)?;
         let mut s_rows = s_stmt.query([])?;
@@ -708,13 +1015,14 @@ fn populate_index_connection(
 
     // 3. Session file touches (deduped per session + path_key, keeping observed=1 if any touch was observed)
     {
-        let mut ft_stmt = dcon.prepare(
+        let mut ft_stmt = dcon.prepare(&format!(
             "SELECT session_id, path_key, max(path), \
                     max(CASE WHEN coalesce(collection_method, '') != 'prose' AND coalesce(fidelity, '') != 'inferred' THEN 1 ELSE 0 END) \
              FROM file_touches \
-             WHERE path_key IS NOT NULL AND path IS NOT NULL \
+             WHERE path_key IS NOT NULL AND path IS NOT NULL{} \
              GROUP BY session_id, path_key",
-        )?;
+            scoped("AND", "session_id")
+        ))?;
         let mut ft_rows = ft_stmt.query([])?;
         let mut ins = tx.prepare(
             "INSERT INTO session_files_idx (session_id, path_key, path, observed) VALUES (?1, ?2, ?3, ?4)",
@@ -737,7 +1045,8 @@ fn populate_index_connection(
                     s.project, s.project_key, s.source_path, {pruned_expr}, coalesce(st.text_len, 0), coalesce(st.text, ''), \
                     st.prev_step_id, st.native_id \
              FROM steps st \
-             JOIN sessions s ON st.session_id = s.session_id"
+             JOIN sessions s ON st.session_id = s.session_id{}",
+            scoped("WHERE", "st.session_id")
         );
         let mut st_stmt = dcon.prepare(&doc_sql)?;
         let mut st_rows = st_stmt.query([])?;
@@ -753,7 +1062,8 @@ fn populate_index_connection(
 
         while let Some(r) = st_rows.next()? {
             n_docs += 1;
-            let doc_id = i64::try_from(n_docs).unwrap_or(i64::MAX);
+            let doc_id = next_doc_id;
+            next_doc_id += 1;
             let step_id: String = r.get(0)?;
             let session_id: String = r.get(1)?;
             let agent: String = r.get(2)?;
@@ -879,7 +1189,8 @@ fn populate_index_connection(
             .unwrap_or_default();
         for mdoc in mem_docs {
             n_docs += 1;
-            let doc_id = i64::try_from(n_docs).unwrap_or(i64::MAX);
+            let doc_id = next_doc_id;
+            next_doc_id += 1;
             let day = extract_day(mdoc.ts.as_deref());
             let text_len = mdoc.text.chars().count() as i64;
             let embed_input = truncate_str_chars(&mdoc.text, MAX_EMBED_TEXT_CHARS);
@@ -1003,9 +1314,38 @@ fn populate_index_connection(
         }
     }
 
-    // 6. Populate FTS5 index in one pass
-    tx.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", [])
-        .context("rebuilding FTS5 docs_fts index")?;
+    // 6. Populate the FTS5 index: whole on a rebuild, only the new documents in place.
+    if scope.is_some() {
+        tx.execute(
+            "INSERT INTO docs_fts(rowid, text, tool_names, skill_names, arg_previews) \
+             SELECT doc_id, text, tool_names, skill_names, arg_previews FROM docs WHERE doc_id >= ?1",
+            [first_doc_id],
+        )
+        .context("adding changed sessions to docs_fts")?;
+    } else {
+        tx.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", [])
+            .context("rebuilding FTS5 docs_fts index")?;
+    }
+
+    // 6b. Session signatures, against which the next refresh finds what changed.
+    {
+        let mut ins_sig =
+            tx.prepare("INSERT OR REPLACE INTO session_sigs (session_id, sig) VALUES (?1, ?2)")?;
+        match &scope {
+            Some(sc) => {
+                for sid in &sc.changed {
+                    if let Some(sig) = db_sigs.get(sid) {
+                        ins_sig.execute(params![sid, sig])?;
+                    }
+                }
+            }
+            None => {
+                for (sid, sig) in &db_sigs {
+                    ins_sig.execute(params![sid, sig])?;
+                }
+            }
+        }
+    }
 
     // 7. Stamp index metadata
     {
@@ -1019,14 +1359,13 @@ fn populate_index_connection(
         } else {
             "false"
         };
-        let mem_cfg_json = custom_mem_cfg
-            .and_then(|c| serde_json::to_string(c).ok())
-            .unwrap_or_default();
+        let mem_cfg_json = memory_config_json(custom_mem_cfg);
         for (k, v) in [
             ("schema_version", SEARCH_INDEX_VERSION.to_string()),
             ("db_size", db_size.to_string()),
             ("db_mtime_ns", db_mtime_ns.to_string()),
             ("counts_sig", csig),
+            ("db_generation", db_gen.clone()),
             ("embedder_model", embed_model.clone()),
             ("embedder_dim", final_dim.to_string()),
             ("memory_fingerprint", mem_fp),
@@ -1038,8 +1377,20 @@ fn populate_index_connection(
         }
     }
 
+    let sessions_updated = scope.as_ref().map_or(0, |sc| sc.changed.len() + sc.removed.len());
+    if scope.is_some() {
+        // The totals, not only this refresh's rows.
+        let count = |sql: &str| -> anyhow::Result<usize> {
+            let n: i64 = tx.query_row(sql, [], |r| r.get(0))?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        };
+        n_docs = count("SELECT count(*) FROM docs")?;
+        n_sessions = count("SELECT count(*) FROM sessions_idx")?;
+        n_files = count("SELECT count(*) FROM session_files_idx")?;
+        n_embedded = count("SELECT count(*) FROM doc_embeddings")?;
+    }
     tx.commit()?;
-    Ok(PopulateCounts {
+    Ok(Some(PopulateCounts {
         docs: n_docs,
         sessions: n_sessions,
         file_links: n_files,
@@ -1050,7 +1401,9 @@ fn populate_index_connection(
         embeddings_computed: n_computed,
         embedder_model_changed,
         embed_batches_failed,
-    })
+        incremental: scope.is_some(),
+        sessions_updated,
+    }))
 }
 
 fn read_saved_custom_memory_config(
@@ -1154,7 +1507,133 @@ pub fn build_or_refresh_search_index(
     build_or_refresh_search_index_with_memory_config(db_path, index_path, embedder, force, None)
 }
 
+/// Stats of an index that is already up to date, read from it without changing it.
+fn fresh_index_stats(index_path: &Path, start: Instant) -> anyhow::Result<IndexStats> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = SqlConnection::open_with_flags(index_path, flags)?;
+    let _ = con.busy_timeout(Duration::from_millis(10_000));
+    let count = |sql: &str| -> usize {
+        con.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    };
+    let docs = count("SELECT count(*) FROM docs");
+    let sessions = count("SELECT count(*) FROM sessions_idx");
+    let file_links = count("SELECT count(*) FROM session_files_idx");
+    let embedded_docs = count("SELECT count(*) FROM doc_embeddings");
+    let meta = read_meta_map(&con);
+    let model = meta
+        .get("embedder_model")
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+    let embedder_dim = meta
+        .get("embedder_dim")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok(IndexStats {
+        index_path: index_path.to_path_buf(),
+        docs,
+        sessions,
+        file_links,
+        embedded_docs,
+        embedder_model: model,
+        rebuilt: false,
+        duration_ms: start.elapsed().as_millis(),
+        embedder_dim,
+        embeddings_reused: embedded_docs,
+        embeddings_computed: 0,
+        embedder_model_changed: false,
+        embed_batches_failed: 0,
+        incremental: false,
+        sessions_updated: 0,
+    })
+}
+
+fn index_stats_from(index_path: &Path, pop: PopulateCounts, start: Instant) -> IndexStats {
+    IndexStats {
+        index_path: index_path.to_path_buf(),
+        docs: pop.docs,
+        sessions: pop.sessions,
+        file_links: pop.file_links,
+        embedded_docs: pop.embedded_docs,
+        embedder_model: pop.embedder_model,
+        rebuilt: true,
+        duration_ms: start.elapsed().as_millis(),
+        embedder_dim: pop.embedder_dim,
+        embeddings_reused: pop.embeddings_reused,
+        embeddings_computed: pop.embeddings_computed,
+        embedder_model_changed: pop.embedder_model_changed,
+        embed_batches_failed: pop.embed_batches_failed,
+        incremental: pop.incremental,
+        sessions_updated: pop.sessions_updated,
+    }
+}
+
+/// `path` with `suffix` appended to its file name.
+fn with_name_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Roll back a commit that a crashed writer left half-done, so the index is whole before it is
+/// read or replaced. The caller holds the index's writer lock, so a rollback journal beside the
+/// index belongs to no live writer. A read-only reader cannot roll it back; a read-write open
+/// does, on its first read.
+fn recover_hot_journal(index_path: &Path) {
+    if !with_name_suffix(index_path, "-journal").is_file() || !index_path.is_file() {
+        return;
+    }
+    if let Ok(con) = SqlConnection::open(index_path) {
+        let _ = con.busy_timeout(Duration::from_millis(10_000));
+        let _ = con.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0));
+    }
+}
+
+/// Swap the freshly built index at `staged` in for `index_path` with one rename, which replaces
+/// the old file whole on every platform. It is never copied over the old file: a reader with
+/// the old index open must see either the old index or the new one, never a mix. While Windows
+/// refuses the rename because a reader holds the file, it retries for a few seconds; after
+/// that the old index stays in place and the error says so.
+fn replace_index_file(staged: &Path, index_path: &Path) -> anyhow::Result<()> {
+    const BACKOFFS_MS: [u64; 10] = [20, 40, 80, 120, 200, 300, 400, 500, 750, 1000];
+    // The new index must not meet a journal of the old one.
+    let journal = with_name_suffix(index_path, "-journal");
+    if journal.is_file() {
+        recover_hot_journal(index_path);
+        if journal.is_file() {
+            bail!(
+                "{} has a rollback journal that could not be applied; the index was left as it was",
+                index_path.display()
+            );
+        }
+    }
+    for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
+        match std::fs::rename(staged, index_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if is_transient_db_lock_error(&err.to_string()) && idx + 1 < BACKOFFS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(*delay));
+                    continue;
+                }
+                return Err(anyhow::Error::new(err).context(format!(
+                    "replacing {} with the rebuilt index (the previous index was left in place)",
+                    index_path.display()
+                )));
+            }
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
 /// Variant of [`build_or_refresh_search_index`] accepting an explicit memory/instruction scan config.
+///
+/// A refresh holds the index's writer lock, so two refreshes never write it at once. When only
+/// some sessions changed since the index was built, it updates those sessions in place, in one
+/// SQLite transaction that readers never see half-done. A full rebuild (forced, or after a
+/// change of schema, database generation, embedder model or memory scan config, or when most
+/// sessions changed) builds a new file beside the index and renames it over the old one.
 pub fn build_or_refresh_search_index_with_memory_config(
     db_path: &Path,
     index_path: &Path,
@@ -1170,48 +1649,22 @@ pub fn build_or_refresh_search_index_with_memory_config(
     if !force
         && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
     {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let con = SqlConnection::open_with_flags(index_path, flags)?;
-        let docs: usize = con
-            .query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize;
-        let sessions: usize = con
-            .query_row("SELECT count(*) FROM sessions_idx", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize;
-        let file_links: usize = con
-            .query_row("SELECT count(*) FROM session_files_idx", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize;
-        let embedded_docs: usize = con
-            .query_row("SELECT count(*) FROM doc_embeddings", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize;
-        let meta = read_meta_map(&con);
-        let model = meta
-            .get("embedder_model")
-            .cloned()
-            .unwrap_or_else(|| "none".to_string());
-        let embedder_dim = meta
-            .get("embedder_dim")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        return Ok(IndexStats {
-            index_path: index_path.to_path_buf(),
-            docs,
-            sessions,
-            file_links,
-            embedded_docs,
-            embedder_model: model,
-            rebuilt: false,
-            duration_ms: start.elapsed().as_millis(),
-            embedder_dim,
-            embeddings_reused: embedded_docs,
-            embeddings_computed: 0,
-            embedder_model_changed: false,
-            embed_batches_failed: 0,
-        });
+        return fresh_index_stats(index_path, start);
+    }
+
+    let parent = index_path
+        .parent()
+        .context("search index path must have a parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating index directory {}", parent.display()))?;
+    let _writer = DbWriterLockGuard::acquire(index_path)
+        .with_context(|| format!("locking search index {}", index_path.display()))?;
+    recover_hot_journal(index_path);
+    // Another process may have refreshed the index while this one waited for the lock.
+    if !force
+        && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
+    {
+        return fresh_index_stats(index_path, start);
     }
 
     let saved_custom_cfg = if custom_mem_cfg.is_none() {
@@ -1221,12 +1674,31 @@ pub fn build_or_refresh_search_index_with_memory_config(
     };
     let effective_mem_cfg = custom_mem_cfg.or(saved_custom_cfg.as_ref());
 
-    let (cached_embs, prior_embed) = load_cached_embeddings(index_path);
-    let parent = index_path
-        .parent()
-        .context("search index path must have a parent directory")?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating index directory {}", parent.display()))?;
+    if !force && index_path.is_file() {
+        let prior = load_cached_embeddings_prior(index_path);
+        let attempt = (|| -> anyhow::Result<Option<PopulateCounts>> {
+            let mut con = SqlConnection::open(index_path)?;
+            con.busy_timeout(Duration::from_millis(10_000))?;
+            // Keep the transaction's pages in memory, so SQLite need not lock readers out
+            // before the commit to spill them.
+            con.execute_batch("PRAGMA cache_size = -262144;")?;
+            populate_index_connection(
+                db_path,
+                &mut con,
+                HashMap::new(),
+                prior.as_ref(),
+                embedder,
+                effective_mem_cfg,
+                true,
+            )
+        })();
+        // An index the in-place refresh cannot read is rebuilt whole below.
+        if let Ok(Some(pop)) = attempt {
+            return Ok(index_stats_from(index_path, pop, start));
+        }
+    }
+
+    let (cached_embs, prior_embed) = load_cached_embeddings(index_path, embedder);
     let tmp_dir = tempfile::tempdir_in(parent)
         .with_context(|| format!("creating temp directory in {}", parent.display()))?;
     let staged = tmp_dir.path().join("search_index.tmp.sqlite");
@@ -1234,36 +1706,33 @@ pub fn build_or_refresh_search_index_with_memory_config(
     let pop = populate_index_connection(
         db_path,
         &mut con,
-        &cached_embs,
+        cached_embs,
         prior_embed.as_ref(),
         embedder,
         effective_mem_cfg,
-    )?;
+        false,
+    )?
+    .context("a full index rebuild always populates the index")?;
     drop(con);
+    let _ = crate::fsutil::restrict_file(&staged);
+    replace_index_file(&staged, index_path)?;
+    Ok(index_stats_from(index_path, pop, start))
+}
 
-    if index_path.exists() {
-        let _ = std::fs::remove_file(index_path);
-    }
-    if let Err(err) = std::fs::rename(&staged, index_path) {
-        std::fs::copy(&staged, index_path)
-            .with_context(|| format!("replacing {} after rename error ({err})", index_path.display()))?;
-    }
-
-    Ok(IndexStats {
-        index_path: index_path.to_path_buf(),
-        docs: pop.docs,
-        sessions: pop.sessions,
-        file_links: pop.file_links,
-        embedded_docs: pop.embedded_docs,
-        embedder_model: pop.embedder_model,
-        rebuilt: true,
-        duration_ms: start.elapsed().as_millis(),
-        embedder_dim: pop.embedder_dim,
-        embeddings_reused: pop.embeddings_reused,
-        embeddings_computed: pop.embeddings_computed,
-        embedder_model_changed: pop.embedder_model_changed,
-        embed_batches_failed: pop.embed_batches_failed,
-    })
+/// The embedder model and dimension the index at `index_path` was built with, if any.
+fn load_cached_embeddings_prior(index_path: &Path) -> Option<(String, usize)> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = SqlConnection::open_with_flags(index_path, flags).ok()?;
+    let meta = read_meta_map(&con);
+    let model = meta
+        .get("embedder_model")
+        .filter(|m| !m.is_empty() && *m != "none")
+        .cloned()?;
+    let dim = meta
+        .get("embedder_dim")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    Some((model, dim))
 }
 
 fn open_or_build_search_conn(
@@ -1271,18 +1740,33 @@ fn open_or_build_search_conn(
     embedder: Option<&dyn Embedder>,
 ) -> anyhow::Result<SqlConnection> {
     let index_path = default_search_index_path(db_path);
-    if build_or_refresh_search_index(db_path, &index_path, embedder, false).is_ok() {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        if let Ok(con) = SqlConnection::open_with_flags(&index_path, flags) {
-            let _ = con.busy_timeout(Duration::from_millis(2_000));
-            return Ok(con);
-        }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let built = build_or_refresh_search_index(db_path, &index_path, embedder, false).is_ok();
+    // An index this release can read is better than an in-memory rebuild of everything when the
+    // refresh failed (another process kept the lock, or a reader kept the file from being
+    // replaced): it is at most one refresh behind.
+    if (built || index_schema_is_current(&index_path))
+        && let Ok(con) = SqlConnection::open_with_flags(&index_path, flags)
+    {
+        let _ = con.busy_timeout(Duration::from_millis(10_000));
+        return Ok(con);
     }
     // Read-only parent directory fallback: build ephemeral in-memory index.
     let mut mem = SqlConnection::open_in_memory()?;
-    let empty_cache = HashMap::new();
-    populate_index_connection(db_path, &mut mem, &empty_cache, None, embedder, None)?;
+    populate_index_connection(db_path, &mut mem, HashMap::new(), None, embedder, None, false)?;
     Ok(mem)
+}
+
+/// Whether the index at `index_path` exists and has this release's schema.
+fn index_schema_is_current(index_path: &Path) -> bool {
+    if !index_path.is_file() {
+        return false;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    SqlConnection::open_with_flags(index_path, flags).is_ok_and(|con| {
+        read_meta_map(&con).get("schema_version").map(String::as_str)
+            == Some(SEARCH_INDEX_VERSION.to_string().as_str())
+    })
 }
 
 // ---------------------------------------------------------------------------
