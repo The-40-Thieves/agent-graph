@@ -435,14 +435,17 @@ pub fn install_hooks(
         if !unchanged {
             claude_settings_updated = true;
             if !opts.dry_run {
+                let mode = settings_mode(&env.claude_settings_path);
                 if let Some(ref prev) = existing_raw {
                     let backup = backup_path_for(&env.claude_settings_path);
-                    if !backup.exists() {
-                        atomic_write_text(&backup, prev)?;
+                    if backup.exists() {
+                        restrict_to(&backup, mode)?;
+                    } else {
+                        atomic_write_text_mode(&backup, prev, mode)?;
                         claude_backup_path = Some(backup.display().to_string());
                     }
                 }
-                atomic_write_text(&env.claude_settings_path, &formatted)?;
+                atomic_write_text_mode(&env.claude_settings_path, &formatted, mode)?;
             }
         }
     }
@@ -516,13 +519,16 @@ pub fn uninstall_hooks(
                 if remove_managed_claude_hooks(&mut val, &hooks_dir) {
                     claude_settings_updated = true;
                     if !opts.dry_run {
+                        let mode = settings_mode(&env.claude_settings_path);
                         let backup = backup_path_for(&env.claude_settings_path);
-                        if !backup.exists() {
-                            atomic_write_text(&backup, &raw)?;
+                        if backup.exists() {
+                            restrict_to(&backup, mode)?;
+                        } else {
+                            atomic_write_text_mode(&backup, &raw, mode)?;
                             claude_backup_path = Some(backup.display().to_string());
                         }
                         let formatted = format!("{}\n", serde_json::to_string_pretty(&val)?);
-                        atomic_write_text(&env.claude_settings_path, &formatted)?;
+                        atomic_write_text_mode(&env.claude_settings_path, &formatted, mode)?;
                     }
                 }
             }
@@ -883,7 +889,47 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.bak"))
 }
 
+/// The mode a rewritten Claude `settings.json`, and its backup, keep: the file's own mode, or
+/// owner-only (0600) for a new one, since its `env` block often holds API tokens. Unix only;
+/// Windows ignores it.
+fn settings_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            return meta.permissions().mode() & 0o7777;
+        }
+    }
+    let _ = path;
+    0o600
+}
+
+/// Take from an existing file any permission bit `mode` lacks, such as a `settings.json.bak`
+/// an earlier release wrote 0644 beside a 0600 `settings.json`.
+fn restrict_to(path: &Path, mode: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let current = fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if current & !mode != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(current & mode))
+                .with_context(|| format!("restricting {}", path.display()))?;
+        }
+    }
+    let _ = (path, mode);
+    Ok(())
+}
+
 fn atomic_write_text(path: &Path, body: &str) -> anyhow::Result<()> {
+    atomic_write_text_mode(path, body, 0o644)
+}
+
+/// Replace `path` with `body` atomically, leaving it with `mode` on Unix.
+fn atomic_write_text_mode(path: &Path, body: &str, mode: u32) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -899,8 +945,10 @@ fn atomic_write_text(path: &Path, body: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     tmp.persist(path)
         .map_err(|e| anyhow::anyhow!("persisting {}: {}", path.display(), e.error))?;
     Ok(())

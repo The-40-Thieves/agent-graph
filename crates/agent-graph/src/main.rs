@@ -4472,6 +4472,11 @@ fn run_ui_cmd(args: UiCliArgs) -> anyhow::Result<ExitCode> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // `~/.agent-graph` holds the database and the mirror's raw transcripts: keep it to its
+    // owner, including an install made before agent-graph created it that way.
+    if let Err(err) = agent_graph_core::tighten_private_dir(&default_out_dir()) {
+        eprintln!("warning: {err:#}");
+    }
     let res = match cli.command {
         Commands::Extract(args) => run_extract(args),
         Commands::Refresh(args) => run_refresh(args),
