@@ -278,9 +278,13 @@ fn is_transient_db_lock_error(msg: &str) -> bool {
         || low.contains("sharing violation")
 }
 
-/// Open `db_path` in read-only mode with bounded retry/backoff across concurrent Windows swaps.
+/// Open `db_path` in read-only mode with bounded retry/backoff across concurrent Windows swaps
+/// and refresh load phases.
+///
+/// A refresh holds DuckDB's write lock only while it loads parsed batches, so a reader waits
+/// out that phase: up to about 5 s in all before it gives up.
 pub fn open_duckdb_readonly_resilient(db_path: &Path) -> anyhow::Result<Connection> {
-    const BACKOFFS_MS: [u64; 8] = [15, 30, 60, 100, 150, 200, 250, 250];
+    const BACKOFFS_MS: [u64; 13] = [15, 30, 60, 100, 150, 200, 250, 350, 500, 750, 800, 900, 1000];
     let mut last_err: Option<anyhow::Error> = None;
     for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
         let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
@@ -1592,6 +1596,10 @@ impl Drop for FullStreamLoader {
 }
 
 /// Streaming transactional incremental loader with contention-free Windows staging swap fallback.
+///
+/// `new` takes only the agent-graph writer lock; DuckDB's own write lock, which keeps every
+/// reader out, is taken when the first batch is loaded (or at `finish`). Callers that parse
+/// before they load keep readers working for the whole parse.
 pub struct IncrementalStreamLoader {
     db_path: PathBuf,
     staging_path: Option<PathBuf>,
@@ -1605,104 +1613,134 @@ pub struct IncrementalStreamLoader {
     _writer_lock: Option<DbWriterLockGuard>,
 }
 
+/// Open `db_path` read-write, or a shadow copy of it ONLY when exclusively read-only readers
+/// hold file locks (never bypassing an active RW writer). Returns the connection and, for a
+/// shadow copy, its path.
+fn open_incremental_target(db_path: &Path) -> anyhow::Result<(Connection, Option<PathBuf>)> {
+    match Connection::open(db_path) {
+        Ok(c) => {
+            make_db_private(db_path);
+            Ok((c, None))
+        }
+        Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
+            // Verify whether another writer holds db_path RW vs only ReadOnly readers.
+            // DuckDB permits concurrent ReadOnly opens alongside ReadOnly holders, whereas
+            // opening ReadOnly fails if an uncoordinated external RW writer is open.
+            let ro_cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
+            match Connection::open_with_flags(db_path, ro_cfg) {
+                Ok(ro_probe) => {
+                    drop(ro_probe);
+                }
+                Err(ro_err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "refusing incremental shadow staging because {} has an active writer lock ({})",
+                        db_path.display(),
+                        ro_err
+                    )));
+                }
+            }
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let st_path = parent.join(format!(
+                ".agentgraph.inc-staging-{}-{}.duckdb",
+                std::process::id(),
+                next_staging_seq()
+            ));
+            if st_path.exists() {
+                let _ = std::fs::remove_file(&st_path);
+            }
+            let st_wal = wal_path(&st_path);
+            if st_wal.exists() {
+                let _ = std::fs::remove_file(&st_wal);
+            }
+            std::fs::copy(db_path, &st_path).with_context(|| {
+                format!(
+                    "copying read-locked {} to incremental staging {}",
+                    db_path.display(),
+                    st_path.display()
+                )
+            })?;
+            let src_wal = wal_path(db_path);
+            if src_wal.is_file() {
+                let _ = std::fs::copy(&src_wal, &st_wal);
+            }
+            let st_con = Connection::open(&st_path).with_context(|| {
+                format!("opening incremental staging copy {}", st_path.display())
+            })?;
+            make_db_private(&st_path);
+            Ok((st_con, Some(st_path)))
+        }
+        Err(err) => {
+            Err(anyhow::Error::new(err)
+                .context(format!("opening {} for incremental refresh", db_path.display())))
+        }
+    }
+}
+
 impl IncrementalStreamLoader {
-    /// Open `db_path` (or stage via a shadow copy ONLY when exclusively read-only readers hold
-    /// file locks, never bypassing active RW writers) and begin a single incremental transaction.
+    /// Take the writer lock for `db_path` and finish any interrupted swap. The database itself
+    /// is opened, and the incremental transaction begun, on the first load.
     pub fn new(db_path: &Path, schema_v1: bool) -> anyhow::Result<Self> {
         let writer_lock = DbWriterLockGuard::acquire(db_path)?;
         finish_interrupted_swap(db_path)?;
-        let (con, staging_path) = match Connection::open(db_path) {
-            Ok(c) => {
-                make_db_private(db_path);
-                (c, None)
-            }
-            Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
-                // Verify whether another writer holds db_path RW vs only ReadOnly readers.
-                // DuckDB permits concurrent ReadOnly opens alongside ReadOnly holders, whereas
-                // opening ReadOnly fails if an uncoordinated external RW writer is open.
-                let ro_cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
-                match Connection::open_with_flags(db_path, ro_cfg) {
-                    Ok(ro_probe) => {
-                        drop(ro_probe);
-                    }
-                    Err(ro_err) => {
-                        return Err(anyhow::Error::new(err).context(format!(
-                            "refusing incremental shadow staging because {} has an active writer lock ({})",
-                            db_path.display(),
-                            ro_err
-                        )));
-                    }
-                }
-                let parent = db_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let st_path = parent.join(format!(
-                    ".agentgraph.inc-staging-{}-{}.duckdb",
-                    std::process::id(),
-                    next_staging_seq()
-                ));
-                if st_path.exists() {
-                    let _ = std::fs::remove_file(&st_path);
-                }
-                let st_wal = wal_path(&st_path);
-                if st_wal.exists() {
-                    let _ = std::fs::remove_file(&st_wal);
-                }
-                std::fs::copy(db_path, &st_path).with_context(|| {
-                    format!(
-                        "copying read-locked {} to incremental staging {}",
-                        db_path.display(),
-                        st_path.display()
-                    )
-                })?;
-                let src_wal = wal_path(db_path);
-                if src_wal.is_file() {
-                    let _ = std::fs::copy(&src_wal, &st_wal);
-                }
-                let st_con = Connection::open(&st_path).with_context(|| {
-                    format!("opening incremental staging copy {}", st_path.display())
-                })?;
-                make_db_private(&st_path);
-                (st_con, Some(st_path))
-            }
-            Err(err) => {
-                return Err(anyhow::Error::new(err)
-                    .context(format!("opening {} for incremental refresh", db_path.display())));
-            }
-        };
-        let has_provenance = if schema_v1 {
+        let pricing_catalog = PricingCatalog::load_for_out_dir(db_path.parent());
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            staging_path: None,
+            con: None,
+            schema_v1,
+            has_provenance: false,
+            pricing_catalog,
+            extra_models: HashMap::new(),
+            rotate_generation: false,
+            finished: false,
+            _writer_lock: Some(writer_lock),
+        })
+    }
+
+    /// Whether the database is open (DuckDB's write lock held) yet.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.con.is_some()
+    }
+
+    /// Open the database and begin the incremental transaction, once.
+    fn ensure_open(&mut self) -> anyhow::Result<()> {
+        if self.con.is_some() {
+            return Ok(());
+        }
+        if self.finished {
+            anyhow::bail!("incremental connection closed");
+        }
+        let (con, staging_path) = open_incremental_target(&self.db_path)?;
+        self.staging_path = staging_path;
+        // Until the transaction begins, a failure must not leave a staging copy behind: Drop
+        // cleans it up because `con` and `staging_path` are both set before any `?` below.
+        self.con = Some(con);
+        let con = self.con.as_ref().context("incremental connection closed")?;
+        self.has_provenance = if self.schema_v1 {
             false
         } else {
-            ensure_step_cost_columns(&con)?;
-            ensure_touch_scope_columns(&con)?;
-            con_has_provenance(&con)?
+            ensure_step_cost_columns(con)?;
+            ensure_touch_scope_columns(con)?;
+            con_has_provenance(con)?
         };
-        let mut extra_models = HashMap::new();
+        let mut stored_models = HashMap::new();
         if let Ok(mut stmt) =
             con.prepare("SELECT session_id, model FROM sessions WHERE model IS NOT NULL")
             && let Ok(mut rows) = stmt.query([])
         {
             while let Ok(Some(r)) = rows.next() {
                 if let (Ok(sid), Ok(m)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
-                    extra_models.insert(sid, m);
+                    stored_models.insert(sid, m);
                 }
             }
         }
         con.execute_batch("BEGIN TRANSACTION")?;
-        let pricing_catalog = PricingCatalog::load_for_out_dir(db_path.parent());
-        Ok(Self {
-            db_path: db_path.to_path_buf(),
-            staging_path,
-            con: Some(con),
-            schema_v1,
-            has_provenance,
-            pricing_catalog,
-            extra_models,
-            rotate_generation: false,
-            finished: false,
-            _writer_lock: Some(writer_lock),
-        })
+        self.extra_models = stored_models;
+        Ok(())
     }
 
     /// Rotate `agent_graph_meta.db_generation` on commit (used for scoped full rebuilds).
@@ -1719,6 +1757,7 @@ impl IncrementalStreamLoader {
         if emits.is_empty() && stale_sessions.is_empty() {
             return Ok(());
         }
+        self.ensure_open()?;
         for sid in stale_sessions {
             self.extra_models.remove(sid);
         }
@@ -1756,6 +1795,7 @@ impl IncrementalStreamLoader {
         newly_pruned_sessions: &[String],
         restored_sessions: &[String],
     ) -> anyhow::Result<TableCounts> {
+        self.ensure_open()?;
         let con = self
             .con
             .take()
@@ -2862,5 +2902,62 @@ mod tests {
         assert_eq!(read(&db), "live");
         assert_eq!(read(&wal_path(&db)), "live-wal");
         assert!(!wal_path(&wal_path(&db)).exists());
+    }
+
+    #[test]
+    fn incremental_loader_leaves_the_db_to_readers_until_it_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        let session = |sid: &str| Emit {
+            sessions: vec![SessionRow {
+                session_id: sid.to_string(),
+                thread_id: None,
+                agent: "codex".to_string(),
+                source_path: format!("/tmp/{sid}.jsonl"),
+                title: None,
+                started_at: None,
+                ended_at: None,
+                project: None,
+                project_key: None,
+                git_branch: None,
+                model: Some("gpt-5".to_string()),
+                parent_session_id: None,
+                is_subagent: false,
+                n_steps: 0,
+                n_tool_calls: 0,
+                cli_version: None,
+                source_pruned: false,
+                source_id: None,
+                source_kind: None,
+                workspace_original: None,
+            }],
+            ..Default::default()
+        };
+        load_full(&db, &[session("s1")], false).unwrap();
+
+        let mut loader = IncrementalStreamLoader::new(&db, false).unwrap();
+        assert!(!loader.is_open());
+        // While the refresh parses, a reader opens and queries the database.
+        {
+            let ro = open_duckdb_readonly_resilient(&db).unwrap();
+            let n: i64 = ro
+                .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+        let stale: BTreeSet<String> = ["s2".to_string()].into_iter().collect();
+        loader.replace_batch(&[session("s2")], &stale).unwrap();
+        assert!(loader.is_open());
+        let counts = loader.finish(&[], &[]).unwrap();
+        assert_eq!(counts.sessions, 2);
+
+        // A loader dropped before it loads leaves the database as it was.
+        let loader = IncrementalStreamLoader::new(&db, false).unwrap();
+        drop(loader);
+        let ro = open_duckdb_readonly_resilient(&db).unwrap();
+        let n: i64 = ro
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
     }
 }
