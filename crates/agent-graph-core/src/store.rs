@@ -264,7 +264,7 @@ fn next_staging_seq() -> u64 {
     STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn is_transient_db_lock_error(msg: &str) -> bool {
+pub(crate) fn is_transient_db_lock_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     low.contains("being used by another process")
         || low.contains("access is denied")
