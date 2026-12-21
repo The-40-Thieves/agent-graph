@@ -2057,18 +2057,13 @@ impl RemoteQueryClient for SshRemoteClient {
             .map(|a| shell_quote_posix(a))
             .collect::<Vec<_>>()
             .join(" ");
-        let out = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                &format!("ConnectTimeout={}", self.connect_timeout_secs),
-                "--",
-                remote.ssh_target.trim(),
-                &remote_cmd,
-            ])
-            .output()
-            .with_context(|| format!("running ssh batch query against {}", remote.source_id))?;
+        let connect = format!("ConnectTimeout={}", self.connect_timeout_secs);
+        let out = run_ssh_query(
+            &["-o", "BatchMode=yes", "-o", &connect, "--", remote.ssh_target.trim(), &remote_cmd],
+            Duration::from_secs(self.connect_timeout_secs).saturating_add(SSH_QUERY_TIMEOUT),
+            SSH_QUERY_MAX_OUTPUT,
+        )
+        .with_context(|| format!("running ssh batch query against {}", remote.source_id))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             bail!(
@@ -2118,18 +2113,13 @@ impl RemoteQueryClient for SshRemoteClient {
             .map(|a| shell_quote_posix(a))
             .collect::<Vec<_>>()
             .join(" ");
-        let out = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                &format!("ConnectTimeout={}", self.connect_timeout_secs),
-                "--",
-                remote.ssh_target.trim(),
-                &remote_cmd,
-            ])
-            .output()
-            .with_context(|| format!("running ssh session query against {}", remote.source_id))?;
+        let connect = format!("ConnectTimeout={}", self.connect_timeout_secs);
+        let out = run_ssh_query(
+            &["-o", "BatchMode=yes", "-o", &connect, "--", remote.ssh_target.trim(), &remote_cmd],
+            Duration::from_secs(self.connect_timeout_secs).saturating_add(SSH_QUERY_TIMEOUT),
+            SSH_QUERY_MAX_OUTPUT,
+        )
+        .with_context(|| format!("running ssh session query against {}", remote.source_id))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             bail!(
@@ -2141,6 +2131,77 @@ impl RemoteQueryClient for SshRemoteClient {
         serde_json::from_slice(&out.stdout)
             .with_context(|| format!("parsing federated sessions JSON from {}", remote.source_id))
     }
+}
+
+/// Longest a federated SSH query may run once connected; the connect timeout is added to it.
+const SSH_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Most a federated SSH query may print on stdout. A reply this large is a broken or hostile
+/// remote, not a query result.
+const SSH_QUERY_MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+/// stderr is only read for an error message.
+const SSH_QUERY_MAX_STDERR: u64 = 64 * 1024;
+
+/// Run `ssh args`, killing it once it runs longer than `timeout` or prints more than
+/// `max_stdout` bytes. stdin is closed, so a remote that waits for input fails at once.
+fn run_ssh_query(
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: u64,
+) -> anyhow::Result<std::process::Output> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut child = Command::new("ssh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning ssh")?;
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout = child.stdout.take().map(|pipe| {
+        let overflow = Arc::clone(&overflow);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(max_stdout.saturating_add(1)).read_to_end(&mut buf);
+            if buf.len() as u64 > max_stdout {
+                overflow.store(true, Ordering::Relaxed);
+            }
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut pipe).take(SSH_QUERY_MAX_STDERR).read_to_end(&mut buf);
+            // Keep draining, so a chatty remote cannot block on a full pipe.
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            buf
+        })
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let over = overflow.load(Ordering::Relaxed);
+        if over || started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout.map(std::thread::JoinHandle::join);
+            let _ = stderr.map(std::thread::JoinHandle::join);
+            if over {
+                anyhow::bail!("ssh printed more than {max_stdout} bytes; stopped it");
+            }
+            anyhow::bail!("ssh did not finish within {}s; stopped it", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    if stdout.len() as u64 > max_stdout {
+        anyhow::bail!("ssh printed more than {max_stdout} bytes");
+    }
+    Ok(std::process::Output { status, stdout, stderr })
 }
 
 /// Merge local `file_history` with remote fallbacks via `client`, returning partial results

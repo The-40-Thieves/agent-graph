@@ -106,17 +106,7 @@ pub fn load_signing_pubkey_if_present(out_dir: &Path) -> Option<String> {
 pub fn load_or_create_signing_key(out_dir: &Path) -> anyhow::Result<Ed25519Signer> {
     let key_path = resolve_signing_key_path(out_dir);
     if key_path.is_file() {
-        let raw = fs::read_to_string(&key_path)
-            .with_context(|| format!("reading signing key {}", key_path.display()))?;
-        let parsed: StoredSigningKey = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing signing key {}", key_path.display()))?;
-        let seed_raw = BASE64_STD
-            .decode(parsed.seed_b64.as_bytes())
-            .context("decoding signing key seed_b64")?;
-        let seed: [u8; 32] = seed_raw
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid signing key seed length"))?;
-        return Ok(Ed25519Signer::from_seed_bytes(parsed.key_id, seed));
+        return read_signing_key(&key_path);
     }
 
     if let Some(parent) = key_path.parent() {
@@ -147,9 +137,29 @@ pub fn load_or_create_signing_key(out_dir: &Path) -> anyhow::Result<Ed25519Signe
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
     }
-    tmp.persist(&key_path)
-        .map_err(|e| anyhow::anyhow!("persisting {}: {}", key_path.display(), e.error))?;
-    Ok(signer)
+    // Never replace a key: two hooks starting at once may both get here, and the one that
+    // loses must use the key the other wrote, or its notes would be signed by a lost key.
+    match tmp.persist_noclobber(&key_path) {
+        Ok(_) => Ok(signer),
+        Err(e) if key_path.is_file() => read_signing_key(&key_path)
+            .with_context(|| format!("another process created {} first", key_path.display()))
+            .map_err(|err| err.context(e.error)),
+        Err(e) => Err(anyhow::anyhow!("persisting {}: {}", key_path.display(), e.error)),
+    }
+}
+
+fn read_signing_key(key_path: &Path) -> anyhow::Result<Ed25519Signer> {
+    let raw = fs::read_to_string(key_path)
+        .with_context(|| format!("reading signing key {}", key_path.display()))?;
+    let parsed: StoredSigningKey = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing signing key {}", key_path.display()))?;
+    let seed_raw = BASE64_STD
+        .decode(parsed.seed_b64.as_bytes())
+        .context("decoding signing key seed_b64")?;
+    let seed: [u8; 32] = seed_raw
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid signing key seed length"))?;
+    Ok(Ed25519Signer::from_seed_bytes(parsed.key_id, seed))
 }
 
 /// Sign a `GitNotePayload` in place using `signer`.
@@ -368,6 +378,91 @@ fn strip_managed_hook_block(existing: &str) -> String {
     out
 }
 
+/// The interpreters a managed shell block can run under.
+const SHELL_INTERPRETERS: [&str; 6] = ["sh", "bash", "dash", "zsh", "ksh", "ash"];
+
+/// The interpreter a hook's shebang names (`python3` for `#!/usr/bin/env python3`), or
+/// `None` without a shebang.
+fn hook_interpreter(script: &str) -> Option<String> {
+    let first = script.lines().next()?.strip_prefix("#!")?;
+    let mut words = first.split_whitespace();
+    let prog = words.next()?;
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    if base == "env" {
+        // `env -S sh -e` and the like: the first word that is not an option.
+        return words.find(|w| !w.starts_with('-')).map(str::to_string);
+    }
+    Some(base.to_string())
+}
+
+/// `existing` (with any managed block already removed) with `block` added.
+///
+/// The block goes right after the shebang, so an `exit` or `exec` later in the hook cannot
+/// skip it; it ends in `|| true`, so it never changes what the rest of the hook does. A hook
+/// in another language (Python, Node) cannot run shell lines, so it is refused.
+fn hook_with_managed_block(existing: &str, block: &str) -> anyhow::Result<String> {
+    if existing.trim().is_empty() {
+        return Ok(format!("#!/usr/bin/env sh\n{block}"));
+    }
+    let Some(interp) = hook_interpreter(existing) else {
+        // Git runs a hook without a shebang with sh.
+        return Ok(format!("#!/usr/bin/env sh\n{block}{existing}"));
+    };
+    if !SHELL_INTERPRETERS.contains(&interp.as_str()) {
+        let cmd = block
+            .lines()
+            .filter(|l| !l.starts_with("# "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!(
+            "the existing hook is a {interp} script, which cannot run the shell line agent-graph adds; \
+             leave it as it is and run this from it yourself:\n  {cmd}"
+        );
+    }
+    let (shebang, rest) = existing.split_once('\n').unwrap_or((existing, ""));
+    Ok(format!("{shebang}\n{block}{rest}"))
+}
+
+/// Refuse a hooks directory that git tracks (husky's `.husky`, a `core.hooksPath` in the
+/// work tree): the managed block holds absolute paths of this machine, which would be
+/// committed for everyone.
+fn refuse_tracked_hooks_dir(top: &Path, hooks_dir: &Path) -> anyhow::Result<()> {
+    let top_c = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+    let hooks_c = fs::canonicalize(hooks_dir).unwrap_or_else(|_| hooks_dir.to_path_buf());
+    let Ok(rel) = hooks_c.strip_prefix(&top_c) else {
+        return Ok(());
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        return Ok(());
+    }
+    let tracked = run_git(top, &["ls-files", "--", &rel])?.unwrap_or_default();
+    if !tracked.trim().is_empty() {
+        anyhow::bail!(
+            "the hooks directory {} is tracked by git (core.hooksPath, husky): installing would \
+             commit this machine's paths into the repository; add the agent-graph hook call \
+             through that tool's own config instead",
+            hooks_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Replace `path` with `contents` through a temp file and a rename, so a hook is never seen
+/// half written, and leave it executable.
+fn write_hook_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating a temp file in {}", parent.display()))?;
+    tmp.write_all(contents.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("writing {}", path.display()))?;
+    make_hook_executable(tmp.path());
+    tmp.persist(path)
+        .map_err(|e| anyhow::Error::new(e.error).context(format!("replacing {}", path.display())))?;
+    Ok(())
+}
+
 fn make_hook_executable(path: &Path) {
     #[cfg(unix)]
     {
@@ -419,6 +514,7 @@ pub fn install_git_hooks(
     sign: bool,
 ) -> anyhow::Result<GitHookInstallReport> {
     let (top, hooks_dir) = resolve_repo_and_hooks_dir(repo)?;
+    refuse_tracked_hooks_dir(&top, &hooks_dir)?;
     fs::create_dir_all(&hooks_dir)?;
     let cwd = std::env::current_dir().context("resolving current working directory")?;
     let resolved_bin = match bin_path {
@@ -458,7 +554,8 @@ pub fn install_git_hooks(
         HOOK_END_MARK
     );
 
-    let mut installed = Vec::new();
+    // Every hook is checked before any is written, so a refusal leaves both as they were.
+    let mut planned = Vec::new();
     for (name, block) in [
         ("post-commit", post_commit_cmd),
         ("post-rewrite", post_rewrite_cmd),
@@ -467,15 +564,15 @@ pub fn install_git_hooks(
         let prev = if hook_path.is_file() {
             fs::read_to_string(&hook_path)?
         } else {
-            "#!/usr/bin/env sh\n".to_string()
+            String::new()
         };
-        let mut updated = strip_managed_hook_block(&prev);
-        if !updated.starts_with("#!") {
-            updated = format!("#!/usr/bin/env sh\n{updated}");
-        }
-        updated.push_str(&block);
-        fs::write(&hook_path, updated)?;
-        make_hook_executable(&hook_path);
+        let updated = hook_with_managed_block(&strip_managed_hook_block(&prev), &block)
+            .with_context(|| format!("installing into {}", hook_path.display()))?;
+        planned.push((name, hook_path, updated));
+    }
+    let mut installed = Vec::new();
+    for (name, hook_path, updated) in planned {
+        write_hook_atomic(&hook_path, &updated)?;
         installed.push(name.to_string());
     }
 
@@ -505,7 +602,7 @@ pub fn uninstall_git_hooks(repo: &Path) -> anyhow::Result<GitHookUninstallReport
         if only_shebang {
             fs::remove_file(&hook_path)?;
         } else {
-            fs::write(&hook_path, cleaned)?;
+            write_hook_atomic(&hook_path, &cleaned)?;
         }
         removed.push(name.to_string());
     }

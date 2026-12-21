@@ -4,7 +4,7 @@ use agent_graph_core::git_hooks::{
     NoteSignatureStatus, VerifyPrOptions, blame_file, handle_post_commit, handle_post_rewrite,
     install_git_hooks, load_or_create_signing_key, uninstall_git_hooks, verify_pr_range,
 };
-use agent_graph_core::host::Ed25519Signer;
+use agent_graph_core::host::{Ed25519Signer, ProvenanceSigner};
 use agent_graph_core::model::{Emit, FileTouchRow, SessionRow, StepRow, ToolCallRow};
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::load_full;
@@ -1089,4 +1089,108 @@ fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_n
     assert_eq!(pure_blame.agent_lines, 1);
     assert_eq!(pure_blame.lines[0].author_kind, "agent");
     assert_eq!(pure_blame.lines[0].session_id.as_deref(), Some("sess-pure-legacy"));
+}
+
+fn hooks_dir_of(repo_dir: &Path) -> std::path::PathBuf {
+    let hooks_dir = Path::new(&git(repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
+    let hooks_abs = if hooks_dir.is_absolute() {
+        hooks_dir
+    } else {
+        repo_dir.join(hooks_dir)
+    };
+    std::fs::create_dir_all(&hooks_abs).unwrap();
+    hooks_abs
+}
+
+#[test]
+fn install_refuses_a_python_hook_and_leaves_both_hooks_untouched() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    let hooks = hooks_dir_of(&repo_dir);
+    let python_hook = "#!/usr/bin/env python3\nprint('custom')\n";
+    std::fs::write(hooks.join("post-commit"), python_hook).unwrap();
+
+    let err = install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("python3"), "{msg}");
+    assert!(msg.contains("git-hooks post-commit"), "the message names the command to run: {msg}");
+    assert_eq!(std::fs::read_to_string(hooks.join("post-commit")).unwrap(), python_hook);
+    assert!(!hooks.join("post-rewrite").exists(), "nothing is written when one hook is refused");
+}
+
+#[test]
+fn install_puts_the_block_before_an_early_exit_in_a_shell_hook() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    let hooks = hooks_dir_of(&repo_dir);
+    std::fs::write(hooks.join("post-commit"), "#!/bin/bash\necho before\nexit 0\n").unwrap();
+    std::fs::write(hooks.join("post-rewrite"), "echo no-shebang\n").unwrap();
+
+    install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap();
+    let post_commit = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
+    assert!(post_commit.starts_with("#!/bin/bash\n"), "{post_commit}");
+    let block = post_commit.find("# >>> agent-graph hook >>>").unwrap();
+    assert!(block < post_commit.find("exit 0").unwrap(), "{post_commit}");
+    assert!(post_commit.contains("echo before"));
+
+    let post_rewrite = std::fs::read_to_string(hooks.join("post-rewrite")).unwrap();
+    assert!(post_rewrite.starts_with("#!"), "a shebang is added: {post_rewrite}");
+    assert!(post_rewrite.contains("echo no-shebang"));
+    assert!(post_rewrite.find("# >>> agent-graph hook >>>").unwrap() < post_rewrite.find("echo no-shebang").unwrap());
+
+    uninstall_git_hooks(&repo_dir).unwrap();
+    let restored = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
+    assert!(!restored.contains("agent-graph hook"));
+    assert!(restored.contains("exit 0"));
+}
+
+#[test]
+fn install_refuses_a_hooks_dir_tracked_in_the_repository() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(repo_dir.join(".husky")).unwrap();
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "t@example.com"]);
+    git(&repo_dir, &["config", "user.name", "t"]);
+    std::fs::write(repo_dir.join(".husky/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+    git(&repo_dir, &["add", ".husky/pre-commit"]);
+    git(&repo_dir, &["commit", "-m", "husky"]);
+    git(&repo_dir, &["config", "core.hooksPath", ".husky"]);
+
+    let err = install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("core.hooksPath"), "{msg}");
+    assert!(!repo_dir.join(".husky/post-commit").exists());
+}
+
+#[test]
+fn concurrent_first_use_settles_on_one_signing_key() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let ids: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let out = out_dir.clone();
+                scope.spawn(move || {
+                    let signer = load_or_create_signing_key(&out).unwrap();
+                    signer.key_id().unwrap().to_string()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
+    let reloaded = load_or_create_signing_key(&out_dir).unwrap();
+    assert_eq!(reloaded.key_id().unwrap(), ids[0]);
 }

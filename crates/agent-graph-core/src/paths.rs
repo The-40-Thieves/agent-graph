@@ -8,6 +8,24 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Path searches cut short because a pattern hit its backtracking limit, since the last
+/// [`take_path_extraction_gaps`]. Each one is a stretch of text whose paths were not mined.
+static PATH_EXTRACTION_GAPS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many path searches were cut short since the last call, resetting the count.
+#[must_use]
+pub fn take_path_extraction_gaps() -> usize {
+    PATH_EXTRACTION_GAPS.swap(0, Ordering::Relaxed)
+}
+
+/// Record a search cut short at `pos` and return where to resume: past the end of that line,
+/// so one pathological line costs only itself. `None` means there is nothing left to scan.
+fn skip_after_gap(text: &str, pos: usize) -> Option<usize> {
+    PATH_EXTRACTION_GAPS.fetch_add(1, Ordering::Relaxed);
+    text[pos..].find('\n').map(|i| pos + i + 1)
+}
 
 pub const CODE_EXT: &[&str] = &[
     "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "kt", "cs", "rb", "php",
@@ -385,7 +403,11 @@ fn blank_fancy_matches(text: &str, pattern: &FancyRegex, trim_words: bool) -> (S
                     }
                 };
             }
-            _ => break,
+            Ok(None) => break,
+            Err(_) => match skip_after_gap(text, pos) {
+                Some(next) => pos = next,
+                None => break,
+            },
         }
     }
     if ranges.is_empty() {
@@ -509,7 +531,11 @@ pub fn mine_paths(
                     }
                 };
             }
-            _ => break,
+            Ok(None) => break,
+            Err(_) => match skip_after_gap(&current, pos) {
+                Some(next) => pos = next,
+                None => break,
+            },
         }
     }
 
@@ -606,6 +632,19 @@ pub fn class_op(tool_class: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_cut_short_is_counted_and_the_next_line_is_still_mined() {
+        // A long run the relative-path pattern backtracks through past its limit.
+        let text = format!("{}\nsee src/main.rs here\n", "a.".repeat(20_000));
+        let found = mine_paths(Some(&text), "unknown", 40, "prose");
+        assert!(take_path_extraction_gaps() >= 1, "the cut-short search is counted");
+        assert!(
+            found.iter().any(|(p, _, _)| p.ends_with("src/main.rs")),
+            "the line after it is still mined: {found:?}"
+        );
+    }
+
     use tempfile::TempDir;
 
     fn pick_drives() -> (String, String) {

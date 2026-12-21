@@ -2182,7 +2182,12 @@ pub fn query_blame_ui(
     let (matched_repo, target_file) =
         resolve_indexed_file_for_blame(&con, &indexed_repos, raw_path, q.repo.as_deref())?;
 
-    let top_raw = match run_git(&matched_repo, &["rev-parse", "--show-toplevel"]) {
+    // Ask the file's own directory: a nested repository under an indexed root owns its files.
+    let file_dir = target_file
+        .parent()
+        .filter(|d| d.is_dir())
+        .unwrap_or(matched_repo.as_path());
+    let top_raw = match run_git(file_dir, &["rev-parse", "--show-toplevel"]) {
         Ok(Some(s)) if !s.trim().is_empty() => s,
         _ => {
             return Err((
@@ -2192,6 +2197,14 @@ pub fn query_blame_ui(
         }
     };
     let top = PathBuf::from(top_raw.trim());
+    // Only a repository a session worked in is readable. An indexed folder that merely holds
+    // other work trees (a projects folder, the home directory) does not open them.
+    if !indexed_repos.iter().any(|r| path_within_canon(&top, r).is_some()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            anyhow::anyhow!("forbidden: no indexed session worked in this file's repository"),
+        ));
+    }
     let git_rel = path_within_canon(&top, &target_file).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
