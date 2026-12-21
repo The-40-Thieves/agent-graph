@@ -1194,3 +1194,55 @@ fn concurrent_first_use_settles_on_one_signing_key() {
     let reloaded = load_or_create_signing_key(&out_dir).unwrap();
     assert_eq!(reloaded.key_id().unwrap(), ids[0]);
 }
+
+#[test]
+fn an_existing_post_rewrite_hook_still_reads_the_rewritten_commits() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.email", "t@example.com"]);
+    git(&repo_dir, &["config", "user.name", "t"]);
+    git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    let hooks = hooks_dir_of(&repo_dir);
+    std::fs::write(hooks.join("post-rewrite"), "#!/bin/sh\ncat > rewrite-input.txt\n").unwrap();
+    // A stand-in for agent-graph that drains stdin, as the real post-rewrite handler does.
+    let fake_bin = tmp.path().join("fake-agent-graph");
+    std::fs::write(&fake_bin, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    install_git_hooks(&repo_dir, Some(&out_dir), Some(&fake_bin), false).unwrap();
+
+    std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+    git(&repo_dir, &["add", "a.txt"]);
+    git(&repo_dir, &["commit", "-m", "first"]);
+    let old_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    git(&repo_dir, &["commit", "--amend", "-m", "first, amended"]);
+    let new_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let seen = std::fs::read_to_string(repo_dir.join("rewrite-input.txt")).unwrap();
+    assert!(seen.contains(&format!("{old_sha} {new_sha}")), "{seen:?}");
+}
+
+#[test]
+fn a_failed_second_hook_write_puts_the_first_hook_back() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    let hooks = hooks_dir_of(&repo_dir);
+    let original = "#!/bin/sh\necho original\n";
+    std::fs::write(hooks.join("post-commit"), original).unwrap();
+    // A directory where post-rewrite goes makes its write fail after post-commit's succeeded.
+    std::fs::create_dir_all(hooks.join("post-rewrite")).unwrap();
+
+    install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap_err();
+    assert_eq!(std::fs::read_to_string(hooks.join("post-commit")).unwrap(), original);
+}

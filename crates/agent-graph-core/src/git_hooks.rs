@@ -545,8 +545,21 @@ pub fn install_git_hooks(
         sign_flag,
         HOOK_END_MARK
     );
+    // git passes the rewritten commits on stdin, which the hook's own lines may read too:
+    // buffer them, hand them to agent-graph, then put them back on stdin for the rest.
     let post_rewrite_cmd = format!(
-        "{}\n{} git-hooks post-rewrite --repo .{}{} >/dev/null 2>&1 || true\n{}\n",
+        "{}\n\
+         __agent_graph_rewrites=$(cat)\n\
+         printf '%s\\n' \"$__agent_graph_rewrites\" | {} git-hooks post-rewrite --repo .{}{} >/dev/null 2>&1 || true\n\
+         if [ -n \"$__agent_graph_rewrites\" ]; then\n\
+         exec <<__AGENT_GRAPH_REWRITES__\n\
+         $__agent_graph_rewrites\n\
+         __AGENT_GRAPH_REWRITES__\n\
+         else\n\
+         exec </dev/null\n\
+         fi\n\
+         unset __agent_graph_rewrites\n\
+         {}\n",
         HOOK_START_MARK,
         shell_quote_single(&bin_str),
         out_flag,
@@ -568,12 +581,24 @@ pub fn install_git_hooks(
         };
         let updated = hook_with_managed_block(&strip_managed_hook_block(&prev), &block)
             .with_context(|| format!("installing into {}", hook_path.display()))?;
-        planned.push((name, hook_path, updated));
+        let existed = hook_path.is_file();
+        planned.push((name, hook_path, updated, existed.then_some(prev)));
     }
+    // A write that fails puts back the hooks already written, so the two never disagree.
     let mut installed = Vec::new();
-    for (name, hook_path, updated) in planned {
-        write_hook_atomic(&hook_path, &updated)?;
-        installed.push(name.to_string());
+    let mut written: Vec<(&PathBuf, &Option<String>)> = Vec::new();
+    for (name, hook_path, updated, prev) in &planned {
+        if let Err(e) = write_hook_atomic(hook_path, updated) {
+            for (done_path, done_prev) in written.into_iter().rev() {
+                let _ = match done_prev {
+                    Some(text) => write_hook_atomic(done_path, text),
+                    None => fs::remove_file(done_path).map_err(Into::into),
+                };
+            }
+            return Err(e.context(format!("writing {}", hook_path.display())));
+        }
+        written.push((hook_path, prev));
+        installed.push((*name).to_string());
     }
 
     Ok(GitHookInstallReport {
