@@ -8,11 +8,11 @@ Turns Claude Code, Codex, Antigravity, Hermes, Grok Build, Muse Code, Factory Dr
 
 ## Install
 
-Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA256SUMS.txt`), and package manager manifests (`agent-graph.rb` for Homebrew, `agent-graph.json` for Scoop) are published on [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`):
+Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA256SUMS.txt`), and package manager manifests (`agent-graph.rb` for Homebrew, `agent-graph.json` for Scoop) are published on [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases) for Linux (`x86_64`, `aarch64`; glibc 2.28 or later, such as Debian 10, Ubuntu 20.04 or RHEL 8), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`):
 
 - **Prebuilt binaries**: Download the archive for your platform from [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases), verify it against `SHA256SUMS.txt`, and place `agent-graph` and `agent-graph-mcp` on your `PATH`.
-- **Homebrew** (macOS `aarch64`, Linux): `brew install the-40-thieves/tap/agent-graph`
-- **Scoop** (Windows): `scoop install https://github.com/The-40-Thieves/agent-graph/releases/latest/download/agent-graph.json`
+- **Homebrew** (macOS, Linux): `brew install the-40-thieves/tap/agent-graph`
+- **Scoop** (Windows): `scoop bucket add the-40-thieves https://github.com/The-40-Thieves/scoop-bucket`, then `scoop install the-40-thieves/agent-graph`
 - **`cargo-binstall`**: fetches the same release archive for your target. agent-graph is not on crates.io, and the crates.io packages named `agent-graph` and `agent-graph-mcp` are unrelated projects, so always pass `--git`:
 
   ```sh

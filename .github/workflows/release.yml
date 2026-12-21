@@ -16,6 +16,9 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    # Linux builds inside manylinux_2_28, so the binaries run on glibc 2.28 and later (Debian 10,
+    # Ubuntu 20.04, RHEL 8) whatever the runner image is. An empty value means no container.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,11 +26,16 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7 # 2026.12.19-1
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6 # 2026.12.19-1
           - os: macos-latest
             target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -67,7 +75,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: release-${{ matrix.target }}
+          # Keyed on the container too: objects compiled against the runner's newer glibc must
+          # never be restored into the manylinux build.
+          shared-key: release-${{ matrix.target }}-${{ matrix.container && 'manylinux_2_28' || 'native' }}
 
       - name: Build release binaries
         shell: bash
@@ -87,6 +97,22 @@ jobs:
           "$CLI_BIN" --version
           "$CLI_BIN" selftest --json
           test -s "$MCP_BIN"
+
+      - name: Check the glibc floor
+        if: matrix.container
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for bin in agent-graph agent-graph-mcp; do
+            newest="$(objdump -T "target/$TARGET/release/$bin" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)"
+            echo "$bin needs $newest"
+            if [ "$(printf '%s\n' "$newest" GLIBC_2.28 | sort -V | tail -n 1)" != "GLIBC_2.28" ]; then
+              echo "::error::$bin needs $newest; the README promises glibc 2.28" >&2
+              exit 1
+            fi
+          done
 
       - name: Package archive
         shell: bash
@@ -177,12 +203,15 @@ jobs:
             awk -v f="$1" '$2 == f { print $1; exit }' dist/SHA256SUMS.txt
           }
           MAC_ARM_FILE="agent-graph-${TAG}-aarch64-apple-darwin.tar.gz"
+          MAC_X64_FILE="agent-graph-${TAG}-x86_64-apple-darwin.tar.gz"
           LINUX_X64_FILE="agent-graph-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
           LINUX_ARM_FILE="agent-graph-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
           MAC_ARM_SHA="$(lookup_sha "$MAC_ARM_FILE")"
+          MAC_X64_SHA="$(lookup_sha "$MAC_X64_FILE")"
           LINUX_X64_SHA="$(lookup_sha "$LINUX_X64_FILE")"
           LINUX_ARM_SHA="$(lookup_sha "$LINUX_ARM_FILE")"
           test -n "$MAC_ARM_SHA"
+          test -n "$MAC_X64_SHA"
           test -n "$LINUX_X64_SHA"
           test -n "$LINUX_ARM_SHA"
           BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
@@ -194,9 +223,15 @@ jobs:
             license "Apache-2.0"
 
             on_macos do
-              depends_on arch: :arm64
-              url "${BASE_URL}/${MAC_ARM_FILE}"
-              sha256 "${MAC_ARM_SHA}"
+              on_arm do
+                url "${BASE_URL}/${MAC_ARM_FILE}"
+                sha256 "${MAC_ARM_SHA}"
+              end
+
+              on_intel do
+                url "${BASE_URL}/${MAC_X64_FILE}"
+                sha256 "${MAC_X64_SHA}"
+              end
             end
 
             on_linux do
