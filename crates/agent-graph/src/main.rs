@@ -39,7 +39,7 @@ use agent_graph_core::mcp_service::{
     BudgetOptions, CardTouchesRequest, GetSessionRequest, McpService,
 };
 use agent_graph_core::mirror::{
-    MirrorIndex, capture_file_into_index, compute_storage_footprint, list_quarantine,
+    MirrorIndex, SnapshotEntry, capture_file_into_index, compute_storage_footprint, list_quarantine,
     load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
     save_mirror_index_and_release, verify_all,
 };
@@ -69,7 +69,7 @@ use agent_graph_core::session_ops::{
 };
 use agent_graph_core::store::{
     FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    DbWriterLockGuard, backup_db_with_wal, default_local_source_id, is_schema_v1, last_good_db_path, mark_pruned_flags, migrate_in_place,
+    DbWriterLockGuard, backup_db_with_wal, default_local_source_id, is_schema_v1, keep_pre_rebuild_copy, last_good_db_path, mark_pruned_flags, migrate_in_place,
     partition_sessions_for_local_rebuild, print_report, recover_interrupted_swap, recover_missing_db,
     write_store_meta,
 };
@@ -1493,12 +1493,31 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         None
     };
 
+    // A full rebuild (a schema or derivation upgrade, say) reads every transcript again.
+    // Those deleted from disk since the mirror captured them are read from their snapshot
+    // instead, so the rebuild keeps their sessions rather than refusing or dropping them.
+    // `--limit` truncates the listing on purpose, so it reads nothing extra from the mirror.
+    let mirror_fill: Vec<(String, SnapshotEntry)> = if plan.full && !args.no_mirror && args.limit.is_none() {
+        let index = load_mirror_index(&out_dir).context(
+            "a full rebuild reads transcripts missing on disk from the mirror, and its index \
+             could not be read; repair it, or pass --no-mirror to rebuild from disk alone",
+        )?;
+        mirror_fill_candidates(&index, &plan, &excluded_set, Some(agents.as_slice()))
+    } else {
+        Vec::new()
+    };
+    let mirror_fill_paths: Vec<PathBuf> = mirror_fill
+        .iter()
+        .map(|(_, s)| PathBuf::from(&s.source_path))
+        .collect();
+
     if plan.full && !db_path.exists() && !args.allow_history_loss {
         require_readable_manifest(&manifest_path, prior_manifest.is_some())?;
         // No database to ask: the manifest and the mirror still list what earlier runs kept.
         // Excluded agents' sources do not count as present: with no database there are no
         // archived rows to keep, so the rebuild would drop their sessions.
-        let planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
+        planned.extend(mirror_fill_paths.iter().cloned());
         // An unreadable mirror must stop the run: it may be the only record of a session.
         let mirror = load_mirror_index(&out_dir).context(
             "the database is missing, and the mirror index is needed to tell which sessions \
@@ -1519,6 +1538,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if guard {
         let mut planned: Vec<PathBuf> = plan.agent_files.values().flatten().cloned().collect();
         planned.extend(excluded_archived_paths.iter().cloned());
+        planned.extend(mirror_fill_paths.iter().cloned());
         let at_risk = history_at_risk_for_source(
             &db_path,
             &planned,
@@ -1766,6 +1786,94 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         );
     }
 
+    if !mirror_fill.is_empty() {
+        let fill_tmp = tempfile::tempdir()?;
+        let mut filled = 0usize;
+        let mut fill_failed = 0usize;
+        for (idx, (key, snap)) in mirror_fill.iter().enumerate() {
+            let staged = stage_archive_path(fill_tmp.path(), idx, key);
+            let parsed = materialize_snapshot(&out_dir, snap, &staged).and_then(|()| {
+                parse_agent_file(&snap.agent, &staged, text_mode).map_err(anyhow::Error::from)
+            });
+            match parsed {
+                Ok(mut emit) => {
+                    enforce_emit_redaction(&mut emit, redaction_mode);
+                    let on_disk = Path::new(&snap.source_path).exists();
+                    for s in &mut emit.sessions {
+                        s.source_path = snap.source_path.clone();
+                        if !args.schema_v1 {
+                            s.source_pruned = !on_disk;
+                        }
+                    }
+                    apply_provenance(&mut emit, &prov_cfg, &local_source_id, "local");
+                    for (k, v) in &emit.redactions {
+                        *total_redactions.entry(k.clone()).or_insert(0) += v;
+                    }
+                    let sess_ids: Vec<String> =
+                        emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    rot_builder.record(&emit.secret_findings, &snap.agent, &sess_ids, Some(key.as_str()));
+                    let pruned_at = prior_files
+                        .get(key)
+                        .and_then(|e| e.pruned_at.clone())
+                        .unwrap_or_else(|| now.clone());
+                    parsed_files.insert(
+                        key.clone(),
+                        FileEntry {
+                            agent: snap.agent.clone(),
+                            size: snap.size,
+                            mtime_ns: snap.mtime_ns,
+                            sessions: sess_ids,
+                            pruned: if on_disk { None } else { Some(true) },
+                            pruned_at: if on_disk { None } else { Some(pruned_at) },
+                        },
+                    );
+                    for s in &emit.sessions {
+                        batch_stale.insert(s.session_id.clone());
+                    }
+                    staged_keys.insert(key.clone());
+                    staged_paths.push(PathBuf::from(&snap.source_path));
+                    batch_steps += emit.steps.len();
+                    batch.push(emit);
+                    filled += 1;
+                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
+                        if let Some(loader) = full_loader.as_mut() {
+                            loader.append_batch(&batch)?;
+                            batch.clear();
+                            batch_stale.clear();
+                        } else {
+                            deferred_steps += batch_steps;
+                            deferred
+                                .push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
+                            if deferred_steps >= DEFER_MAX_STEPS
+                                && let Some(loader) = inc_loader.as_mut()
+                            {
+                                load_deferred(loader, &mut deferred)?;
+                                deferred_steps = 0;
+                            }
+                        }
+                        batch_steps = 0;
+                    }
+                }
+                Err(err) => {
+                    fill_failed += 1;
+                    failed_files.push(format!("{} (from the mirror): {err:#}", snap.source_path));
+                }
+            }
+        }
+        if !args.quiet {
+            eprintln!("  read {filled} transcript(s) missing on disk from the mirror");
+        }
+        if fill_failed > 0 && !args.allow_history_loss {
+            eprintln!(
+                "REFUSING rebuild ({}): {fill_failed} transcript(s) missing on disk could not be read from the mirror. Database untouched; run `agent-graph mirror verify`, or pass --allow-history-loss to proceed.",
+                plan.reason
+            );
+            drop(full_loader);
+            drop(inc_loader);
+            return Ok(ExitCode::from(3));
+        }
+    }
+
     if !batch.is_empty() || !batch_stale.is_empty() {
         if let Some(loader) = full_loader.as_mut() {
             loader.append_batch(&batch)?;
@@ -1800,6 +1908,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     // scoped to its session folder, say) takes that session's annotations along.
     let id_changes = session_id_changes(&prior_files, &parsed_files);
 
+    if plan.full {
+        keep_pre_rebuild(&db_path, args.quiet);
+    }
     eprintln!("Loading into DuckDB...");
     if let Some(loader) = inc_loader.as_mut() {
         load_deferred(loader, &mut deferred)?;
@@ -1993,6 +2104,45 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Mirror snapshots a full rebuild reads in place of transcripts missing from `plan`:
+/// every snapshot with sessions, of an agent the rebuild covers, whose source the plan
+/// does not read from disk.
+fn mirror_fill_candidates(
+    index: &MirrorIndex,
+    plan: &Plan,
+    excluded: &BTreeSet<String>,
+    agents: Option<&[String]>,
+) -> Vec<(String, SnapshotEntry)> {
+    let planned: BTreeSet<String> = plan
+        .agent_files
+        .values()
+        .flatten()
+        .map(|p| manifest_key(p))
+        .collect();
+    index
+        .snapshots
+        .iter()
+        .filter(|(_, s)| {
+            !s.sessions.is_empty()
+                && !excluded.contains(&s.agent)
+                && agents.is_none_or(|a| a.iter().any(|x| x == &s.agent))
+                && !planned.contains(&manifest_key(Path::new(&s.source_path)))
+        })
+        .map(|(k, s)| (k.clone(), s.clone()))
+        .collect()
+}
+
+/// Keep the database a full rebuild is about to replace; a failure only warns, since the
+/// swap still leaves the usual last good copy.
+fn keep_pre_rebuild(db_path: &Path, quiet: bool) {
+    match keep_pre_rebuild_copy(db_path) {
+        Ok(Some(kept)) if !quiet => eprintln!("  kept the database before this rebuild at {}", kept.display()),
+        Ok(_) => {}
+        Err(err) if !quiet => eprintln!("  warning: could not keep the database before this rebuild: {err:#}"),
+        Err(_) => {}
+    }
 }
 
 fn stage_archive_path(root: &Path, idx: usize, source_key: &str) -> PathBuf {
@@ -2218,6 +2368,7 @@ fn run_extract_from_archive(
         drop(loader);
         return Ok(ExitCode::from(3));
     }
+    keep_pre_rebuild(db_path, args.quiet);
     let counts = loader.finish()?;
     let prov_fp = prov_cfg.fingerprint(local_source_id);
     let mut store_meta = BTreeMap::new();

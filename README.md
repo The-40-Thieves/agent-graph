@@ -417,9 +417,17 @@ which rows to delete before inserting the new ones.
   once a source is gone the graph is the only copy. The manifest
   keeps the entry and marks it `pruned`; the rows stay. A transcript that
   reappears, moved or restored, replaces its archived copy by session id.
+- **A full rebuild reads pruned history from the mirror.** A schema or
+  derivation upgrade, or `--full`, rebuilds from every transcript; one deleted
+  from disk is read from its mirror snapshot instead and stays marked `pruned`,
+  so an upgrade needs no flag and loses nothing the mirror holds. Before the
+  swap the old database is kept as `agentgraph.duckdb.pre-rebuild`, which
+  later refreshes leave alone (unlike `.prev`, replaced by every swap) until
+  the next full rebuild. `--no-mirror` and `--limit` read from disk alone.
 - **A full rebuild refuses to erase pruned history.** If any session in the
-  database has no transcript on disk, the rebuild exits 3 and leaves the
-  database untouched. It checks again after parsing: a listed transcript that
+  database has neither a transcript on disk nor a readable mirror snapshot,
+  the rebuild exits 3 and leaves the database untouched. It checks again after
+  parsing: a listed transcript or snapshot that
   fails to parse would lose its rows the same way, so that refuses too. A
   database old enough to lack `sessions.source_path` cannot say where its
   sessions came from, so all of them count. `--allow-history-loss` overrides

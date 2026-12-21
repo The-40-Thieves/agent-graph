@@ -316,6 +316,46 @@ pub fn last_good_db_path(db_path: &Path) -> PathBuf {
     with_suffix(db_path, ".prev")
 }
 
+/// Path of the database kept from before the last full rebuild, beside `db_path`.
+///
+/// Every swap replaces [`last_good_db_path`], so after a schema upgrade the next refresh
+/// would drop the database the upgrade replaced. This copy changes only at the next full
+/// rebuild, so that database stays until one more rebuild has succeeded.
+#[must_use]
+pub fn pre_rebuild_db_path(db_path: &Path) -> PathBuf {
+    if db_path.file_name().is_none() {
+        return db_path.with_file_name("agentgraph.duckdb.pre-rebuild");
+    }
+    with_suffix(db_path, ".pre-rebuild")
+}
+
+/// Keep the live database as [`pre_rebuild_db_path`] before a full rebuild replaces it.
+///
+/// The database file is hard-linked (swaps replace it by rename and never write it in
+/// place), falling back to a copy; its WAL, if any, is copied beside it. Returns the path
+/// kept, or `None` when there is no database yet. Call it under the writer lock.
+pub fn keep_pre_rebuild_copy(db_path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let dst = pre_rebuild_db_path(db_path);
+    let dst_wal = wal_path(&dst);
+    remove_if_exists(&dst)?;
+    remove_if_exists(&dst_wal)?;
+    if std::fs::hard_link(db_path, &dst).is_err() {
+        std::fs::copy(db_path, &dst)
+            .with_context(|| format!("copying {} to {}", db_path.display(), dst.display()))?;
+        crate::fsutil::restrict_file(&dst)?;
+    }
+    let wal = wal_path(db_path);
+    if wal.is_file() {
+        std::fs::copy(&wal, &dst_wal)
+            .with_context(|| format!("copying {} to {}", wal.display(), dst_wal.display()))?;
+        crate::fsutil::restrict_file(&dst_wal)?;
+    }
+    Ok(Some(dst))
+}
+
 /// `path` with `suffix` appended to its last component, keeping every byte of `path`: a
 /// lossy rendering would name a different file when the path is not valid UTF-8.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

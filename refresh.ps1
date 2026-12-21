@@ -113,7 +113,7 @@ function Register-Refresh {
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew `
         -Priority 7 `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+        -ExecutionTimeLimit (New-TimeSpan -Hours 4)
 
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
         -LogonType Interactive -RunLevel Limited
