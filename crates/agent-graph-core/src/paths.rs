@@ -8,6 +8,58 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Path searches cut short because a pattern hit its backtracking limit, since the last
+/// [`take_path_extraction_gaps`]. Each one is a stretch of text whose paths were not mined.
+static PATH_EXTRACTION_GAPS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many path searches were cut short since the last call, resetting the count.
+#[must_use]
+pub fn take_path_extraction_gaps() -> usize {
+    PATH_EXTRACTION_GAPS.swap(0, Ordering::Relaxed)
+}
+
+/// Every match of `pattern` in `text`, as byte ranges in order. A search that hits the
+/// backtracking limit switches to searching one line at a time from where it started: each
+/// line is then tried once, a line that blows the budget is counted as a gap and skipped, and
+/// the lines after it are still mined.
+fn fancy_find_all(text: &str, pattern: &FancyRegex) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    let mut by_line = false;
+    while pos <= text.len() {
+        let end = if by_line {
+            text[pos..].find('\n').map_or(text.len(), |i| pos + i + 1)
+        } else {
+            text.len()
+        };
+        match pattern.find_from_pos(&text[..end], pos) {
+            Ok(Some(m)) => {
+                ranges.push((m.start(), m.end()));
+                pos = if m.end() > m.start() {
+                    m.end()
+                } else {
+                    match text[pos..].chars().next() {
+                        Some(ch) => pos + ch.len_utf8(),
+                        None => break,
+                    }
+                };
+            }
+            Ok(None) if by_line && end < text.len() => pos = end,
+            Ok(None) => break,
+            Err(_) if !by_line => by_line = true,
+            Err(_) => {
+                PATH_EXTRACTION_GAPS.fetch_add(1, Ordering::Relaxed);
+                if end >= text.len() {
+                    break;
+                }
+                pos = end;
+            }
+        }
+    }
+    ranges
+}
 
 pub const CODE_EXT: &[&str] = &[
     "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "kt", "cs", "rb", "php",
@@ -363,31 +415,18 @@ fn split_escaped_newline(raw: &str) -> &str {
 }
 
 fn blank_fancy_matches(text: &str, pattern: &FancyRegex, trim_words: bool) -> (String, Vec<String>) {
-    let mut found = Vec::new();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut pos = 0usize;
-    while pos <= text.len() {
-        match pattern.find_from_pos(text, pos) {
-            Ok(Some(m)) => {
-                let s = m.as_str();
-                if trim_words {
-                    found.push(trim_trailing_words(s));
-                } else {
-                    found.push(s.to_string());
-                }
-                ranges.push((m.start(), m.end()));
-                pos = if m.end() > m.start() {
-                    m.end()
-                } else {
-                    match text[pos..].chars().next() {
-                        Some(ch) => pos + ch.len_utf8(),
-                        None => break,
-                    }
-                };
+    let ranges = fancy_find_all(text, pattern);
+    let found: Vec<String> = ranges
+        .iter()
+        .map(|&(start, end)| {
+            let s = &text[start..end];
+            if trim_words {
+                trim_trailing_words(s)
+            } else {
+                s.to_string()
             }
-            _ => break,
-        }
-    }
+        })
+        .collect();
     if ranges.is_empty() {
         return (text.to_string(), found);
     }
@@ -495,22 +534,8 @@ pub fn mine_paths(
         }
     }
 
-    let mut pos = 0usize;
-    while pos <= current.len() {
-        match r.rel_file.find_from_pos(&current, pos) {
-            Ok(Some(m)) => {
-                candidates.push(m.as_str().to_string());
-                pos = if m.end() > m.start() {
-                    m.end()
-                } else {
-                    match current[pos..].chars().next() {
-                        Some(ch) => pos + ch.len_utf8(),
-                        None => break,
-                    }
-                };
-            }
-            _ => break,
-        }
+    for (start, end) in fancy_find_all(&current, &r.rel_file) {
+        candidates.push(current[start..end].to_string());
     }
 
     for raw in candidates {
@@ -606,6 +631,29 @@ pub fn class_op(tool_class: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_cut_short_is_counted_and_the_next_line_is_still_mined() {
+        // A long run the relative-path pattern backtracks through past its limit, after many
+        // lines that hold no path: each of those must be searched once, not once per retry.
+        let _ = take_path_extraction_gaps();
+        let text = format!(
+            "{}{}\nsee src/main.rs here\n",
+            "\n".repeat(3_000),
+            "a.".repeat(20_000)
+        );
+        let found = mine_paths(Some(&text), "unknown", 40, "prose");
+        let gaps = take_path_extraction_gaps();
+        assert!(
+            (1..=4).contains(&gaps),
+            "the cut-short line is counted once per pattern, not once per earlier line: {gaps}"
+        );
+        assert!(
+            found.iter().any(|(p, _, _)| p.ends_with("src/main.rs")),
+            "the line after it is still mined: {found:?}"
+        );
+    }
+
     use tempfile::TempDir;
 
     fn pick_drives() -> (String, String) {

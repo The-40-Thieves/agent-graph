@@ -48,7 +48,7 @@ use agent_graph_core::ops::{
     load_ops_config, maybe_spawn_stale_refresh, run_doctor, run_selftest, save_ops_config,
     validate_agent_name, write_repair_plan,
 };
-use agent_graph_core::paths::{normalize_path, path_key};
+use agent_graph_core::paths::{normalize_path, path_key, take_path_extraction_gaps};
 use agent_graph_core::provenance::{
     DuckLakeSyncDirection, ProvenanceConfig, SyncPullTransport, apply_provenance, pull_remote_db,
     read_source_stats, resolve_ducklake_config, sync_ducklake_pull, sync_ducklake_push,
@@ -1039,8 +1039,16 @@ struct ExportArgs {
     redaction: String,
     #[arg(long)]
     keep_home_paths: bool,
+    /// Encryption password. It shows in process listings and shell history: prefer
+    /// AGENT_GRAPH_EXPORT_PASSWORD with --encrypt, --password-stdin, or the prompt.
     #[arg(long)]
     password: Option<String>,
+    /// Read the password from the first line of stdin.
+    #[arg(long, conflicts_with = "password")]
+    password_stdin: bool,
+    /// Encrypt the export, with the password from AGENT_GRAPH_EXPORT_PASSWORD or a prompt.
+    #[arg(long)]
+    encrypt: bool,
     #[arg(long)]
     decrypt: Option<PathBuf>,
     #[arg(long)]
@@ -1179,9 +1187,17 @@ struct ExtractReport {
     elapsed_seconds: f64,
     bad_lines: usize,
     skipped_lines: usize,
+    /// Path searches cut short by a regex backtracking limit: text whose paths were not mined.
+    #[serde(skip_serializing_if = "is_zero")]
+    path_extraction_gaps: usize,
     failed_files: Vec<String>,
     redactions: BTreeMap<String, usize>,
     per_agent: BTreeMap<String, AgentStageStats>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn default_out_dir() -> PathBuf {
@@ -1996,6 +2012,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     let elapsed = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let path_extraction_gaps = take_path_extraction_gaps();
     let report = ExtractReport {
         mode: if plan.full { "full" } else { "incremental" }.to_string(),
         plan: plan.summary(),
@@ -2004,6 +2021,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         elapsed_seconds: elapsed,
         bad_lines,
         skipped_lines,
+        path_extraction_gaps,
         failed_files: failed_files.clone(),
         redactions: total_redactions.clone(),
         per_agent: per_agent_stats,
@@ -2029,6 +2047,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
     if bad_lines > 0 || skipped_lines > 0 {
         println!("  skipped_lines={skipped_lines}  bad_lines={bad_lines}");
+    }
+    if path_extraction_gaps > 0 {
+        println!("  path_extraction_gaps={path_extraction_gaps} (text whose file paths were not mined)");
     }
     if !failed_files.is_empty() {
         println!("  failed_files={}", failed_files.len());
@@ -3809,11 +3830,70 @@ fn run_transfer_cmd(args: TransferArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Environment variable `export` reads its password from, with `--encrypt` or `--decrypt`.
+const EXPORT_PASSWORD_ENV: &str = "AGENT_GRAPH_EXPORT_PASSWORD";
+
+/// The password for `export`, from the first of: `--password-stdin`, `--password` (which
+/// warns: it shows in process listings and shell history), and, when one is `needed`
+/// (decrypting, or `--encrypt`), AGENT_GRAPH_EXPORT_PASSWORD or a prompt on a terminal.
+/// `confirm` asks for a prompted password twice. Without `needed`, only an explicit
+/// password turns encryption on, so the variable alone never encrypts an export.
+fn resolve_export_password(
+    password: Option<String>,
+    from_stdin: bool,
+    needed: bool,
+    confirm: bool,
+) -> anyhow::Result<Option<String>> {
+    use std::io::IsTerminal as _;
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("reading the password from stdin")?;
+        let pwd = line.trim_end_matches(['\r', '\n']).to_string();
+        if pwd.is_empty() {
+            bail!("--password-stdin read an empty password");
+        }
+        return Ok(Some(pwd));
+    }
+    if let Some(pwd) = password {
+        eprintln!(
+            "warning: --password shows in process listings and stays in shell history; prefer \
+             {EXPORT_PASSWORD_ENV} with --encrypt, --password-stdin, or the prompt"
+        );
+        return Ok(Some(pwd));
+    }
+    if !needed {
+        return Ok(None);
+    }
+    if let Ok(pwd) = std::env::var(EXPORT_PASSWORD_ENV)
+        && !pwd.is_empty()
+    {
+        return Ok(Some(pwd));
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "a password is needed: set {EXPORT_PASSWORD_ENV}, pass --password-stdin, or run in \
+             a terminal to be prompted"
+        );
+    }
+    let pwd = rpassword::prompt_password("Export password: ").context("reading the password")?;
+    if pwd.is_empty() {
+        bail!("the password must not be empty");
+    }
+    if confirm {
+        let again = rpassword::prompt_password("Repeat it: ").context("reading the password")?;
+        if again != pwd {
+            bail!("the passwords do not match");
+        }
+    }
+    Ok(Some(pwd))
+}
+
 fn run_export_cmd(args: ExportArgs) -> anyhow::Result<ExitCode> {
     if let Some(enc_path) = args.decrypt {
-        let pwd = args
-            .password
-            .context("--password is required with --decrypt")?;
+        let pwd = resolve_export_password(args.password, args.password_stdin, true, false)?
+            .context("a password is required with --decrypt")?;
         let plaintext = decrypt_export_file(&enc_path, &pwd)?;
         if let Some(out_file) = args.output {
             if let Some(parent) = out_file.parent() {
@@ -3837,7 +3917,7 @@ fn run_export_cmd(args: ExportArgs) -> anyhow::Result<ExitCode> {
         format,
         redact_secrets: red_mode == RedactionMode::Full,
         redact_home_paths: !args.keep_home_paths,
-        password: args.password,
+        password: resolve_export_password(args.password, args.password_stdin, args.encrypt, true)?,
         output_path: args.output,
     };
     let res = export_session(&db_path, &out_dir, &session_id, &opts)?;

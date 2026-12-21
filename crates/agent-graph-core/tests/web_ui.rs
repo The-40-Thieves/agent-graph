@@ -1658,7 +1658,7 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
         "expected git commit lesson in All projects lessons: {body_all_lsn}"
     );
 
-    // 7. Nested sub-repository resolution via `repo=` parameter
+    // 7. A nested repository no session worked in stays closed, via `repo=` or a path
     let subpkg = repo_dir.join("subpkg");
     std::fs::create_dir_all(subpkg.join("src")).unwrap();
     git(&subpkg, &["init"]);
@@ -1674,10 +1674,10 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
         &format!("/api/blame?repo={subpkg_enc}&path=src/nested.rs"),
     )
     .await;
-    assert!(st_sub.contains("200 OK"), "{st_sub}: {body_sub}");
-    let sub_json: serde_json::Value = serde_json::from_str(&body_sub).unwrap();
-    assert_eq!(sub_json["file"], "src/nested.rs");
-    assert_eq!(sub_json["lines"].as_array().unwrap().len(), 1);
+    assert!(st_sub.contains("403 Forbidden"), "{st_sub}: {body_sub}");
+    let nested_abs = pct_encode(&subpkg.join("src/nested.rs").display().to_string());
+    let (st_sub_abs, _, _) = http_get(addr, &format!("/api/blame?path={nested_abs}")).await;
+    assert!(st_sub_abs.contains("403 Forbidden"), "{st_sub_abs}");
 
     // 8. Corrupt git notes report InvalidSignature instead of Unsigned
     git(
