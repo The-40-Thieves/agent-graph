@@ -9,6 +9,7 @@ use agent_graph_core::{Emit, SessionRow, StepRow};
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -32,6 +33,32 @@ impl Embedder for LenEmbedder {
             .iter()
             .map(|t| vec![1.0, (t.len() % 7) as f32 + 1.0, 0.5])
             .collect())
+    }
+}
+
+/// `LenEmbedder` that fails every batch while `failing` is set.
+struct FlakyEmbedder {
+    failing: AtomicBool,
+}
+
+impl Embedder for FlakyEmbedder {
+    fn model_id(&self) -> &str {
+        "mock-len-3d"
+    }
+
+    fn dimension(&self) -> usize {
+        3
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if self.failing.load(Ordering::Relaxed) {
+            anyhow::bail!("embedding service down");
+        }
+        LenEmbedder.embed_batch(texts)
     }
 }
 
@@ -232,4 +259,119 @@ fn a_refresh_waits_for_another_writer_of_the_index() {
     );
     holder.join().unwrap();
     assert_eq!(hits(&db_path, "alphaword"), vec!["s-a".to_string()]);
+}
+
+/// `session(sid, text)` with its title and project set.
+fn titled(sid: &str, text: &str, title: &str, project: &str) -> Emit {
+    let mut emit = session(sid, text);
+    emit.sessions[0].title = Some(title.to_string());
+    emit.sessions[0].project = Some(project.to_string());
+    emit
+}
+
+#[test]
+fn a_session_whose_id_contains_session_id_is_refreshed_in_place() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("agentgraph.duckdb");
+    let index_path = default_search_index_path(&db_path);
+    let sid = "generic:session_id";
+    load_full(
+        &db_path,
+        &[
+            session(sid, "alphaword marker"),
+            session("s-b", "betaword marker"),
+        ],
+        false,
+    )
+    .unwrap();
+    build_or_refresh_search_index(&db_path, &index_path, None, false).unwrap();
+
+    load_incremental(
+        &db_path,
+        &[session(sid, "gammaword marker")],
+        &stale(&[sid]),
+        &[],
+        &[],
+        false,
+    )
+    .unwrap();
+    let stats = build_or_refresh_search_index(&db_path, &index_path, None, false).unwrap();
+    assert!(stats.incremental);
+    assert_eq!(stats.sessions, 2);
+    assert_eq!(hits(&db_path, "gammaword"), vec![sid.to_string()]);
+}
+
+#[test]
+fn moving_a_separator_between_session_fields_counts_as_a_change() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("agentgraph.duckdb");
+    let index_path = default_search_index_path(&db_path);
+    load_full(
+        &db_path,
+        &[
+            titled("s-a", "alphaword marker", "a|b", "c"),
+            session("s-b", "betaword marker"),
+        ],
+        false,
+    )
+    .unwrap();
+    build_or_refresh_search_index(&db_path, &index_path, None, false).unwrap();
+
+    load_incremental(
+        &db_path,
+        &[titled("s-a", "alphaword marker", "a", "b|c")],
+        &stale(&["s-a"]),
+        &[],
+        &[],
+        false,
+    )
+    .unwrap();
+    let stats = build_or_refresh_search_index(&db_path, &index_path, None, false).unwrap();
+    assert!(stats.incremental);
+    assert_eq!(stats.sessions_updated, 1, "the moved separator is a change");
+}
+
+#[test]
+fn documents_left_without_vectors_get_them_at_the_next_refresh() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("agentgraph.duckdb");
+    let index_path = default_search_index_path(&db_path);
+    let emb = FlakyEmbedder {
+        failing: AtomicBool::new(true),
+    };
+    load_full(
+        &db_path,
+        &[
+            session("s-a", "alphaword marker"),
+            session("s-b", "betaword marker"),
+        ],
+        false,
+    )
+    .unwrap();
+    let first = build_or_refresh_search_index(&db_path, &index_path, Some(&emb), false).unwrap();
+    assert_eq!(first.embeddings_computed, 0);
+
+    // The service is back and only s-b changes: s-a's missing vector is filled in too.
+    emb.failing.store(false, Ordering::Relaxed);
+    load_incremental(
+        &db_path,
+        &[session("s-b", "gammaword marker")],
+        &stale(&["s-b"]),
+        &[],
+        &[],
+        false,
+    )
+    .unwrap();
+    let second = build_or_refresh_search_index(&db_path, &index_path, Some(&emb), false).unwrap();
+    assert!(second.incremental);
+    assert_eq!(
+        second.sessions_updated, 2,
+        "s-a is refreshed for its missing vector"
+    );
+    // Both transcripts get vectors (memory files of the machine running this may add more).
+    assert!(
+        second.embeddings_computed >= 2,
+        "{}",
+        second.embeddings_computed
+    );
 }

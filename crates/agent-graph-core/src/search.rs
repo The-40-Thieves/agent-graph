@@ -594,6 +594,16 @@ fn sql_in_list<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
         .join(",")
 }
 
+/// An SQL expression joining `fields` (each a VARCHAR expression, never NULL) so that no two
+/// different lists of values give the same string: each value is preceded by its length.
+fn sql_encode_fields(fields: &[&str]) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|f| format!("length({f})::VARCHAR, ':', {f}"))
+        .collect();
+    format!("concat({})", parts.join(", "))
+}
+
 /// One signature per session over every row the index derives from it: its session row, steps,
 /// tool calls and file touches. A session whose signature changed is re-indexed.
 fn db_session_signatures(
@@ -601,24 +611,56 @@ fn db_session_signatures(
     src_expr: &str,
     pruned_expr: &str,
 ) -> anyhow::Result<HashMap<String, String>> {
+    let src = format!("({src_expr})::VARCHAR");
+    let pruned = format!("({pruned_expr})::VARCHAR");
+    let session_row = sql_encode_fields(&[
+        "coalesce(s.agent, '')",
+        &src,
+        "coalesce(s.title, '')",
+        "coalesce(s.project, '')",
+        "coalesce(s.project_key, '')",
+        "coalesce(s.started_at::VARCHAR, '')",
+        "coalesce(s.ended_at::VARCHAR, '')",
+        "coalesce(s.source_path, '')",
+        &pruned,
+        "coalesce(st.sig, '')",
+        "coalesce(tc.sig, '')",
+        "coalesce(ft.sig, '')",
+    ]);
+    let step_row = sql_encode_fields(&[
+        "step_id",
+        "coalesce(agent, '')",
+        "coalesce(seq, 0)::VARCHAR",
+        "coalesce(role, '')",
+        "coalesce(kind, '')",
+        "coalesce(ts::VARCHAR, '')",
+        "coalesce(text_len, 0)::VARCHAR",
+        "coalesce(text, '')",
+        "coalesce(prev_step_id, '')",
+        "coalesce(native_id, '')",
+    ]);
+    let call_row = sql_encode_fields(&[
+        "step_id",
+        "coalesce(native_call_id, '')",
+        "coalesce(raw_tool, '')",
+        "coalesce(tool_class, '')",
+        "coalesce(ok, TRUE)::VARCHAR",
+        "coalesce(arg_preview, '')",
+    ]);
+    let touch_row = sql_encode_fields(&[
+        "coalesce(path_key, '')",
+        "coalesce(path, '')",
+        "coalesce(collection_method, '')",
+        "coalesce(fidelity, '')",
+    ]);
     let sql = format!(
-        "SELECT s.session_id, concat_ws('|', coalesce(s.agent, ''), {src_expr}, coalesce(s.title, ''), \
-                coalesce(s.project, ''), coalesce(s.project_key, ''), coalesce(s.started_at::VARCHAR, ''), \
-                coalesce(s.ended_at::VARCHAR, ''), coalesce(s.source_path, ''), ({pruned_expr})::VARCHAR, \
-                coalesce(st.sig, ''), coalesce(tc.sig, ''), coalesce(ft.sig, '')) \
+        "SELECT s.session_id, {session_row} \
          FROM sessions s \
-         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash(concat_ws('|', step_id, \
-                        coalesce(agent, ''), coalesce(seq, 0)::VARCHAR, coalesce(role, ''), coalesce(kind, ''), \
-                        coalesce(ts::VARCHAR, ''), coalesce(text_len, 0)::VARCHAR, coalesce(text, ''), \
-                        coalesce(prev_step_id, ''), coalesce(native_id, ''))))::VARCHAR AS sig \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({step_row}))::VARCHAR AS sig \
                     FROM steps GROUP BY session_id) st ON st.session_id = s.session_id \
-         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash(concat_ws('|', step_id, \
-                        coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), \
-                        coalesce(ok, TRUE)::VARCHAR, coalesce(arg_preview, ''))))::VARCHAR AS sig \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({call_row}))::VARCHAR AS sig \
                     FROM tool_calls GROUP BY session_id) tc ON tc.session_id = s.session_id \
-         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash(concat_ws('|', \
-                        coalesce(path_key, ''), coalesce(path, ''), coalesce(collection_method, ''), \
-                        coalesce(fidelity, ''))))::VARCHAR AS sig \
+         LEFT JOIN (SELECT session_id, count(*)::VARCHAR || ':' || bit_xor(hash({touch_row}))::VARCHAR AS sig \
                     FROM file_touches GROUP BY session_id) ft ON ft.session_id = s.session_id"
     );
     let mut stmt = dcon.prepare(&sql)?;
@@ -690,11 +732,30 @@ fn plan_incremental(
             index_sigs.insert(r.get(0).ok()?, r.get(1).ok()?);
         }
     }
-    let changed: BTreeSet<String> = db_sigs
+    let mut changed: BTreeSet<String> = db_sigs
         .iter()
         .filter(|(sid, sig)| index_sigs.get(*sid) != Some(*sig))
         .map(|(sid, _)| sid.clone())
         .collect();
+    // With an embedder, a session whose documents still lack vectors (an earlier batch failed,
+    // or the index was refreshed with no embedder) is refreshed too, so they get them now.
+    if embedder.is_some_and(|e| e.is_available()) {
+        let mut stmt = sql_con
+            .prepare(
+                "SELECT DISTINCT d.session_id FROM docs d \
+                 LEFT JOIN doc_embeddings e ON e.doc_id = d.doc_id \
+                 WHERE e.doc_id IS NULL AND d.content_kind = 'transcript' \
+                   AND (trim(d.text) != '' OR d.tool_names != '' OR d.skill_names != '')",
+            )
+            .ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            let sid: String = r.get(0).ok()?;
+            if db_sigs.contains_key(&sid) {
+                changed.insert(sid);
+            }
+        }
+    }
     let removed: BTreeSet<String> = index_sigs
         .keys()
         .filter(|sid| !db_sigs.contains_key(*sid))
@@ -822,16 +883,16 @@ fn populate_index_connection(
     } else {
         None
     };
-    // Every DuckDB read below covers only the changed sessions on an incremental refresh.
-    let (scope_where, scope_and) = match &scope {
-        None => (String::new(), String::new()),
-        Some(sc) if sc.changed.is_empty() => (" WHERE FALSE".to_string(), " AND FALSE".to_string()),
-        Some(sc) => {
-            let list = sql_in_list(&sc.changed);
-            (
-                format!(" WHERE session_id IN ({list})"),
-                format!(" AND session_id IN ({list})"),
-            )
+    // Every DuckDB read below covers only the changed sessions on an incremental refresh:
+    // `scoped(keyword, column)` is ` WHERE column IN (...)` (or ` AND ...`), or nothing on a
+    // full rebuild. The column is named here, never found by rewriting the predicate's text,
+    // which holds the session ids themselves.
+    let scope_list: Option<String> = scope.as_ref().map(|sc| sql_in_list(&sc.changed));
+    let scoped = |keyword: &str, column: &str| -> String {
+        match &scope_list {
+            None => String::new(),
+            Some(list) if list.is_empty() => format!(" {keyword} FALSE"),
+            Some(list) => format!(" {keyword} {column} IN ({list})"),
         }
     };
 
@@ -842,7 +903,8 @@ fn populate_index_connection(
     {
         let mut tc_stmt = dcon.prepare(&format!(
             "SELECT step_id, session_id, coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
-             FROM tool_calls{scope_where}"
+             FROM tool_calls{}",
+            scoped("WHERE", "session_id")
         ))?;
         let mut tc_rows = tc_stmt.query([])?;
         while let Some(r) = tc_rows.next()? {
@@ -916,7 +978,7 @@ fn populate_index_connection(
             "SELECT s.session_id, coalesce(s.agent, ''), {src_expr}, s.title, s.project, s.project_key, \
                     s.started_at::VARCHAR, s.ended_at::VARCHAR, {pruned_expr} \
              FROM sessions s{}",
-            scope_where.replace("session_id", "s.session_id")
+            scoped("WHERE", "s.session_id")
         );
         let mut s_stmt = dcon.prepare(&sess_sql)?;
         let mut s_rows = s_stmt.query([])?;
@@ -957,8 +1019,9 @@ fn populate_index_connection(
             "SELECT session_id, path_key, max(path), \
                     max(CASE WHEN coalesce(collection_method, '') != 'prose' AND coalesce(fidelity, '') != 'inferred' THEN 1 ELSE 0 END) \
              FROM file_touches \
-             WHERE path_key IS NOT NULL AND path IS NOT NULL{scope_and} \
-             GROUP BY session_id, path_key"
+             WHERE path_key IS NOT NULL AND path IS NOT NULL{} \
+             GROUP BY session_id, path_key",
+            scoped("AND", "session_id")
         ))?;
         let mut ft_rows = ft_stmt.query([])?;
         let mut ins = tx.prepare(
@@ -983,7 +1046,7 @@ fn populate_index_connection(
                     st.prev_step_id, st.native_id \
              FROM steps st \
              JOIN sessions s ON st.session_id = s.session_id{}",
-            scope_where.replace("session_id", "st.session_id")
+            scoped("WHERE", "st.session_id")
         );
         let mut st_stmt = dcon.prepare(&doc_sql)?;
         let mut st_rows = st_stmt.query([])?;
