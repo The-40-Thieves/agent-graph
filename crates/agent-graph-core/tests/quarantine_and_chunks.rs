@@ -135,3 +135,46 @@ fn a_damaged_chunk_is_rewritten_on_the_next_capture() {
     capture_file(out.path(), "claude", &second, &[]).unwrap();
     verify_snapshot(out.path(), &entry).unwrap();
 }
+
+#[test]
+fn an_expired_item_is_pruned_even_when_its_bytes_come_back() {
+    let out = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let x = src_dir.path().join("x.jsonl");
+    let y = src_dir.path().join("y.jsonl");
+    fs::write(&x, b"bad x\n").unwrap();
+    fs::write(&y, b"bad y\n").unwrap();
+    let old = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
+    quarantine_file(out.path(), &y, "input", "malformed").unwrap();
+
+    // Age the first item past the retention window.
+    let meta_path = quarantine_dir(out.path()).join(&old.id).join("meta.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["quarantined_at"] = serde_json::Value::from("2020-01-01T00:00:00+00:00");
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let again = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
+    assert_ne!(again.id, old.id, "the expired item is pruned, not handed back");
+    assert!(!quarantine_dir(out.path()).join(&old.id).exists());
+    let left = list_quarantine(out.path()).unwrap();
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|e| !e.quarantined_at.starts_with("2020")));
+}
+
+#[test]
+fn seeing_the_same_bytes_again_renews_the_stamp() {
+    let out = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let x = src_dir.path().join("x.jsonl");
+    fs::write(&x, b"bad x\n").unwrap();
+    let first = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
+    let meta_path = quarantine_dir(out.path()).join(&first.id).join("meta.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["quarantined_at"] = serde_json::Value::from("2026-01-01T00:00:00+00:00");
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let again = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
+    assert_eq!(again.id, first.id);
+    assert_ne!(again.quarantined_at, "2026-01-01T00:00:00+00:00");
+    assert_eq!(list_quarantine(out.path()).unwrap()[0].quarantined_at, again.quarantined_at);
+}

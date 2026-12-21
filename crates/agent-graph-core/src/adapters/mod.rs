@@ -346,12 +346,14 @@ pub fn read_jsonl_from_reader<R: BufRead>(
 
 /// Pass over the rest of the current line, up to and including its newline, without keeping
 /// it. Returns at end of input.
-fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+/// Consume up to and including the next newline. Returns whether one was found: `false`
+/// means the line ran to the end of the input.
+fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> std::io::Result<bool> {
     loop {
         let (found, used) = {
             let avail = reader.fill_buf()?;
             if avail.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             match avail.iter().position(|&b| b == b'\n') {
                 Some(i) => (true, i + 1),
@@ -360,7 +362,7 @@ fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
         };
         reader.consume(used);
         if found {
-            return Ok(());
+            return Ok(true);
         }
     }
 }
@@ -388,8 +390,11 @@ fn read_jsonl_capped<R: BufRead>(
         let terminated = buf.last() == Some(&b'\n');
         let content = if terminated { n - 1 } else { n };
         if content > max_line {
-            skip_rest_of_line(&mut reader)?;
-            emit.skipped_lines += 1;
+            // An oversized line that runs to the end of the file is still being written,
+            // like the short unterminated tail below: it is not skipped, only not read yet.
+            if skip_rest_of_line(&mut reader)? {
+                emit.skipped_lines += 1;
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -795,16 +800,32 @@ mod read_cap_tests {
         input.push(b'\n');
         input.extend_from_slice(br#"{"k":"b"}"#);
         input.push(b'\n');
-        input.extend_from_slice(&[b'y'; 64]); // oversized last line, no newline
+        input.extend_from_slice(&[b'y'; 64]); // oversized last line, no newline: still being written
         let (emit, seen) = read(&input, fits.len());
         assert_eq!(seen, ["a", "exactly16", "b"]);
-        assert_eq!(emit.skipped_lines, 2);
+        assert_eq!(emit.skipped_lines, 1);
         assert_eq!(emit.bad_lines, 0);
 
         // One byte under the line's length and the same line is skipped.
         let (emit, seen) = read(&input, fits.len() - 1);
         assert_eq!(seen, ["a", "b"]);
-        assert_eq!(emit.skipped_lines, 3);
+        assert_eq!(emit.skipped_lines, 2);
+    }
+
+    #[test]
+    fn an_oversized_unterminated_tail_is_not_skipped_but_a_terminated_one_is() {
+        let mut input = br#"{"k":"a"}"#.to_vec();
+        input.push(b'\n');
+        input.extend_from_slice(&[b'q'; 64]);
+        let (emit, seen) = read(&input, 16);
+        assert_eq!(seen, ["a"]);
+        assert_eq!(emit.skipped_lines, 0);
+        assert_eq!(emit.bad_lines, 0);
+
+        input.push(b'\n');
+        let (emit, seen) = read(&input, 16);
+        assert_eq!(seen, ["a"]);
+        assert_eq!(emit.skipped_lines, 1);
     }
 
     #[test]

@@ -1066,14 +1066,28 @@ pub fn quarantine_file(
     kind: &str,
     reason: &str,
 ) -> anyhow::Result<QuarantineEntry> {
+    // Retention runs on every call, so a quarantine that is over its limits, or holds
+    // expired items, is trimmed even when this call only meets bytes it already holds.
+    prune_quarantine(
+        out_dir,
+        QUARANTINE_MAX_ENTRIES,
+        QUARANTINE_MAX_BYTES,
+        QUARANTINE_MAX_AGE,
+    )?;
     // The same bytes are kept once: a transcript that fails the same way at every refresh
-    // must not be copied again each time.
+    // must not be copied again each time. Seeing them again renews the stamp, so an item
+    // ages out only once its input stops failing.
     if src.exists() {
         let (sha256, _) = file_sha256(src)?;
-        if let Some(existing) = list_quarantine(out_dir)?
+        if let Some(mut existing) = list_quarantine(out_dir)?
             .into_iter()
             .find(|e| e.sha256 == sha256)
         {
+            if valid_sidecar_rel_name(&existing.id) {
+                existing.quarantined_at = utc_now_rfc3339();
+                let meta = serde_json::to_vec_pretty(&existing)?;
+                atomic_write_bytes(&quarantine_dir(out_dir).join(&existing.id).join("meta.json"), &meta)?;
+            }
             return Ok(existing);
         }
     }
