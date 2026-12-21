@@ -1660,13 +1660,16 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 Ok(mut emit) => {
                     enforce_emit_redaction(&mut emit, redaction_mode);
                     apply_provenance(&mut emit, &prov_cfg, &local_source_id, "local");
-                    if emit.bad_lines > 0 {
-                        let _ = quarantine_file(
+                    if emit.bad_lines > 0
+                        && let Err(qerr) = quarantine_file(
                             &out_dir,
                             path,
                             "input",
                             &format!("malformed JSONL lines: {}", emit.bad_lines),
-                        );
+                        )
+                        && !args.quiet
+                    {
+                        eprintln!("warning: could not quarantine {}: {qerr}", path.display());
                     }
                     sessions_c += emit.sessions.len();
                     steps_c += emit.steps.len();
@@ -1736,7 +1739,11 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 }
                 Err(exc) => {
                     let msg = exc.to_string();
-                    let _ = quarantine_file(&out_dir, path, "input", &msg);
+                    if let Err(qerr) = quarantine_file(&out_dir, path, "input", &msg)
+                        && !args.quiet
+                    {
+                        eprintln!("warning: could not quarantine {}: {qerr}", path.display());
+                    }
                     failed_files.push(format!("{}: {msg}", path.display()));
                 }
             }
@@ -2188,7 +2195,11 @@ fn run_extract_from_archive(
                 }
                 Err(exc) => {
                     let msg = exc.to_string();
-                    let _ = quarantine_file(out_dir, &staged, "input", &msg);
+                    if let Err(qerr) = quarantine_file(out_dir, &staged, "input", &msg)
+                        && !args.quiet
+                    {
+                        eprintln!("warning: could not quarantine {key}: {qerr}");
+                    }
                     failed_files.push(format!("{key}: {msg}"));
                 }
             }

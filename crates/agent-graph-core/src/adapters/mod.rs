@@ -385,7 +385,8 @@ fn read_jsonl_capped<R: BufRead>(
         if n == 0 {
             break;
         }
-        let content = if buf.last() == Some(&b'\n') { n - 1 } else { n };
+        let terminated = buf.last() == Some(&b'\n');
+        let content = if terminated { n - 1 } else { n };
         if content > max_line {
             skip_rest_of_line(&mut reader)?;
             emit.skipped_lines += 1;
@@ -397,6 +398,10 @@ fn read_jsonl_capped<R: BufRead>(
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(Value::Object(map)) => on_record(emit, &map),
+            // A line without its newline that does not parse is the end of the file: a live
+            // transcript caught mid-write. It is not written yet, not bad, and is read again
+            // once the file grows. (An unterminated line within the cap means end of file.)
+            Err(_) if !terminated => {}
             _ => emit.bad_lines += 1,
         }
     }

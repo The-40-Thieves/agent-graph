@@ -628,9 +628,11 @@ fn chunk_file_bytes(
         stats.bytes_logical += n as u64;
         let chash = sha256_hex(slice);
         let cpath = chunk_path(out_dir, &chash)?;
-        if cpath.exists() {
+        if chunk_is_intact(&cpath, &chash) {
             stats.chunks_reused += 1;
         } else {
+            // Missing, or damaged (a torn write before chunks were synced, a bad disk): write it
+            // again, whole, over whatever is there.
             let compressed = zstd::stream::encode_all(slice, ZSTD_LEVEL)?;
             atomic_write_bytes(&cpath, &compressed)?;
             stats.chunks_written += 1;
@@ -639,6 +641,16 @@ fn chunk_file_bytes(
         chunks.push(chash);
     }
     Ok((byte_len, format!("{:x}", file_hasher.finalize()), chunks))
+}
+
+/// Whether the chunk file at `cpath` exists and decompresses to bytes whose hash is `chash`.
+/// A chunk is reused only then: one whose content does not match its name would otherwise be
+/// reused forever.
+fn chunk_is_intact(cpath: &Path, chash: &str) -> bool {
+    let Ok(compressed) = std::fs::read(cpath) else {
+        return false;
+    };
+    zstd::stream::decode_all(&compressed[..]).is_ok_and(|raw| sha256_hex(&raw) == chash)
 }
 
 fn valid_sidecar_rel_name(name: &str) -> bool {
@@ -1022,8 +1034,60 @@ pub fn compute_gaps_with_env(
     Ok(report)
 }
 
+/// Quarantine keeps at most this many items...
+pub const QUARANTINE_MAX_ENTRIES: usize = 50;
+/// ...holding at most this many bytes of payload in all...
+pub const QUARANTINE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// ...none older than this.
+pub const QUARANTINE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// sha256 of the file at `src`, and its size.
+fn file_sha256(src: &Path) -> anyhow::Result<(String, u64)> {
+    let file = File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
 /// Move a copy of a corrupt input or derived asset into `<out_dir>/quarantine/` with metadata.
 pub fn quarantine_file(
+    out_dir: &Path,
+    src: &Path,
+    kind: &str,
+    reason: &str,
+) -> anyhow::Result<QuarantineEntry> {
+    // The same bytes are kept once: a transcript that fails the same way at every refresh
+    // must not be copied again each time.
+    if src.exists() {
+        let (sha256, _) = file_sha256(src)?;
+        if let Some(existing) = list_quarantine(out_dir)?
+            .into_iter()
+            .find(|e| e.sha256 == sha256)
+        {
+            return Ok(existing);
+        }
+    }
+    let entry = quarantine_copy(out_dir, src, kind, reason)?;
+    prune_quarantine(
+        out_dir,
+        QUARANTINE_MAX_ENTRIES,
+        QUARANTINE_MAX_BYTES,
+        QUARANTINE_MAX_AGE,
+    )?;
+    Ok(entry)
+}
+
+fn quarantine_copy(
     out_dir: &Path,
     src: &Path,
     kind: &str,
@@ -1064,6 +1128,64 @@ pub fn quarantine_file(
     let meta = serde_json::to_vec_pretty(&entry)?;
     atomic_write_bytes(&dir.join("meta.json"), &meta)?;
     Ok(entry)
+}
+
+/// Remove the oldest quarantined items until at most `max_entries` remain, their payloads hold
+/// at most `max_bytes` in all, and none is older than `max_age`. Returns how many it removed.
+/// The newest item always stays, whatever its size.
+pub fn prune_quarantine(
+    out_dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    max_age: std::time::Duration,
+) -> anyhow::Result<usize> {
+    let mut entries = list_quarantine(out_dir)?;
+    // Oldest first. Stamps have one-second resolution, so within a second the id decides:
+    // `<stamp>-<pid>-<seq>`, whose sequence must compare as a number (9 before 10).
+    entries.sort_by(|a, b| {
+        a.quarantined_at
+            .cmp(&b.quarantined_at)
+            .then_with(|| quarantine_id_order(&a.id).cmp(&quarantine_id_order(&b.id)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let now = Utc::now();
+    let too_old = |e: &QuarantineEntry| {
+        chrono::DateTime::parse_from_rfc3339(&e.quarantined_at).is_ok_and(|at| {
+            now.signed_duration_since(at.with_timezone(&Utc))
+                .to_std()
+                .is_ok_and(|age| age > max_age)
+        })
+    };
+    let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    let mut remaining = entries.len();
+    let mut removed = 0usize;
+    for entry in &entries {
+        if remaining <= 1 {
+            break;
+        }
+        if remaining <= max_entries && total <= max_bytes && !too_old(entry) {
+            break;
+        }
+        if !valid_sidecar_rel_name(&entry.id) {
+            continue;
+        }
+        let dir = quarantine_dir(out_dir).join(&entry.id);
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("removing quarantined {}", dir.display()))?;
+        total = total.saturating_sub(entry.size_bytes);
+        remaining -= 1;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// The `(stamp, pid, seq)` of a quarantine id, with the numbers compared as numbers. An id
+/// that does not have that shape sorts first, then by its text.
+fn quarantine_id_order(id: &str) -> Option<(&str, u64, u64)> {
+    let mut parts = id.rsplitn(3, '-');
+    let seq = parts.next()?.parse().ok()?;
+    let pid = parts.next()?.parse().ok()?;
+    Some((parts.next()?, pid, seq))
 }
 
 /// List all quarantined items under `<out_dir>/quarantine/`.
