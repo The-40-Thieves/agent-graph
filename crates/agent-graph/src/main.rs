@@ -1256,6 +1256,18 @@ fn backfill_unchanged_mirror(
     dirty
 }
 
+/// Load parsed batches held back during an incremental refresh, in parse order. The first
+/// one opens the database.
+fn load_deferred(
+    loader: &mut IncrementalStreamLoader,
+    deferred: &mut Vec<(Vec<Emit>, BTreeSet<String>)>,
+) -> anyhow::Result<()> {
+    for (emits, stale) in deferred.drain(..) {
+        loader.replace_batch(&emits, &stale)?;
+    }
+    Ok(())
+}
+
 /// Each file that held one session before this run and now holds a different
 /// one, as (old id, new id).
 fn session_id_changes(
@@ -1587,6 +1599,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     const BATCH_MAX_FILES: usize = 32;
     const BATCH_MAX_STEPS: usize = 50_000;
+    // An incremental refresh parses everything before it opens the database, so DuckDB's
+    // write lock (which keeps MCP and web UI readers out) is held only for the load. Parsed
+    // batches wait in memory up to this many steps; past it they load as they come.
+    const DEFER_MAX_STEPS: usize = 250_000;
 
     let (preserve_scoped_sessions, mut batch_stale): (bool, BTreeSet<String>) =
         if let Some(part) = scoped_rebuild_partition {
@@ -1612,6 +1628,8 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
     let mut batch_steps = 0usize;
+    let mut deferred: Vec<(Vec<Emit>, BTreeSet<String>)> = Vec::new();
+    let mut deferred_steps = 0usize;
     let mut parsed_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     let mut staged_keys: BTreeSet<String> = BTreeSet::new();
@@ -1700,12 +1718,20 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
                         if let Some(loader) = full_loader.as_mut() {
                             loader.append_batch(&batch)?;
-                        } else if let Some(loader) = inc_loader.as_mut() {
-                            loader.replace_batch(&batch, &batch_stale)?;
+                            batch.clear();
+                            batch_stale.clear();
+                        } else {
+                            deferred_steps += batch_steps;
+                            deferred
+                                .push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
+                            if deferred_steps >= DEFER_MAX_STEPS
+                                && let Some(loader) = inc_loader.as_mut()
+                            {
+                                load_deferred(loader, &mut deferred)?;
+                                deferred_steps = 0;
+                            }
                         }
-                        batch.clear();
                         batch_steps = 0;
-                        batch_stale.clear();
                     }
                 }
                 Err(exc) => {
@@ -1736,11 +1762,11 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if !batch.is_empty() || !batch_stale.is_empty() {
         if let Some(loader) = full_loader.as_mut() {
             loader.append_batch(&batch)?;
-        } else if let Some(loader) = inc_loader.as_mut() {
-            loader.replace_batch(&batch, &batch_stale)?;
+            batch.clear();
+            batch_stale.clear();
+        } else {
+            deferred.push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
         }
-        batch.clear();
-        batch_stale.clear();
     }
 
     if guard {
@@ -1768,6 +1794,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     let id_changes = session_id_changes(&prior_files, &parsed_files);
 
     eprintln!("Loading into DuckDB...");
+    if let Some(loader) = inc_loader.as_mut() {
+        load_deferred(loader, &mut deferred)?;
+    }
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
         (counts, parsed_files)
