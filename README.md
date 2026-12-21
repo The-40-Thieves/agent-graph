@@ -322,6 +322,23 @@ Redaction is pattern-based, so treat it as risk reduction, not a guarantee. The
 database is a second copy of everything those transcripts contain — keep it
 local, and don't sync it to Neon, Supabase or anywhere else.
 
+The raw mirror is not redacted. `agent-graph extract` and `refresh`, unless you
+pass `--no-mirror`, keep a byte-for-byte copy of every transcript it reads in
+`~/.agent-graph/mirror/`, so that a session survives its agent deleting it.
+`--redaction full` covers what goes into the database, not those copies: the
+mirror holds every secret the transcripts do.
+
+On Unix, agent-graph keeps `~/.agent-graph` to its owner: it sets the directory
+to 0700 on every run (tightening an older install too), creates any state
+directory it makes 0700, and writes its own files 0600, so no other user can read
+the database, the mirror or the quarantine. A directory you name with `--out` or
+`AGENT_GRAPH_OUT` that already exists keeps its mode, though the database inside
+it is still narrowed to 0600. On Windows the files inherit your profile's ACL.
+
+`agent-graph hooks install` rewrites Claude's `settings.json`, whose `env` block
+often holds API tokens. The rewritten file and its `settings.json.bak` keep the
+file's own mode, and a new one is created 0600.
+
 ## Freshness: scheduled catch-up, not a stream
 
 Nothing watches the filesystem. `--incremental` re-parses only the transcripts

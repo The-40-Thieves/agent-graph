@@ -666,6 +666,11 @@ impl AgentGraphMcp {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `~/.agent-graph` holds the database and the mirror's raw transcripts: keep it to its
+    // owner. stdout carries the protocol, so a failure is only reported on stderr.
+    if let Err(err) = agent_graph_core::tighten_private_dir(&home_dir().join(".agent-graph")) {
+        eprintln!("agent-graph-mcp: warning: {err:#}");
+    }
     let out_dir = std::env::var_os("AGENT_GRAPH_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".agent-graph"));

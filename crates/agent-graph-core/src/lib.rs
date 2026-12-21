@@ -25,6 +25,7 @@ pub mod store;
 pub mod timestamp;
 pub mod web_ui;
 
+pub use fsutil::{ensure_private_dir, tighten_private_dir};
 pub use model::{
     DERIVATION_VERSION, Emit, FileTouchRow, SCHEMA_VERSION_CURRENT, SCHEMA_VERSION_PARITY,
     SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow,

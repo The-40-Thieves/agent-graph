@@ -189,14 +189,16 @@ impl DbWriterLockGuard {
         });
         if !nested {
             if let Some(parent) = lock_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", parent.display()))?;
+                crate::fsutil::ensure_private_dir(parent)?;
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let file = opts
                 .open(&lock_path)
                 .with_context(|| format!("opening writer lock {}", lock_path.display()))?;
             let deadline = Instant::now() + wait;
@@ -218,6 +220,11 @@ impl DbWriterLockGuard {
                     }
                 }
             }
+            // DuckDB creates the database and its WAL with the process umask; keep them to
+            // their owner, as the directory is, in case it is a shared one. Best effort: a
+            // file someone else owns cannot be changed, and that must not stop the write.
+            crate::fsutil::restrict_file(db_path).ok();
+            crate::fsutil::restrict_file(&wal_path(db_path)).ok();
             // A process still running a release before the OS lock never takes it: claim that
             // release's own lock file too, by its own rules, so each waits for the other.
             let legacy = LegacyLockFile::claim(db_path, deadline)?;
@@ -1477,7 +1484,7 @@ impl FullStreamLoader {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        crate::fsutil::ensure_private_dir(parent)?;
         let staging_path = parent.join(format!(
             ".agentgraph.staging-{}-{}.duckdb",
             std::process::id(),

@@ -307,3 +307,52 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
 fn scheduler_defaults_to_hourly() {
     assert_eq!(HooksInstallOptions::default().interval_minutes, 60);
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_json_and_its_backup_keep_the_settings_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let opts = HooksInstallOptions {
+        install_claude: true,
+        install_scheduler: false,
+        ..Default::default()
+    };
+
+    // An existing 0600 settings.json stays 0600, and so does the backup taken of it.
+    let tmp = tempdir().unwrap();
+    let env = test_env(tmp.path(), TargetOs::Linux);
+    let settings = &env.claude_settings_path;
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(settings, r#"{"env": {"API_TOKEN": "x"}}"#).unwrap();
+    std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let rep = install_hooks(&env, &opts).unwrap();
+    let backup = std::path::PathBuf::from(rep.claude_backup_path.unwrap());
+    assert_eq!(mode(settings), 0o600);
+    assert_eq!(mode(&backup), 0o600);
+
+    // A 0644 backup an earlier release left beside it is narrowed on the next rewrite.
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let un = uninstall_hooks(
+        &env,
+        &HooksUninstallOptions {
+            uninstall_claude: true,
+            uninstall_scheduler: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(un.claude_settings_updated);
+    assert_eq!(mode(settings), 0o600);
+    assert_eq!(mode(&backup), 0o600);
+
+    // A 0640 settings.json keeps its group read; a new one is owner-only.
+    std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o640)).unwrap();
+    install_hooks(&env, &opts).unwrap();
+    assert_eq!(mode(settings), 0o640);
+
+    let fresh = tempdir().unwrap();
+    let fresh_env = test_env(fresh.path(), TargetOs::Linux);
+    install_hooks(&fresh_env, &opts).unwrap();
+    assert_eq!(mode(&fresh_env.claude_settings_path), 0o600);
+}

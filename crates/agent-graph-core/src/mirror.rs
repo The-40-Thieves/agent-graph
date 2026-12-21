@@ -104,7 +104,7 @@ impl Drop for MirrorIndexLock {
 fn lock_mirror_index(out_dir: &Path) -> anyhow::Result<MirrorIndexLock> {
     let lock_path = mirror_lock_path(out_dir);
     if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::fsutil::ensure_private_dir(parent)?;
     }
     let deadline = Instant::now() + INDEX_LOCK_WAIT;
     loop {
@@ -1026,7 +1026,7 @@ pub fn quarantine_file(
 ) -> anyhow::Result<QuarantineEntry> {
     let id = format!("{}-{}-{}", utc_stamp(), std::process::id(), next_seq());
     let dir = quarantine_dir(out_dir).join(&id);
-    std::fs::create_dir_all(&dir)?;
+    crate::fsutil::ensure_private_dir(&dir)?;
 
     let mut hasher = Sha256::new();
     let mut total = 0u64;
@@ -1034,7 +1034,7 @@ pub fn quarantine_file(
         let file = File::open(src).with_context(|| format!("opening {}", src.display()))?;
         let mut reader = BufReader::new(file);
         let payload_path = dir.join("payload");
-        let mut dest = File::create(&payload_path)?;
+        let mut dest = crate::fsutil::create_private_file(&payload_path)?;
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = reader.read(&mut buf)?;
