@@ -1319,3 +1319,98 @@ fn extract_waits_for_another_writer_and_then_refuses() {
     assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
     assert_eq!(read_counts(&db_path).unwrap().sessions, 1);
 }
+
+fn extract_claude_mirrored(out_dir: &std::path::Path, root: &std::path::Path) -> std::process::Output {
+    let out = out_dir.display().to_string();
+    let root_arg = format!("claude_code={}", root.display());
+    Command::new(env!("CARGO_BIN_EXE_agent-graph"))
+        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .output()
+        .unwrap()
+}
+
+fn manifest_entry(out_dir: &std::path::Path, file: &std::path::Path) -> serde_json::Value {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    manifest["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.ends_with(&name))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| panic!("{name} not in the manifest"))
+}
+
+#[test]
+fn a_full_rebuild_reads_deleted_transcripts_from_the_mirror_and_keeps_the_old_database() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "fill-a");
+    let gone = write_claude_session(&proj, "b.jsonl", "fill-b");
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let first = extract_claude_mirrored(&out_dir, &root);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+
+    // A full rebuild over the database, with one transcript deleted: it used to exit 3.
+    std::fs::remove_file(&gone).unwrap();
+    let rebuilt = extract_claude_mirrored(&out_dir, &root);
+    assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+    let entry = manifest_entry(&out_dir, &gone);
+    assert_eq!(entry["pruned"], serde_json::Value::Bool(true), "{entry}");
+    let kept = out_dir.join("agentgraph.duckdb.pre-rebuild");
+    assert!(kept.is_file(), "the database a full rebuild replaced is kept");
+    assert_eq!(read_counts(&kept).unwrap().sessions, 2);
+
+    // An incremental refresh swaps the database again but leaves the pre-rebuild copy.
+    let inc = extract_claude(&out_dir, &root, true);
+    assert!(inc.status.success(), "{}", String::from_utf8_lossy(&inc.stderr));
+    assert!(kept.is_file());
+
+    // With the database gone too, the rebuild still comes back whole from the mirror.
+    std::fs::remove_file(&db_path).unwrap();
+    let from_nothing = extract_claude_mirrored(&out_dir, &root);
+    assert!(from_nothing.status.success(), "{}", String::from_utf8_lossy(&from_nothing.stderr));
+    assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
+}
+
+#[test]
+fn a_full_rebuild_refuses_when_a_deleted_transcripts_snapshot_is_damaged() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    let root = tmp.path().join("claude_root");
+    let proj = root.join("projects").join("demo");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_claude_session(&proj, "a.jsonl", "dmg-a");
+    let gone = write_claude_session(&proj, "b.jsonl", "dmg-b");
+    assert!(extract_claude_mirrored(&out_dir, &root).status.success());
+    std::fs::remove_file(&gone).unwrap();
+    for chunk in walk_files(&out_dir.join("mirror").join("chunks")) {
+        std::fs::write(chunk, b"damaged").unwrap();
+    }
+    let refused = extract_claude_mirrored(&out_dir, &root);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("could not be read from the mirror"), "{stderr}");
+    assert_eq!(read_counts(&out_dir.join("agentgraph.duckdb")).unwrap().sessions, 2);
+}
+
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
