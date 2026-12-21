@@ -131,7 +131,7 @@ fn read_sibling_ag_metadata(session_dir: &Path, session_id: &str, hints: &mut Ag
         session_dir.join(".system_generated").join("metadata.json"),
     ];
     for meta_path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+        let Ok(raw) = super::read_capped_to_string(&meta_path, super::MAX_SIDECAR_FILE_BYTES) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {

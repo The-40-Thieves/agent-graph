@@ -492,7 +492,7 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
         .unwrap_or_else(|| "session".to_string());
     let session_id = format!("copilot:{raw_id}");
 
-    let ws_kv = std::fs::read_to_string(dir.join("workspace.yaml"))
+    let ws_kv = super::read_capped_to_string(&dir.join("workspace.yaml"), super::MAX_SIDECAR_FILE_BYTES)
         .map(|t| parse_simple_yaml_kv(&t))
         .unwrap_or_default();
     let mut cwd = ws_kv.get("cwd").cloned().or_else(|| ws_kv.get("workspace").cloned());
@@ -749,7 +749,7 @@ pub fn iter_gemini_cli(root: &Path) -> Vec<PathBuf> {
 }
 
 pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
-    let text = std::fs::read_to_string(path)?;
+    let text = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&text)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let Some(obj) = val.as_object() else {
@@ -763,7 +763,8 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
         .or_else(|| {
             let chats_dir = path.parent()?;
             let proj_root_file = chats_dir.parent()?.join(".project_root");
-            let content = std::fs::read_to_string(proj_root_file).ok()?;
+            let content =
+                super::read_capped_to_string(&proj_root_file, super::MAX_SIDECAR_FILE_BYTES).ok()?;
             content
                 .lines()
                 .map(str::trim)
@@ -1026,7 +1027,7 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
     let mut touch_seen = HashSet::new();
 
     if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-        let txt = std::fs::read_to_string(path)?;
+        let txt = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES)?;
         let (stored, len) = apply_text_policy(Some(&txt), text_mode, "assistant", false, &mut emit);
         emit.steps.push(StepRow {
             step_id: format!("{session_id}:0"),

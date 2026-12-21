@@ -20,7 +20,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -28,6 +28,43 @@ use tempfile::TempDir;
 
 /// Lines larger than 8 MiB are skipped during deep parsing while still counting the step/skip.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
+
+/// Largest session file an adapter reads whole (a Gemini CLI session, an Aider history, a
+/// Cline `ui_messages.json`): enough for any real transcript, small enough that a runaway
+/// file cannot take the process's memory with it.
+pub const MAX_SESSION_FILE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Largest chat export (ChatGPT `conversations.json`, a claude.ai or Takeout export) read
+/// whole. Exports hold an account's whole history, so they get more room than one session.
+pub const MAX_EXPORT_FILE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Largest metadata sidecar read whole (`workspace.json`, `task_metadata.json`, a settings
+/// file): these hold a few fields, so anything larger is not the file an adapter expects.
+pub const MAX_SIDECAR_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read `path` whole as text, refusing a file larger than `max_bytes` without reading past
+/// that bound. Invalid UTF-8 is replaced rather than refused, as the line reader does.
+pub fn read_capped_to_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    let read_n = file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if read_n > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds the {} MiB limit",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
 
 pub const AGENT_CLAUDE: &str = "claude_code";
 pub const AGENT_CODEX: &str = "codex";
@@ -292,24 +329,62 @@ pub fn resolve_relative(emit: &mut Emit, project: Option<&str>) {
 
 /// Stream any `BufRead` JSONL source line-by-line with MAX_LINE & invalid-UTF-8 resilience.
 pub fn read_jsonl_from_reader<R: BufRead>(
+    reader: R,
+    emit: &mut Emit,
+    on_record: impl FnMut(&mut Emit, &serde_json::Map<String, Value>),
+) -> std::io::Result<()> {
+    read_jsonl_capped(reader, MAX_LINE, emit, on_record)
+}
+
+/// Pass over the rest of the current line, up to and including its newline, without keeping
+/// it. Returns at end of input.
+fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let (found, used) = {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                return Ok(());
+            }
+            match avail.iter().position(|&b| b == b'\n') {
+                Some(i) => (true, i + 1),
+                None => (false, avail.len()),
+            }
+        };
+        reader.consume(used);
+        if found {
+            return Ok(());
+        }
+    }
+}
+
+/// The line reader behind [`read_jsonl_from_reader`]. It never holds more than `max_line`
+/// bytes of one line (plus its newline): a longer line, such as a huge tool output or a line
+/// a zstd bomb expands to, is counted in `skipped_lines` and passed over unread.
+fn read_jsonl_capped<R: BufRead>(
     mut reader: R,
+    max_line: usize,
     emit: &mut Emit,
     mut on_record: impl FnMut(&mut Emit, &serde_json::Map<String, Value>),
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(16 * 1024);
+    // One byte past the cap tells a line that fits (it ends in a newline within the bound)
+    // from one that does not.
+    let bound = (max_line as u64).saturating_add(1);
 
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = (&mut reader).take(bound).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&buf);
-        if line.trim().is_empty() {
+        let content = if buf.last() == Some(&b'\n') { n - 1 } else { n };
+        if content > max_line {
+            skip_rest_of_line(&mut reader)?;
+            emit.skipped_lines += 1;
             continue;
         }
-        if line.chars().count() > MAX_LINE {
-            emit.skipped_lines += 1;
+        let line = String::from_utf8_lossy(&buf);
+        if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<Value>(&line) {
@@ -678,4 +753,74 @@ pub fn sort_paths(paths: &mut [PathBuf]) {
 #[must_use]
 pub fn clamp_chars(s: &str, max_chars: usize) -> String {
     take_chars(s, max_chars).to_string()
+}
+
+#[cfg(test)]
+mod read_cap_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn read(input: &[u8], max_line: usize) -> (Emit, Vec<String>) {
+        let mut emit = Emit::default();
+        let mut seen = Vec::new();
+        read_jsonl_capped(Cursor::new(input.to_vec()), max_line, &mut emit, |_, map| {
+            seen.push(map["k"].as_str().unwrap_or_default().to_string());
+        })
+        .unwrap();
+        (emit, seen)
+    }
+
+    #[test]
+    fn an_oversized_line_is_skipped_without_losing_the_next_one() {
+        let fits = br#"{"k":"exactly16"}"#; // 17 bytes
+        let mut input = Vec::new();
+        input.extend_from_slice(br#"{"k":"a"}"#);
+        input.push(b'\n');
+        input.extend_from_slice(&[b'x'; 64]);
+        input.push(b'\n');
+        input.extend_from_slice(fits);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"k":"b"}"#);
+        input.push(b'\n');
+        input.extend_from_slice(&[b'y'; 64]); // oversized last line, no newline
+        let (emit, seen) = read(&input, fits.len());
+        assert_eq!(seen, ["a", "exactly16", "b"]);
+        assert_eq!(emit.skipped_lines, 2);
+        assert_eq!(emit.bad_lines, 0);
+
+        // One byte under the line's length and the same line is skipped.
+        let (emit, seen) = read(&input, fits.len() - 1);
+        assert_eq!(seen, ["a", "b"]);
+        assert_eq!(emit.skipped_lines, 3);
+    }
+
+    #[test]
+    fn a_zstd_stream_expanding_to_one_huge_line_is_read_within_the_cap() {
+        let mut plain = vec![b'z'; 4 * 1024 * 1024];
+        plain.push(b'\n');
+        plain.extend_from_slice(br#"{"k":"after"}"#);
+        plain.push(b'\n');
+        let packed = zstd::stream::encode_all(Cursor::new(plain), 3).unwrap();
+        let dec = zstd::stream::read::Decoder::new(Cursor::new(packed)).unwrap();
+        let mut emit = Emit::default();
+        let mut seen = Vec::new();
+        read_jsonl_capped(BufReader::new(dec), 1024, &mut emit, |_, map| {
+            seen.push(map["k"].as_str().unwrap_or_default().to_string());
+        })
+        .unwrap();
+        assert_eq!(seen, ["after"]);
+        assert_eq!(emit.skipped_lines, 1);
+    }
+
+    #[test]
+    fn a_whole_file_read_stops_at_its_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(read_capped_to_string(&path, 10).unwrap(), "0123456789");
+        let err = read_capped_to_string(&path, 9).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::write(&path, b"ok \xff").unwrap();
+        assert_eq!(read_capped_to_string(&path, 10).unwrap(), "ok \u{fffd}");
+    }
 }

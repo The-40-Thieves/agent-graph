@@ -92,20 +92,7 @@ fn decode_file_uri(raw: &str) -> Option<String> {
 }
 
 fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    let file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    let read_n = file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-    if read_n > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "file {} exceeds {} MiB limit",
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    super::read_capped_to_string(path, max_bytes)
 }
 
 const MAX_VSCODE_PATCH_ARRAY_LEN: usize = 65_536;
@@ -372,7 +359,7 @@ pub fn iter_vscode_copilot(root: &Path) -> Vec<PathBuf> {
 
 fn read_vscode_workspace_folder(chat_file: &Path) -> Option<String> {
     let ws_json = chat_file.parent()?.parent()?.join("workspace.json");
-    let raw = std::fs::read_to_string(ws_json).ok()?;
+    let raw = super::read_capped_to_string(&ws_json, super::MAX_SIDECAR_FILE_BYTES).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let uri = val
         .get("folder")
@@ -834,7 +821,7 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
 
     if let Some(tdir) = task_dir {
         let meta_path = tdir.join("task_metadata.json");
-        if let Ok(raw) = std::fs::read_to_string(&meta_path)
+        if let Ok(raw) = super::read_capped_to_string(&meta_path, super::MAX_SIDECAR_FILE_BYTES)
             && let Ok(meta_val) = serde_json::from_str::<Value>(&raw)
         {
             project = extract_str(meta_val.get("cwd"))
@@ -866,7 +853,7 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         }
 
         let ui_path = tdir.join("ui_messages.json");
-        if let Ok(raw) = std::fs::read_to_string(&ui_path)
+        if let Ok(raw) = super::read_capped_to_string(&ui_path, super::MAX_SESSION_FILE_BYTES)
             && let Ok(Value::Array(msgs)) = serde_json::from_str::<Value>(&raw)
         {
             for msg in &msgs {
@@ -1479,7 +1466,7 @@ fn infer_aider_project(path: &Path) -> Option<String> {
 pub fn parse_aider(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut emit = Emit::default();
     let agent = AGENT_AIDER;
-    let raw = std::fs::read_to_string(path)?;
+    let raw = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES)?;
     let path_hash = short_path_hash(path);
     let shared_thread = Some(path_hash.clone());
     let project = infer_aider_project(path);
