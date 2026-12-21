@@ -1679,6 +1679,34 @@ fn open_incremental_target(db_path: &Path) -> anyhow::Result<(Connection, Option
     }
 }
 
+/// Migrate columns, read stored session models, and begin the incremental transaction on
+/// `con`. Returns whether the store has provenance columns, and the stored models.
+fn begin_incremental(
+    con: &Connection,
+    schema_v1: bool,
+) -> anyhow::Result<(bool, HashMap<String, String>)> {
+    let has_provenance = if schema_v1 {
+        false
+    } else {
+        ensure_step_cost_columns(con)?;
+        ensure_touch_scope_columns(con)?;
+        con_has_provenance(con)?
+    };
+    let mut stored_models = HashMap::new();
+    if let Ok(mut stmt) =
+        con.prepare("SELECT session_id, model FROM sessions WHERE model IS NOT NULL")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(r)) = rows.next() {
+            if let (Ok(sid), Ok(m)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                stored_models.insert(sid, m);
+            }
+        }
+    }
+    con.execute_batch("BEGIN TRANSACTION")?;
+    Ok((has_provenance, stored_models))
+}
+
 impl IncrementalStreamLoader {
     /// Take the writer lock for `db_path` and finish any interrupted swap. The database itself
     /// is opened, and the incremental transaction begun, on the first load.
@@ -1706,7 +1734,10 @@ impl IncrementalStreamLoader {
         self.con.is_some()
     }
 
-    /// Open the database and begin the incremental transaction, once.
+    /// Open the database and begin the incremental transaction, once. The loader keeps the
+    /// connection only after the transaction has begun: a failed open leaves it closed (and
+    /// removes any staging copy), so a later call opens afresh instead of writing outside a
+    /// transaction.
     fn ensure_open(&mut self) -> anyhow::Result<()> {
         if self.con.is_some() {
             return Ok(());
@@ -1715,32 +1746,23 @@ impl IncrementalStreamLoader {
             anyhow::bail!("incremental connection closed");
         }
         let (con, staging_path) = open_incremental_target(&self.db_path)?;
-        self.staging_path = staging_path;
-        // Until the transaction begins, a failure must not leave a staging copy behind: Drop
-        // cleans it up because `con` and `staging_path` are both set before any `?` below.
-        self.con = Some(con);
-        let con = self.con.as_ref().context("incremental connection closed")?;
-        self.has_provenance = if self.schema_v1 {
-            false
-        } else {
-            ensure_step_cost_columns(con)?;
-            ensure_touch_scope_columns(con)?;
-            con_has_provenance(con)?
-        };
-        let mut stored_models = HashMap::new();
-        if let Ok(mut stmt) =
-            con.prepare("SELECT session_id, model FROM sessions WHERE model IS NOT NULL")
-            && let Ok(mut rows) = stmt.query([])
-        {
-            while let Ok(Some(r)) = rows.next() {
-                if let (Ok(sid), Ok(m)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
-                    stored_models.insert(sid, m);
+        match begin_incremental(&con, self.schema_v1) {
+            Ok((has_provenance, stored_models)) => {
+                self.con = Some(con);
+                self.staging_path = staging_path;
+                self.has_provenance = has_provenance;
+                self.extra_models = stored_models;
+                Ok(())
+            }
+            Err(err) => {
+                drop(con);
+                if let Some(st_path) = staging_path {
+                    let _ = std::fs::remove_file(&st_path);
+                    let _ = std::fs::remove_file(wal_path(&st_path));
                 }
+                Err(err)
             }
         }
-        con.execute_batch("BEGIN TRANSACTION")?;
-        self.extra_models = stored_models;
-        Ok(())
     }
 
     /// Rotate `agent_graph_meta.db_generation` on commit (used for scoped full rebuilds).
@@ -2959,5 +2981,21 @@ mod tests {
             .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_failed_incremental_open_leaves_the_loader_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("agentgraph.duckdb");
+        // A database without the graph's tables: the column migration fails.
+        drop(Connection::open(&db).unwrap());
+        let mut loader = IncrementalStreamLoader::new(&db, false).unwrap();
+        let stale: BTreeSet<String> = ["s1".to_string()].into_iter().collect();
+        assert!(loader.replace_batch(&[], &stale).is_err());
+        assert!(!loader.is_open());
+        // A retry opens afresh and fails the same way instead of writing outside a transaction.
+        assert!(loader.replace_batch(&[], &stale).is_err());
+        assert!(!loader.is_open());
+        assert!(loader.finish(&[], &[]).is_err());
     }
 }
