@@ -43,8 +43,19 @@ pub const MAX_EXPORT_FILE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_SIDECAR_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Read `path` whole as text, refusing a file larger than `max_bytes` without reading past
-/// that bound. Invalid UTF-8 is replaced rather than refused, as the line reader does.
+/// that bound, and refusing one that is not UTF-8, as `std::fs::read_to_string` does. The
+/// text reuses the bytes read, so the file costs its own size in memory and no more.
 pub fn read_capped_to_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    String::from_utf8(read_capped_bytes(path, max_bytes)?).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} is not valid UTF-8: {}", path.display(), err.utf8_error()),
+        )
+    })
+}
+
+/// Read `path` whole, refusing a file larger than `max_bytes` without reading past that bound.
+pub fn read_capped_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let mut buf = Vec::new();
     let read_n = file
@@ -60,10 +71,7 @@ pub fn read_capped_to_string(path: &Path, max_bytes: usize) -> std::io::Result<S
             ),
         ));
     }
-    Ok(match String::from_utf8(buf) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+    Ok(buf)
 }
 
 pub const AGENT_CLAUDE: &str = "claude_code";
@@ -820,7 +828,10 @@ mod read_cap_tests {
         assert_eq!(read_capped_to_string(&path, 10).unwrap(), "0123456789");
         let err = read_capped_to_string(&path, 9).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // Bytes that are not UTF-8 are refused, not expanded into replacement characters.
         std::fs::write(&path, b"ok \xff").unwrap();
-        assert_eq!(read_capped_to_string(&path, 10).unwrap(), "ok \u{fffd}");
+        let err = read_capped_to_string(&path, 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_capped_bytes(&path, 10).unwrap(), b"ok \xff");
     }
 }

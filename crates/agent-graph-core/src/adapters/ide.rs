@@ -91,8 +91,14 @@ fn decode_file_uri(raw: &str) -> Option<String> {
     normalize_path(Some(candidate))
 }
 
+/// The Zed and IDE files have always been read with invalid UTF-8 replaced; their cap is small
+/// enough that the replacement's extra copy stays cheap.
 fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    super::read_capped_to_string(path, max_bytes)
+    let bytes = super::read_capped_bytes(path, max_bytes)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
 const MAX_VSCODE_PATCH_ARRAY_LEN: usize = 65_536;
