@@ -30,7 +30,7 @@ pub fn iter_chat_exports(root: &Path) -> Vec<PathBuf> {
 
 /// Parse ChatGPT, claude.ai, or Google Takeout Gemini export JSON into `Emit`.
 pub fn parse_chat_export(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
-    let text = std::fs::read_to_string(path)?;
+    let text = super::read_capped_to_string(path, super::MAX_EXPORT_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&text)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 

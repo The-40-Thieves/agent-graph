@@ -70,7 +70,7 @@ struct GrokMeta {
 }
 
 fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES).ok()?;
     match serde_json::from_str::<Value>(&text).ok()? {
         Value::Object(m) => Some(m),
         _ => None,

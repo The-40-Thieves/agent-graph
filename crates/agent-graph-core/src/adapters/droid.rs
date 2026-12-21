@@ -39,7 +39,7 @@ pub fn iter_droid(root: &Path) -> Vec<PathBuf> {
 
 fn load_droid_settings(jsonl_path: &Path) -> (Option<String>, Option<TokenUsage>) {
     let settings_path = jsonl_path.with_extension("settings.json");
-    let Ok(text) = std::fs::read_to_string(&settings_path) else {
+    let Ok(text) = super::read_capped_to_string(&settings_path, super::MAX_SIDECAR_FILE_BYTES) else {
         return (None, None);
     };
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
