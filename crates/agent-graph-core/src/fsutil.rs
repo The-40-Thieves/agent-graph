@@ -34,12 +34,13 @@ pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
 /// `~/.agent-graph`: with the directory at 0700 no one else can reach the database, the
 /// mirror or anything else inside, whatever mode those files were written with. Does nothing
 /// when `dir` is missing, and nothing on Windows, where the profile's ACL already keeps
-/// other users out.
+/// other users out. A symlink is left alone: the directory behind it is one its owner set up
+/// and may share on purpose.
 pub fn tighten_private_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = match std::fs::metadata(dir) {
+        let meta = match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => meta,
             Ok(_) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -58,12 +59,13 @@ pub fn tighten_private_dir(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Take group and other access away from an existing file (0600 on Unix). A missing file is
-/// not an error. Used for files a library such as DuckDB creates with the process umask.
+/// not an error. Used for files a library such as DuckDB creates with the process umask. A
+/// symlink is followed: the file behind it holds the same data.
 pub(crate) fn restrict_file(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = match std::fs::symlink_metadata(path) {
+        let meta = match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -82,17 +84,27 @@ pub(crate) fn restrict_file(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Open `path` for writing, created or truncated, readable by its owner only (0600 on Unix).
+/// Open `path` for writing, created or emptied, readable by its owner only (0600 on Unix).
+/// An existing file is narrowed before it is emptied, since the mode given at open applies
+/// only to a file the open creates.
 pub(crate) fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.set_len(0)?;
+    Ok(file)
 }
+
 
 /// Make a rename or new file in `dir` survive a power loss. Windows (NTFS) journals directory
 /// metadata itself and cannot open a directory as a plain file, so there it does nothing.
@@ -190,6 +202,12 @@ mod tests {
         let created = out.join("payload");
         create_private_file(&created).unwrap();
         assert_eq!(mode(&created), 0o600);
+        // A loose file already at the path is narrowed before it is reused.
+        std::fs::write(&created, b"old").unwrap();
+        std::fs::set_permissions(&created, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_private_file(&created).unwrap();
+        assert_eq!(mode(&created), 0o600);
+        assert_eq!(std::fs::metadata(&created).unwrap().len(), 0);
 
         // A loose file and an existing loose directory are tightened; a missing one is fine.
         let loose = out.join("agentgraph.duckdb");
@@ -198,12 +216,25 @@ mod tests {
         restrict_file(&loose).unwrap();
         assert_eq!(mode(&loose), 0o600);
         restrict_file(&out.join("absent.wal")).unwrap();
+        // A symlinked file is narrowed through the link.
+        let target = out.join("target.duckdb");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = out.join("link.duckdb");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        restrict_file(&link).unwrap();
+        assert_eq!(mode(&target), 0o600);
 
         let shared = tmp.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
         ensure_private_dir(&shared).unwrap();
         assert_eq!(mode(&shared), 0o755, "an existing directory keeps its mode");
+        // A symlink to a shared directory is left alone.
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&shared, &linked).unwrap();
+        tighten_private_dir(&linked).unwrap();
+        assert_eq!(mode(&shared), 0o755);
         tighten_private_dir(&shared).unwrap();
         assert_eq!(mode(&shared), 0o700);
         tighten_private_dir(&tmp.path().join("absent")).unwrap();

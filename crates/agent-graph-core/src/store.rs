@@ -220,11 +220,9 @@ impl DbWriterLockGuard {
                     }
                 }
             }
-            // DuckDB creates the database and its WAL with the process umask; keep them to
-            // their owner, as the directory is, in case it is a shared one. Best effort: a
-            // file someone else owns cannot be changed, and that must not stop the write.
-            crate::fsutil::restrict_file(db_path).ok();
-            crate::fsutil::restrict_file(&wal_path(db_path)).ok();
+            // Narrow a database an earlier release wrote with the umask; one created from
+            // now on is made private as it is opened (see `make_db_private`).
+            make_db_private(db_path);
             // A process still running a release before the OS lock never takes it: claim that
             // release's own lock file too, by its own rules, so each waits for the other.
             let legacy = LegacyLockFile::claim(db_path, deadline)?;
@@ -1254,6 +1252,7 @@ pub fn write_store_meta(db_path: &Path, entries: &BTreeMap<String, String>) -> a
     let _lock = DbWriterLockGuard::acquire(db_path)?;
     let con = Connection::open(db_path)
         .with_context(|| format!("opening {} for metadata write", db_path.display()))?;
+    make_db_private(db_path);
     con.execute_batch(
         "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
     )?;
@@ -1390,6 +1389,17 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Keep a database DuckDB just opened, and its WAL, to their owner (0600 on Unix), in case
+/// its directory is a shared one. DuckDB creates both with the process umask, so this runs as
+/// soon as the database exists, before any row is written to it. A WAL DuckDB makes later in
+/// the run is narrowed the next time the database is opened; until then the directory's own
+/// mode guards it (0700 for one agent-graph made). Best effort: a file someone else owns
+/// cannot be changed, and that must not stop the write.
+fn make_db_private(db_path: &Path) {
+    crate::fsutil::restrict_file(db_path).ok();
+    crate::fsutil::restrict_file(&wal_path(db_path)).ok();
+}
+
 fn wal_path(db_path: &Path) -> PathBuf {
     with_suffix(db_path, ".wal")
 }
@@ -1499,6 +1509,7 @@ impl FullStreamLoader {
         }
 
         let con = Connection::open(&staging_path)?;
+        make_db_private(&staging_path);
         create_tables(&con, schema_v1)?;
         con.execute_batch("BEGIN TRANSACTION")?;
         let pricing_catalog = PricingCatalog::load_for_out_dir(Some(parent));
@@ -1601,7 +1612,10 @@ impl IncrementalStreamLoader {
         let writer_lock = DbWriterLockGuard::acquire(db_path)?;
         finish_interrupted_swap(db_path)?;
         let (con, staging_path) = match Connection::open(db_path) {
-            Ok(c) => (c, None),
+            Ok(c) => {
+                make_db_private(db_path);
+                (c, None)
+            }
             Err(err) if db_path.is_file() && is_transient_db_lock_error(&format!("{err:#}")) => {
                 // Verify whether another writer holds db_path RW vs only ReadOnly readers.
                 // DuckDB permits concurrent ReadOnly opens alongside ReadOnly holders, whereas
@@ -1649,6 +1663,7 @@ impl IncrementalStreamLoader {
                 let st_con = Connection::open(&st_path).with_context(|| {
                     format!("opening incremental staging copy {}", st_path.display())
                 })?;
+                make_db_private(&st_path);
                 (st_con, Some(st_path))
             }
             Err(err) => {
@@ -2230,6 +2245,39 @@ mod tests {
     use super::*;
     use crate::model::SessionRow;
     use chrono::NaiveDate;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_and_its_wal_are_owner_only_in_a_shared_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = shared.join("agentgraph.duckdb");
+        let mut meta = BTreeMap::new();
+        meta.insert("redaction_mode".to_string(), "full".to_string());
+        write_store_meta(&db, &meta).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        // A database an earlier release left 0644 is narrowed when it is next opened.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_store_meta(&db, &meta).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        let wal = wal_path(&db);
+        if wal.exists() {
+            assert_eq!(mode(&wal), 0o600);
+        }
+        let con = Connection::open(&db).unwrap();
+        let value: String = con
+            .query_row(
+                "SELECT value FROM agent_graph_meta WHERE key = 'redaction_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "full");
+    }
 
     #[test]
     fn history_at_risk_sources_for_source_respects_missing_source_id_column() {

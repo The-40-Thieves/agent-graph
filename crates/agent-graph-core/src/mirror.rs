@@ -113,7 +113,12 @@ fn lock_mirror_index(out_dir: &Path) -> anyhow::Result<MirrorIndexLock> {
                 let _ = writeln!(lf, "pid={}", std::process::id());
                 return Ok(MirrorIndexLock(lock_path));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // On Windows a lock file the holder is deleting refuses a new one with "access
+            // denied" until the delete completes: wait for it as for one still held.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
                 if let Ok(meta) = std::fs::metadata(&lock_path)
                     && let Ok(modified) = meta.modified()
                     && modified.elapsed().unwrap_or_default() > INDEX_LOCK_STALE

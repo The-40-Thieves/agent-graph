@@ -332,8 +332,9 @@ On Unix, agent-graph keeps `~/.agent-graph` to its owner: it sets the directory
 to 0700 on every run (tightening an older install too), creates any state
 directory it makes 0700, and writes its own files 0600, so no other user can read
 the database, the mirror or the quarantine. A directory you name with `--out` or
-`AGENT_GRAPH_OUT` that already exists keeps its mode, though the database inside
-it is still narrowed to 0600. On Windows the files inherit your profile's ACL.
+`AGENT_GRAPH_OUT` that already exists keeps its mode, and so does a
+`~/.agent-graph` that is a symlink, though the database and its WAL inside are
+still created 0600. On Windows the files inherit your profile's ACL.
 
 `agent-graph hooks install` rewrites Claude's `settings.json`, whose `env` block
 often holds API tokens. The rewritten file and its `settings.json.bak` keep the
