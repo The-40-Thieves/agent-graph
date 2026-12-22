@@ -109,25 +109,42 @@ fn load_grok_sibling_meta(session_dir: &Path) -> GrokMeta {
     meta
 }
 
+/// Text of one content block: a top-level `text`, or the ACP wrapper
+/// `{"type":"content","content":{"type":"text","text":...}}` that tool call updates carry.
+fn content_block_text(m: &Map<String, Value>) -> Option<String> {
+    if let Some(t) = m.get("text").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    match m.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(inner)) => content_block_text(inner),
+        Some(Value::Array(items)) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Object(im) => content_block_text(im),
+                    _ => None,
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
 fn extract_content_text(val: Option<&Value>) -> String {
     let Some(val) = val else {
         return String::new();
     };
     match val {
         Value::String(s) => s.clone(),
-        Value::Object(m) => m
-            .get("text")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| py_json_dumps(val)),
+        Value::Object(m) => content_block_text(m).unwrap_or_else(|| py_json_dumps(val)),
         Value::Array(arr) => arr
             .iter()
             .filter_map(|item| match item {
                 Value::String(s) => Some(s.clone()),
-                Value::Object(m) => m
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                Value::Object(m) => content_block_text(m),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -547,8 +564,9 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     resolve_relative(&mut emit, project.as_deref());
     let project_key = project.as_deref().map(path_key);
     emit.sessions.push(SessionRow {
+        // Grok Build records no parent/child link between sessions, so each session is its own thread.
+        thread_id: Some(session_id.clone()),
         session_id,
-        thread_id: Some(raw_id),
         agent: AGENT_GROK.to_string(),
         source_path: path.to_string_lossy().into_owned(),
         title: meta.title,
@@ -569,4 +587,64 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         workspace_original: project,
     });
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn content_text_reads_acp_nested_tool_output() {
+        let nested = json!([
+            {"type": "content", "content": {"type": "text", "text": "line one"}},
+            {"type": "content", "content": {"type": "text", "text": "line two"}}
+        ]);
+        assert_eq!(extract_content_text(Some(&nested)), "line one\nline two");
+        let single = json!({"type": "content", "content": {"type": "text", "text": "solo"}});
+        assert_eq!(extract_content_text(Some(&single)), "solo");
+        // Older flat shapes keep working.
+        assert_eq!(
+            extract_content_text(Some(&json!({"type": "text", "text": "flat"}))),
+            "flat"
+        );
+        assert_eq!(
+            extract_content_text(Some(&json!([{"text": "a"}, "b"]))),
+            "a\nb"
+        );
+        assert_eq!(extract_content_text(Some(&json!("ok"))), "ok");
+    }
+
+    #[test]
+    fn tool_call_update_step_carries_nested_output_and_prefixed_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess = dir
+            .path()
+            .join("sessions")
+            .join("%2Fwork%2Frepo")
+            .join("abc-123");
+        std::fs::create_dir_all(&sess).unwrap();
+        let upd = sess.join("updates.jsonl");
+        std::fs::write(
+            &upd,
+            concat!(
+                r#"{"timestamp":1797505204,"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","status":"pending","rawInput":{"file_path":"/work/repo/a.rs"}}}}"#,
+                "\n",
+                r#"{"timestamp":1797505205,"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fn a() {}"}}]}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let emit = parse_grok(&upd, TextMode::Raw).unwrap();
+        let update_step = emit
+            .steps
+            .iter()
+            .find(|s| s.kind == "tool_call_update")
+            .unwrap();
+        assert_eq!(update_step.text.as_deref(), Some("fn a() {}"));
+        assert_eq!(update_step.text_len, 9);
+        let s = &emit.sessions[0];
+        assert_eq!(s.session_id, "grok:abc-123");
+        assert_eq!(s.thread_id.as_deref(), Some("grok:abc-123"));
+    }
 }
