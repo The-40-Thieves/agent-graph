@@ -1,8 +1,8 @@
 //! Antigravity adapter (`~/.gemini/*/brain/<uuid>/.system_generated/logs/transcript.jsonl`).
 
 use super::{
-    AGENT_ANTIGRAVITY, add_touch, read_jsonl_records, resolve_relative, sort_paths,
-    value_to_opt_str,
+    AGENT_ANTIGRAVITY, add_touch, looks_failed_text, read_jsonl_records, resolve_relative,
+    sort_paths, value_to_opt_str,
 };
 use crate::model::{Emit, SessionRow, StepRow, TextMode, ToolCallRow, take_chars};
 use crate::paths::{class_op, classify_tool, mine_paths, path_key};
@@ -10,7 +10,7 @@ use crate::redact::{apply_text_policy, digest, redact_with_findings};
 use crate::timestamp::{parse_ts, parse_ts_str};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -292,6 +292,50 @@ fn ag_role(kind: &str) -> &'static str {
     }
 }
 
+/// Whether a record is a tool's output: a `GENERIC` record written by the runtime rather
+/// than by the user or the model.
+fn is_ag_tool_output(kind: &str, rec: &serde_json::Map<String, Value>) -> bool {
+    kind == "GENERIC"
+        && !matches!(
+            rec.get("source").and_then(Value::as_str),
+            Some("USER" | "MODEL")
+        )
+}
+
+/// The nested tool call a tool-output record answers: the call its id names, else the oldest
+/// call of the latest model step not yet answered.
+fn ag_result_target(
+    rec: &serde_json::Map<String, Value>,
+    pending: &mut VecDeque<usize>,
+    by_native: &HashMap<String, usize>,
+) -> Option<usize> {
+    let named = ["tool_call_id", "toolCallId", "call_id"]
+        .iter()
+        .find_map(|k| value_to_opt_str(rec.get(*k)))
+        .and_then(|id| by_native.get(&id).copied());
+    if let Some(target) = named {
+        pending.retain(|&i| i != target);
+        return Some(target);
+    }
+    pending.pop_front()
+}
+
+/// Whether a tool-output record reports success: an error status or failure text says not.
+fn ag_result_ok(rec: &serde_json::Map<String, Value>, content: &str) -> bool {
+    let status = rec
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        status.as_str(),
+        "error" | "errored" | "failed" | "failure" | "canceled" | "cancelled"
+    ) {
+        return false;
+    }
+    !looks_failed_text(Some(content))
+}
+
 fn ag_headers(content: &str) -> HashMap<String, String> {
     let mut headers = HashMap::new();
     for line in content.split('\n').take(12) {
@@ -402,6 +446,9 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     let mut touch_seen = HashSet::new();
     let mut prev_step_id: Option<String> = None;
     let mut native_seen = HashSet::new();
+    // Nested calls of the latest model step that no tool output has answered yet.
+    let mut pending_calls: VecDeque<usize> = VecDeque::new();
+    let mut call_by_native: HashMap<String, usize> = HashMap::new();
 
     read_jsonl_records(path, &mut emit, |emit, rec| {
         let kind = rec
@@ -452,10 +499,25 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         } else {
             None
         };
-        let is_failed = ok == Some(false);
+        // A tool's output answers a nested call of an earlier model step: it is the tool's
+        // step, and its outcome is the call's.
+        let result_target = if is_ag_tool_output(&kind, rec) {
+            ag_result_target(rec, &mut pending_calls, &call_by_native)
+        } else {
+            None
+        };
+        let result_ok = result_target.map(|_| ag_result_ok(rec, &content));
+        if let (Some(target), Some(res)) = (result_target, result_ok) {
+            emit.tool_calls[target].ok = Some(res);
+        }
+        let is_failed = ok == Some(false) || result_ok == Some(false);
 
         let step_id = format!("{session_id}:{seq}");
-        let role = ag_role(&kind).to_string();
+        let role = if result_target.is_some() {
+            "tool".to_string()
+        } else {
+            ag_role(&kind).to_string()
+        };
         let (stored, length) = apply_text_policy(
             if content.is_empty() {
                 None
@@ -487,6 +549,10 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         seq += 1;
         if let Some(nk) = native_key {
             native_seen.insert(nk);
+        }
+        // A user or model step closes the calls before it; its own calls are next in line.
+        if result_target.is_none() && !is_ag_tool_output(&kind, rec) {
+            pending_calls.clear();
         }
 
         // Current transcripts keep a step's tool calls in its `tool_calls` list rather than
@@ -527,9 +593,14 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
                     false,
                     emit,
                 );
+                let native_call_id = value_to_opt_str(call.get("id"));
+                if let Some(ref nc) = native_call_id {
+                    call_by_native.insert(nc.clone(), emit.tool_calls.len());
+                }
+                pending_calls.push_back(emit.tool_calls.len());
                 emit.tool_calls.push(ToolCallRow {
                     call_id: call_id.clone(),
-                    native_call_id: value_to_opt_str(call.get("id")),
+                    native_call_id,
                     step_id: step_id.clone(),
                     session_id: session_id.clone(),
                     agent: agent.to_string(),
@@ -1066,5 +1137,70 @@ mod tests {
         assert!(title.contains("[REDACTED:bearer]"));
         assert_eq!(emit.redactions.get("bearer"), Some(&1));
         assert!(!emit.secret_findings.is_empty());
+    }
+
+    #[test]
+    fn tool_output_is_a_tool_step_and_settles_its_nested_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("sess-out/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let recs = [
+            serde_json::json!({"step_index": 0, "source": "USER", "type": "USER_INPUT",
+                "content": "Run the tests."}),
+            serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"id": "tc-1", "name": "read_file", "args": {"Path": "/w/r/src/a.rs"}},
+                {"id": "tc-2", "name": "run_command", "args": {"CommandLine": "cargo test"}}
+            ]}),
+            // Names its call: settles tc-2 out of order.
+            serde_json::json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC",
+                "status": "DONE", "tool_call_id": "tc-2",
+                "content": "error: could not compile `r`"}),
+            // Names none: settles the oldest open call, tc-1.
+            serde_json::json!({"step_index": 3, "source": "SYSTEM", "type": "GENERIC",
+                "status": "DONE", "content": "File contents returned."}),
+            // Nothing left open: stays an event.
+            serde_json::json!({"step_index": 4, "source": "SYSTEM", "type": "GENERIC",
+                "status": "DONE", "content": "Indexing finished."}),
+            serde_json::json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"id": "tc-3", "name": "read_file", "args": {"Path": "/w/r/b.rs"}}]}),
+            // A model step closes tc-3 unanswered.
+            serde_json::json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "content": "Done."}),
+            serde_json::json!({"step_index": 7, "source": "SYSTEM", "type": "GENERIC",
+                "status": "DONE", "content": "late output"}),
+        ];
+        let body: String = recs.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(&transcript, body).unwrap();
+
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        let roles: Vec<&str> = emit.steps.iter().map(|s| s.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "event",
+                "assistant",
+                "assistant",
+                "event"
+            ]
+        );
+        let ok: Vec<(Option<&str>, Option<bool>)> = emit
+            .tool_calls
+            .iter()
+            .map(|c| (c.native_call_id.as_deref(), c.ok))
+            .collect();
+        assert_eq!(
+            ok,
+            [
+                (Some("tc-1"), Some(true)),
+                (Some("tc-2"), Some(false)),
+                (Some("tc-3"), None)
+            ]
+        );
     }
 }
