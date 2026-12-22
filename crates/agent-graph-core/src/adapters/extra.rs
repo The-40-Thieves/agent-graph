@@ -1014,12 +1014,21 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                 false,
                 &mut emit,
             );
+            // Gemini CLI records the API's `usageMetadata` as is: `input` is
+            // `promptTokenCount`, which includes `cached`, and `output` is
+            // `candidatesTokenCount`, which leaves out the billed `thoughts`.
             let usage = m
                 .get("tokens")
                 .and_then(Value::as_object)
                 .map(|u| TokenUsage {
                     input_tokens: u.get("input").and_then(Value::as_i64),
-                    output_tokens: u.get("output").and_then(Value::as_i64),
+                    output_tokens: match (
+                        u.get("output").and_then(Value::as_i64),
+                        u.get("thoughts").and_then(Value::as_i64),
+                    ) {
+                        (None, None) => None,
+                        (o, t) => Some(o.unwrap_or(0).saturating_add(t.unwrap_or(0))),
+                    },
                     cache_write_tokens: None,
                     cache_read_tokens: u.get("cached").and_then(Value::as_i64),
                     cost_usd: None,
@@ -2394,6 +2403,27 @@ mod cursor_opencode_tests {
             (Some(10), Some(3))
         );
         assert_eq!(emit.steps[1].usage, None);
+    }
+
+    #[test]
+    fn gemini_cli_output_tokens_include_thoughts() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("hash").join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let file = chats.join("session-1.json");
+        std::fs::write(
+            &file,
+            r#"{"sessionId":"s1","startTime":"2026-12-22T10:00:00Z","messages":[
+              {"id":"u1","type":"user","timestamp":"2026-12-22T10:00:00Z","content":"hi"},
+              {"id":"g1","type":"gemini","timestamp":"2026-12-22T10:00:05Z","content":"hello",
+               "tokens":{"input":1200,"output":30,"cached":800,"thoughts":70,"tool":0,"total":1300}}]}"#,
+        )
+        .unwrap();
+        let emit = parse_gemini_cli(&file, TextMode::Raw).unwrap();
+        let u = emit.steps.iter().find_map(|s| s.usage).unwrap();
+        assert_eq!(u.input_tokens, Some(1200));
+        assert_eq!(u.output_tokens, Some(100));
+        assert_eq!(u.cache_read_tokens, Some(800));
     }
 
     #[test]
