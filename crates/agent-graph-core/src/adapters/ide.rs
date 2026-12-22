@@ -961,6 +961,7 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut prev_step_id: Option<String> = None;
     let mut touch_seen = HashSet::new();
     let mut usage_idx = 0usize;
+    let mut last_ts: Option<NaiveDateTime> = None;
 
     if let Some(items) = parsed_main.as_array() {
         for item in items {
@@ -1043,11 +1044,14 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 }
             }
 
+            // User and tool turns rarely carry their own `ts`; carry the previous step's
+            // timestamp so they never jump back to the task start next to assistant steps.
             let step_ts = if role == "assistant" && usage_idx < ui_usage_entries.len() {
-                ui_usage_entries[usage_idx].0.or(started_at)
+                ui_usage_entries[usage_idx].0.or(last_ts).or(started_at)
             } else {
-                parse_ts(item.get("ts")).or(started_at)
+                parse_ts(item.get("ts")).or(last_ts).or(started_at)
             };
+            last_ts = step_ts.or(last_ts);
             let usage = if role == "assistant" && usage_idx < ui_usage_entries.len() {
                 let u = ui_usage_entries[usage_idx].1;
                 usage_idx += 1;
@@ -1065,23 +1069,33 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 None
             };
 
-            let st_id = push_step_with_tool(
-                &mut emit,
-                &session_id,
-                agent,
-                &mut seq,
-                &mut prev_step_id,
-                step_ts,
-                role,
-                role,
-                if flat_text.is_empty() {
-                    None
-                } else {
-                    Some(&flat_text)
-                },
-                usage,
-                text_mode,
-            );
+            // A user turn holding only `tool_result` blocks is the tool's output, not a user
+            // message: emit just the tool steps below instead of an empty user step.
+            let result_only_turn = role == "user"
+                && flat_text.trim().is_empty()
+                && tools_in_turn.is_empty()
+                && !results_in_turn.is_empty();
+            let st_id = if result_only_turn {
+                String::new()
+            } else {
+                push_step_with_tool(
+                    &mut emit,
+                    &session_id,
+                    agent,
+                    &mut seq,
+                    &mut prev_step_id,
+                    step_ts,
+                    role,
+                    role,
+                    if flat_text.is_empty() {
+                        None
+                    } else {
+                        Some(&flat_text)
+                    },
+                    usage,
+                    text_mode,
+                )
+            };
 
             for (idx, (raw_tool, native_cid, args)) in tools_in_turn.into_iter().enumerate() {
                 let preview = args.as_ref().map(|a| {
@@ -1604,11 +1618,21 @@ pub fn parse_aider(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 return;
             }
             if role == "user" && title_raw.is_none() {
-                *title_raw = Some(trimmed.lines().next().unwrap_or(trimmed).to_string());
+                // Slash commands (`/add src/lib.rs`, `/run ...`) are housekeeping, not the
+                // request; title the session with the first real prompt line.
+                *title_raw = trimmed
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('/'))
+                    .map(ToString::to_string);
             }
             if role == "system" {
                 for l in trimmed.lines() {
-                    if let Some(m) = l.strip_prefix("Model:") {
+                    // Older Aider prints `Model: ...`; current releases print `Main model: ...`.
+                    if let Some(m) = l
+                        .strip_prefix("Main model:")
+                        .or_else(|| l.strip_prefix("Model:"))
+                    {
                         let first_tok = m.split_whitespace().next().unwrap_or("").trim();
                         if !first_tok.is_empty() {
                             *model = Some(first_tok.to_string());
@@ -1900,6 +1924,30 @@ fn decode_zed_payload(data: &[u8], data_type: Option<&str>) -> std::io::Result<V
     serde_json::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// Zed tool paths are relative to the workspace and start with the worktree's root name
+/// (`demo-repo/src/lib.rs` inside `/work/demo-repo`). Drop that leading component so
+/// `resolve_relative` joins `src/lib.rs` onto the worktree path instead of doubling it.
+fn strip_zed_worktree_prefix(emit: &mut Emit, project: Option<&str>) {
+    let Some(root_name) = project
+        .map(|p| p.trim_end_matches(['/', '\\']))
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .filter(|n| !n.is_empty())
+    else {
+        return;
+    };
+    for record in &mut emit.file_touches {
+        if let Some(rest) = record
+            .path
+            .strip_prefix(root_name)
+            .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
+            .filter(|r| !r.is_empty())
+        {
+            record.path = rest.to_string();
+            record.path_key = path_key(&record.path);
+        }
+    }
+}
+
 fn ingest_zed_thread_obj(
     emit: &mut Emit,
     raw_id: String,
@@ -1917,7 +1965,11 @@ fn ingest_zed_thread_obj(
     let title = opt_redacted_title(title_raw.as_deref(), text_mode, &mut s_emit);
     let project = extract_str(obj.get("cwd").or_else(|| obj.get("workspace")))
         .or_else(|| {
-            obj.get("worktree_snapshots")
+            // Real threads nest the snapshots under `initial_project_snapshot`; older
+            // exports put them at the top level.
+            obj.get("initial_project_snapshot")
+                .and_then(|s| s.get("worktree_snapshots"))
+                .or_else(|| obj.get("worktree_snapshots"))
                 .and_then(Value::as_array)
                 .and_then(|a| a.first())
                 .and_then(|w| w.get("worktree_path").or(Some(w)))
@@ -2058,6 +2110,7 @@ fn ingest_zed_thread_obj(
         }
     }
 
+    strip_zed_worktree_prefix(&mut s_emit, project.as_deref());
     resolve_relative(&mut s_emit, project.as_deref());
     let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
@@ -2192,4 +2245,139 @@ pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         _ => emit.bad_lines += 1,
     }
     Ok(emit)
+}
+
+#[cfg(test)]
+mod the2090_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn zed_reads_project_from_initial_project_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("thread-1.json");
+        let thread = serde_json::json!({
+            "id": "thread-1",
+            "title": "Edit lib",
+            "created_at": "2026-11-03T09:14:00Z",
+            "initial_project_snapshot": {
+                "worktree_snapshots": [
+                    {"worktree_path": "/work/demo-repo", "git_state": {"current_branch": "main"}}
+                ]
+            },
+            "messages": [
+                {"Agent": {
+                    "content": [
+                        {"Text": "Reading the file."},
+                        {"ToolUse": {"id": "t1", "name": "read_file", "input": {"path": "src/lib.rs"}}},
+                        {"ToolUse": {"id": "t2", "name": "edit_file", "input": {"path": "demo-repo/src/main.rs"}}}
+                    ]
+                }}
+            ]
+        });
+        fs::write(&path, thread.to_string()).unwrap();
+
+        let emit = parse_zed(&path, TextMode::TieredRedacted).unwrap();
+        let session = &emit.sessions[0];
+        assert_eq!(session.project.as_deref(), Some("/work/demo-repo"));
+        assert!(
+            emit.file_touches
+                .iter()
+                .any(|t| t.path == "/work/demo-repo/src/lib.rs"),
+            "relative tool path should resolve against the nested worktree: {:?}",
+            emit.file_touches
+                .iter()
+                .map(|t| &t.path)
+                .collect::<Vec<_>>()
+        );
+        // Zed prefixes tool paths with the worktree root name; it must not be doubled.
+        let paths: Vec<&str> = emit.file_touches.iter().map(|t| t.path.as_str()).collect();
+        assert!(paths.contains(&"/work/demo-repo/src/main.rs"), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("demo-repo/demo-repo")),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn aider_reads_main_model_and_skips_slash_command_titles() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".aider.chat.history.md");
+        let log = "# aider chat started at 2026-11-03 09:14:00\n\n\
+> Aider v0.86.1\n\
+> Main model: anthropic/claude-sonnet-4-5 with diff edit format, infinite output\n\
+> Weak model: anthropic/claude-haiku-4-5\n\n\
+#### /add src/lib.rs\n\n\
+> Added src/lib.rs to the chat\n\n\
+#### Add a checked_div helper\n\n\
+I'll add it.\n";
+        fs::write(&path, log).unwrap();
+
+        let emit = parse_aider(&path, TextMode::TieredRedacted).unwrap();
+        let session = &emit.sessions[0];
+        assert_eq!(
+            session.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(session.title.as_deref(), Some("Add a checked_div helper"));
+    }
+
+    #[test]
+    fn cline_result_only_user_turns_become_tool_steps_with_monotonic_ts() {
+        let dir = TempDir::new().unwrap();
+        let task = dir.path().join("tasks").join("1793697245000");
+        fs::create_dir_all(&task).unwrap();
+        let ui = serde_json::json!([
+            {"ts": 1_793_697_245_000_i64, "type": "say", "say": "task", "text": "Fix lib"},
+            {"ts": 1_793_697_246_000_i64, "type": "say", "say": "api_req_started",
+             "text": "{\"tokensIn\":10,\"tokensOut\":5}"},
+            {"ts": 1_793_697_260_000_i64, "type": "say", "say": "api_req_started",
+             "text": "{\"tokensIn\":12,\"tokensOut\":6}"}
+        ]);
+        fs::write(task.join("ui_messages.json"), ui.to_string()).unwrap();
+        let api = serde_json::json!([
+            {"role": "user", "content": [{"type": "text", "text": "<task>Fix lib</task>"}]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Reading."},
+                {"type": "tool_use", "id": "tu1", "name": "read_file", "input": {"path": "src/lib.rs"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu1",
+                 "content": [{"type": "text", "text": "pub fn div() {}"}]}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu-empty", "content": ""}
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}
+        ]);
+        let api_path = task.join("api_conversation_history.json");
+        fs::write(&api_path, api.to_string()).unwrap();
+
+        let emit = parse_cline(&api_path, TextMode::TieredRedacted).unwrap();
+        let roles: Vec<&str> = emit.steps.iter().map(|s| s.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+        assert!(
+            emit.steps
+                .iter()
+                .all(|s| s.role != "user" || s.text_len > 0),
+            "no empty user steps"
+        );
+        let tool = &emit.steps[2];
+        assert_eq!(tool.kind, "tool_result");
+        assert_eq!(tool.text.as_deref(), Some("pub fn div() {}"));
+        let ts: Vec<_> = emit.steps.iter().map(|s| s.ts.unwrap()).collect();
+        assert!(
+            ts.windows(2).all(|w| w[0] <= w[1]),
+            "step timestamps must not go backwards: {ts:?}"
+        );
+        // The tool step carries the preceding assistant step's time, not the task start.
+        assert_eq!(ts[2], ts[1]);
+        assert!(ts[2] > ts[0]);
+        // seq / prev_step_id chain stays contiguous.
+        for (i, s) in emit.steps.iter().enumerate() {
+            assert_eq!(s.seq, i as i64);
+        }
+        assert_eq!(emit.sessions[0].n_steps, 4);
+    }
 }

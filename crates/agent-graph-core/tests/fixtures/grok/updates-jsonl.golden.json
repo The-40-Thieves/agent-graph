@@ -4,7 +4,7 @@
     "sessions": [
       {
         "session_id": "<session-1>",
-        "thread_id": "<session-2>",
+        "thread_id": "<session-1>",
         "agent": "grok",
         "source_path": "<ROOT>/sessions/%2Fwork%2Fdemo-repo/0b7e4c2a-91d3-4f6e-8a5b-2c1d0e9f8a7b/updates.jsonl",
         "title": "Rename config loader",
@@ -27,7 +27,7 @@
     ],
     "steps": [
       {
-        "step_id": "<step-3>",
+        "step_id": "<step-2>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 0,
@@ -42,11 +42,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-4>",
+        "step_id": "<step-3>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 1,
-        "prev_step_id": "<step-3>",
+        "prev_step_id": "<step-2>",
         "native_id": null,
         "replay": false,
         "role": "assistant",
@@ -57,11 +57,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-5>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 2,
-        "prev_step_id": "<step-4>",
+        "prev_step_id": "<step-3>",
         "native_id": "call_g1",
         "replay": false,
         "role": "tool",
@@ -72,26 +72,26 @@
         "usage": null
       },
       {
-        "step_id": "<step-6>",
+        "step_id": "<step-5>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 3,
-        "prev_step_id": "<step-5>",
+        "prev_step_id": "<step-4>",
         "native_id": "call_g1",
         "replay": false,
         "role": "tool",
         "kind": "tool_call_update",
         "ts": "2026-12-17T11:00:05",
-        "text_len": 0,
-        "text": null,
+        "text_len": 20,
+        "text": "pub fn load_cfg() {}",
         "usage": null
       },
       {
-        "step_id": "<step-7>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 4,
-        "prev_step_id": "<step-6>",
+        "prev_step_id": "<step-5>",
         "native_id": "call_g2",
         "replay": false,
         "role": "tool",
@@ -102,11 +102,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-8>",
+        "step_id": "<step-7>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 5,
-        "prev_step_id": "<step-7>",
+        "prev_step_id": "<step-6>",
         "native_id": "call_g2",
         "replay": false,
         "role": "tool",
@@ -122,11 +122,11 @@
         }
       },
       {
-        "step_id": "<step-9>",
+        "step_id": "<step-8>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 6,
-        "prev_step_id": "<step-8>",
+        "prev_step_id": "<step-7>",
         "native_id": null,
         "replay": false,
         "role": "event",
@@ -137,11 +137,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-10>",
+        "step_id": "<step-9>",
         "session_id": "<session-1>",
         "agent": "grok",
         "seq": 7,
-        "prev_step_id": "<step-9>",
+        "prev_step_id": "<step-8>",
         "native_id": null,
         "replay": false,
         "role": "assistant",
@@ -159,9 +159,9 @@
     ],
     "tool_calls": [
       {
-        "call_id": "<call-11>",
+        "call_id": "<call-10>",
         "native_call_id": "call_g1",
-        "step_id": "<step-5>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "grok",
         "tool_class": "read",
@@ -173,9 +173,9 @@
         "arg_preview": "{\"file_path\": \"/work/demo-repo/src/config.rs\"}"
       },
       {
-        "call_id": "<call-12>",
+        "call_id": "<call-11>",
         "native_call_id": "call_g2",
-        "step_id": "<step-7>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "grok",
         "tool_class": "edit",
@@ -189,8 +189,8 @@
     ],
     "file_touches": [
       {
-        "call_id": "<call-11>",
-        "step_id": "<step-5>",
+        "call_id": "<call-10>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "grok",
         "path": "/work/demo-repo/src/config.rs",
@@ -206,8 +206,8 @@
         "path_original": null
       },
       {
-        "call_id": "<call-12>",
-        "step_id": "<step-7>",
+        "call_id": "<call-11>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "grok",
         "path": "/work/demo-repo/src/config.rs",

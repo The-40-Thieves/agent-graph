@@ -202,6 +202,69 @@ fn read_opencode_sessions_from_table(
     }
 }
 
+/// Token counts from an OpenCode `tokens` object (`input`, `output`, `reasoning`,
+/// `cache.read`, `cache.write`). Reasoning tokens count as output, as Gemini's thinking
+/// tokens do; zero counts are left out, as the session columns' are.
+fn opencode_tokens(val: Option<&Value>) -> Option<TokenUsage> {
+    let t = val.and_then(Value::as_object)?;
+    let num = |v: Option<&Value>| v.and_then(Value::as_i64).filter(|&n| n > 0);
+    let cache = t.get("cache").and_then(Value::as_object);
+    let input = num(t.get("input"));
+    let output = match (num(t.get("output")), num(t.get("reasoning"))) {
+        (None, None) => None,
+        (o, r) => Some(o.unwrap_or(0).saturating_add(r.unwrap_or(0))),
+    };
+    let cache_read = num(cache.and_then(|c| c.get("read")));
+    let cache_write = num(cache.and_then(|c| c.get("write")));
+    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        cost_usd: None,
+        cost_source: None,
+    })
+}
+
+/// A message's own token usage: its `tokens`, else the sum of its `step-finish` parts'.
+fn opencode_msg_usage(m: &OpenCodeMsg, parts: &[OpenCodePart]) -> Option<TokenUsage> {
+    if let Some(u) = opencode_tokens(m.data.get("tokens")) {
+        return Some(u);
+    }
+    let add = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (None, None) => None,
+        (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
+    };
+    parts
+        .iter()
+        .filter(|p| p.part_type == "step-finish")
+        .filter_map(|p| opencode_tokens(p.data.get("tokens")))
+        .reduce(|a, b| TokenUsage {
+            input_tokens: add(a.input_tokens, b.input_tokens),
+            output_tokens: add(a.output_tokens, b.output_tokens),
+            cache_write_tokens: add(a.cache_write_tokens, b.cache_write_tokens),
+            cache_read_tokens: add(a.cache_read_tokens, b.cache_read_tokens),
+            cost_usd: None,
+            cost_source: None,
+        })
+}
+
+/// A message's model as `provider/model`, the form the session's `model` column uses.
+fn opencode_msg_model(data: &Map<String, Value>) -> Option<String> {
+    let model_obj = data.get("model").and_then(Value::as_object);
+    let model_id = value_to_opt_str(data.get("modelID"))
+        .or_else(|| value_to_opt_str(model_obj.and_then(|o| o.get("modelID"))))?;
+    let provider = value_to_opt_str(data.get("providerID"))
+        .or_else(|| value_to_opt_str(model_obj.and_then(|o| o.get("providerID"))));
+    Some(match provider {
+        Some(p) if !model_id.contains('/') => format!("{p}/{model_id}"),
+        _ => model_id,
+    })
+}
+
 pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let db = ReadOnlySqlite::open(path)?;
     let mut sess_map: BTreeMap<String, OpenCodeSess> = BTreeMap::new();
@@ -321,6 +384,33 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
         let mut n_tools: i64 = 0;
         let mut prev_step: Option<String> = None;
         let mut touch_seen = HashSet::new();
+        // Per-message usage replaces the session's totals when every assistant message carries
+        // it: those totals are the same tokens summed, so both would count them twice. When
+        // only some do, the session totals stay on the last step, as before; with no session
+        // totals, the messages that have usage keep it.
+        let msg_usage: Vec<Option<TokenUsage>> = msgs
+            .iter()
+            .map(|m| {
+                let parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+                opencode_msg_usage(m, parts)
+            })
+            .collect();
+        let is_assistant = |m: &OpenCodeMsg| {
+            m.data
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or(&m.msg_type)
+                == "assistant"
+        };
+        let all_assistants_have_usage = msgs.iter().any(is_assistant)
+            && msgs
+                .iter()
+                .zip(&msg_usage)
+                .filter(|(m, _)| is_assistant(m))
+                .all(|(_, u)| u.is_some());
+        let has_msg_usage = all_assistants_have_usage
+            || (s.usage.is_none() && msg_usage.iter().any(Option::is_some));
+        let mut last_model: Option<String> = None;
 
         for (idx, m) in msgs.iter().enumerate() {
             let role = m
@@ -356,7 +446,22 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 false,
                 &mut sub,
             );
-            let usage = if idx + 1 == msgs.len() { s.usage } else { None };
+            let usage = if has_msg_usage {
+                if role == "assistant" {
+                    msg_usage[idx]
+                } else {
+                    None
+                }
+            } else if idx + 1 == msgs.len() {
+                s.usage
+            } else {
+                None
+            };
+            if role == "assistant"
+                && let Some(model) = opencode_msg_model(&m.data)
+            {
+                last_model = Some(model);
+            }
             sub.steps.push(StepRow {
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
@@ -407,9 +512,13 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                         &mut sub,
                     );
                     let call_id = format!("{step_id}:{n_tools}");
+                    let native_call_id = p
+                        .call_id
+                        .clone()
+                        .or_else(|| value_to_opt_str(p.data.get("callID")));
                     sub.tool_calls.push(ToolCallRow {
                         call_id: call_id.clone(),
-                        native_call_id: p.call_id.clone(),
+                        native_call_id,
                         step_id: step_id.clone(),
                         session_id: session_id.clone(),
                         agent: AGENT_OPENCODE.to_string(),
@@ -492,7 +601,7 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             project: project.clone(),
             project_key,
             git_branch: None,
-            model: s.model,
+            model: s.model.or(last_model),
             parent_session_id: parent_sid.clone(),
             is_subagent: parent_sid.is_some(),
             n_steps: seq,
@@ -1305,8 +1414,390 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
     Ok(emit)
 }
 
+/// Class of a Cursor tool: Cursor's own names first, then the common ones.
+fn cursor_tool_class(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "strreplace" | "search_replace" | "multistrreplace" => "edit",
+        "shell" | "run_terminal_cmd" | "run_terminal_command" => "shell",
+        "ls" | "list_dir" => "list",
+        "file_search" | "codebase_search" => "search",
+        _ => classify_tool(Some(name)),
+    }
+}
+
+/// A path folded the way Cursor names a project folder (`/work/demo-repo` and
+/// `work-demo-repo` both fold to `work-demo-repo`): lower case, every run of characters
+/// other than letters and digits one `-`.
+fn cursor_slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// The project folder name of a transcript under `projects/<name>/agent-transcripts/`.
+fn cursor_project_dir(path: &Path) -> Option<String> {
+    let at = path
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "agent-transcripts"))?;
+    at.parent()?
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+}
+
+/// The project a Cursor project folder name stands for. The name folds `/`, `.` and `-`
+/// alike, so it cannot be read back on its own: the project is the leading part of an
+/// absolute path the session names that folds to the same name.
+fn cursor_project_from_dir(dir: &str, emit: &Emit) -> Option<String> {
+    let want = cursor_slug(dir);
+    if want.is_empty() {
+        return None;
+    }
+    for touch in &emit.file_touches {
+        let p = touch.path.as_str();
+        let absolute = p.starts_with('/') || p.as_bytes().get(1) == Some(&b':');
+        if !absolute {
+            continue;
+        }
+        for (i, ch) in p.char_indices().skip(1) {
+            if ch == '/' && cursor_slug(&p[..i]) == want {
+                return Some(p[..i].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Running state of one Cursor transcript.
+struct CursorRun {
+    session_id: String,
+    text_mode: TextMode,
+    seq: i64,
+    n_tools: i64,
+    prev_step: Option<String>,
+    touch_seen: HashSet<(String, String)>,
+    /// Row index of each call by its native id, for a later `tool_result`.
+    call_index: HashMap<String, usize>,
+}
+
+impl CursorRun {
+    fn push_step(
+        &mut self,
+        emit: &mut Emit,
+        role: &str,
+        kind: &str,
+        body: &str,
+        native_id: Option<String>,
+        ts: Option<chrono::NaiveDateTime>,
+    ) -> String {
+        let step_id = format!("{}:{}", self.session_id, self.seq);
+        let (stored, len) = apply_text_policy(
+            (!body.is_empty()).then_some(body),
+            self.text_mode,
+            role,
+            false,
+            emit,
+        );
+        emit.steps.push(StepRow {
+            step_id: step_id.clone(),
+            session_id: self.session_id.clone(),
+            agent: AGENT_CURSOR.to_string(),
+            seq: self.seq,
+            prev_step_id: self.prev_step.clone(),
+            native_id,
+            replay: false,
+            role: role.to_string(),
+            kind: kind.to_string(),
+            ts,
+            text_len: len,
+            text: stored,
+            usage: None,
+        });
+        self.prev_step = Some(step_id.clone());
+        self.seq += 1;
+        step_id
+    }
+
+    /// One tool call: its row, its argument touches, and its native id indexed.
+    fn push_call(
+        &mut self,
+        emit: &mut Emit,
+        step_id: &str,
+        raw_tool: &str,
+        args_val: &Value,
+        native_call_id: Option<String>,
+        ts: Option<chrono::NaiveDateTime>,
+    ) {
+        let tclass = cursor_tool_class(raw_tool);
+        let args_str = py_json_dumps(args_val);
+        let args_slice = take_chars(&args_str, 200_000);
+        let (preview, _) = apply_text_policy(
+            (!args_slice.is_empty()).then_some(args_slice),
+            self.text_mode,
+            "tool",
+            false,
+            emit,
+        );
+        let call_id = format!("{step_id}:{}", self.n_tools);
+        if let Some(ref nc) = native_call_id {
+            self.call_index.insert(nc.clone(), emit.tool_calls.len());
+        }
+        emit.tool_calls.push(ToolCallRow {
+            call_id: call_id.clone(),
+            native_call_id,
+            step_id: step_id.to_string(),
+            session_id: self.session_id.clone(),
+            agent: AGENT_CURSOR.to_string(),
+            tool_class: tclass.to_string(),
+            raw_tool: raw_tool.to_string(),
+            ts,
+            ok: None,
+            nested: false,
+            arg_digest: digest(Some(args_slice), 16),
+            arg_preview: preview,
+        });
+        self.n_tools += 1;
+        add_structured_arg_touches(
+            args_val,
+            crate::paths::class_op(tclass),
+            Some(&call_id),
+            Some(step_id),
+            &self.session_id,
+            AGENT_CURSOR,
+            ts,
+            emit,
+            &mut self.touch_seen,
+        );
+        if tclass == "shell"
+            && let Some(cmd) = args_val.get("command").and_then(Value::as_str)
+        {
+            for (found, op, how) in mine_paths(Some(cmd), "unknown", 40, "shell") {
+                add_touch(
+                    emit,
+                    Some(&found),
+                    &op,
+                    &how,
+                    Some(&call_id),
+                    Some(step_id),
+                    &self.session_id,
+                    AGENT_CURSOR,
+                    ts,
+                    &mut self.touch_seen,
+                );
+            }
+        }
+    }
+
+    /// One JSONL record: a step, its `tool_calls` and `tool_use` blocks as calls, and its
+    /// `tool_result` blocks settling the calls they answer.
+    fn record(
+        &mut self,
+        emit: &mut Emit,
+        rec: &Map<String, Value>,
+        ts: Option<chrono::NaiveDateTime>,
+    ) {
+        let msg = rec.get("message").and_then(Value::as_object).unwrap_or(rec);
+        let role = msg
+            .get("role")
+            .or_else(|| rec.get("role"))
+            .or_else(|| rec.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("event")
+            .to_string();
+        let content = msg.get("content").or_else(|| rec.get("text"));
+        let body = match content {
+            Some(Value::String(s)) => s.clone(),
+            other => blocks_text(other),
+        };
+        let native_id = value_to_opt_str(rec.get("id").or_else(|| rec.get("uuid")));
+        let step_id = self.push_step(emit, &role, &role, &body, native_id, ts);
+
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let func = tc.get("function").unwrap_or(tc);
+                let raw_tool = func.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let args_val = func
+                    .get("arguments")
+                    .or_else(|| tc.get("input"))
+                    .unwrap_or(&Value::Null);
+                // OpenAI-style arguments are a JSON string.
+                let parsed = args_val
+                    .as_str()
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    .filter(Value::is_object);
+                let args_val = parsed.as_ref().unwrap_or(args_val);
+                self.push_call(
+                    emit,
+                    &step_id,
+                    raw_tool,
+                    args_val,
+                    value_to_opt_str(tc.get("id")),
+                    ts,
+                );
+            }
+        }
+        let Some(blocks) = content.and_then(Value::as_array) else {
+            return;
+        };
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    let raw_tool = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let args_val = block.get("input").unwrap_or(&Value::Null);
+                    self.push_call(
+                        emit,
+                        &step_id,
+                        raw_tool,
+                        args_val,
+                        value_to_opt_str(block.get("id")),
+                        ts,
+                    );
+                }
+                Some("tool_result") => {
+                    if let Some(uid) = value_to_opt_str(block.get("tool_use_id"))
+                        && let Some(&target) = self.call_index.get(&uid)
+                    {
+                        let is_err = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        emit.tool_calls[target].ok = Some(!is_err);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A plain-text transcript: `user:` and `assistant:` lines open each turn, and a turn's
+    /// `[Tool call] <name>` lines, with their indented `key: value` arguments, are its calls.
+    /// Returns false, adding nothing, when the text has no such markers.
+    fn text(&mut self, emit: &mut Emit, txt: &str) -> bool {
+        let mut turns: Vec<(&str, Vec<&str>)> = Vec::new();
+        for line in txt.lines() {
+            match line.trim_end() {
+                "user:" => turns.push(("user", Vec::new())),
+                "assistant:" => turns.push(("assistant", Vec::new())),
+                _ => match turns.last_mut() {
+                    Some((_, lines)) => lines.push(line),
+                    None if line.trim().is_empty() => {}
+                    // Text before the first marker is not a transcript this reads.
+                    None => return false,
+                },
+            }
+        }
+        if turns.is_empty() {
+            return false;
+        }
+        for (role, lines) in turns {
+            let body = lines.join("\n");
+            let step_id = self.push_step(emit, role, "transcript_text", body.trim(), None, None);
+            let mut i = 0;
+            while i < lines.len() {
+                let Some(name) = lines[i].strip_prefix("[Tool call] ").map(str::trim) else {
+                    i += 1;
+                    continue;
+                };
+                i += 1;
+                let mut args = Map::new();
+                while i < lines.len() && lines[i].starts_with("  ") {
+                    if let Some((k, v)) = lines[i].trim().split_once(':') {
+                        args.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                    }
+                    i += 1;
+                }
+                if !name.is_empty() {
+                    self.push_call(emit, &step_id, name, &Value::Object(args), None, None);
+                }
+            }
+        }
+        true
+    }
+}
+
 pub fn parse_cursor(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
-    parse_generic_jsonl(AGENT_CURSOR, path, text_mode)
+    let mut emit = Emit::default();
+    let session_id = format!("{AGENT_CURSOR}:{}", strip_transcript_ext(path));
+    let mut thread_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut first_ts = None;
+    let mut last_ts = None;
+    let mut run = CursorRun {
+        session_id: session_id.clone(),
+        text_mode,
+        seq: 0,
+        n_tools: 0,
+        prev_step: None,
+        touch_seen: HashSet::new(),
+        call_index: HashMap::new(),
+    };
+
+    if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+        let txt = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES)?;
+        if !run.text(&mut emit, &txt) {
+            run.push_step(&mut emit, "assistant", "transcript_text", &txt, None, None);
+        }
+    } else {
+        read_jsonl_records(path, &mut emit, |emit, rec| {
+            let ts = parse_ts(rec.get("timestamp").or_else(|| rec.get("ts")));
+            if let Some(t) = ts {
+                first_ts.get_or_insert(t);
+                last_ts = Some(t);
+            }
+            if thread_id.is_none() {
+                thread_id =
+                    value_to_opt_str(rec.get("sessionId").or_else(|| rec.get("session_id")));
+            }
+            if cwd.is_none() {
+                cwd = value_to_opt_str(rec.get("cwd"));
+            }
+            if model.is_none() {
+                model = value_to_opt_str(rec.get("model"));
+            }
+            run.record(emit, rec, ts);
+        })?;
+    }
+    let (n_steps, n_tools) = (run.seq, run.n_tools);
+
+    let project = cwd
+        .as_deref()
+        .and_then(|c| normalize_path(Some(c)))
+        .or_else(|| cursor_project_dir(path).and_then(|dir| cursor_project_from_dir(&dir, &emit)));
+    resolve_relative(&mut emit, project.as_deref());
+    let project_key = project.as_deref().map(path_key);
+    emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: AGENT_CURSOR.to_string(),
+        source_path: path.to_string_lossy().into_owned(),
+        title: None,
+        started_at: first_ts,
+        ended_at: last_ts,
+        project: project.clone(),
+        project_key,
+        git_branch: None,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps,
+        n_tool_calls: n_tools,
+        cli_version: None,
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original: project,
+    });
+    Ok(emit)
 }
 
 /// Token counts from a Gemini-style `usageMetadata`, as the provider reports them: input
@@ -1660,6 +2151,259 @@ pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
 
 pub fn parse_junie(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     parse_generic_jsonl(AGENT_JUNIE, path, text_mode)
+}
+
+#[cfg(test)]
+mod cursor_opencode_tests {
+    use super::*;
+
+    fn cursor_file(name: &str, body: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("projects/work-demo-repo/agent-transcripts");
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join(name);
+        std::fs::write(&path, body).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn cursor_tool_use_blocks_are_calls_with_touches_and_results() {
+        let body = [
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"Rename it"}]}}"#,
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Reading."},{"type":"tool_use","id":"tu1","name":"Read","input":{"path":"/work/demo-repo/src/lib.rs"}},{"type":"tool_use","id":"tu2","name":"StrReplace","input":{"path":"src/lib.rs","old_string":"a","new_string":"b"}}]}}"#,
+            r#"{"role":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"fn a()"},{"type":"tool_result","tool_use_id":"tu2","is_error":true,"content":"no match"}]}}"#,
+        ]
+        .join("\n");
+        let (_dir, path) = cursor_file("s1.jsonl", &body);
+        let emit = parse_cursor(&path, TextMode::Raw).unwrap();
+
+        let calls: Vec<(&str, &str, Option<&str>, Option<bool>)> = emit
+            .tool_calls
+            .iter()
+            .map(|c| {
+                (
+                    c.raw_tool.as_str(),
+                    c.tool_class.as_str(),
+                    c.native_call_id.as_deref(),
+                    c.ok,
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("Read", "read", Some("tu1"), Some(true)),
+                ("StrReplace", "edit", Some("tu2"), Some(false))
+            ]
+        );
+        assert!(emit.tool_calls.iter().all(|c| c.step_id.ends_with(":1")));
+        let touches: Vec<(&str, &str)> = emit
+            .file_touches
+            .iter()
+            .map(|t| (t.path.as_str(), t.op.as_str()))
+            .collect();
+        // The relative path resolves against the project the folder name and the absolute
+        // path agree on.
+        assert_eq!(
+            touches,
+            [
+                ("/work/demo-repo/src/lib.rs", "read"),
+                ("/work/demo-repo/src/lib.rs", "edit")
+            ]
+        );
+        let sess = &emit.sessions[0];
+        assert_eq!(sess.project.as_deref(), Some("/work/demo-repo"));
+        assert_eq!(sess.n_tool_calls, 2);
+    }
+
+    #[test]
+    fn cursor_text_transcript_splits_into_turns_with_calls() {
+        let body = "user:\n<user_query>\nWhat does split_lines return?\n</user_query>\n\n\
+                    assistant:\n[Tool call] read_file\n  target_file: /work/demo-repo/src/lib.rs\n\n\
+                    [Tool result] read_file\n\nassistant:\nIt returns a Vec<&str>.\n";
+        let (_dir, path) = cursor_file("s2.txt", body);
+        let emit = parse_cursor(&path, TextMode::Raw).unwrap();
+
+        let steps: Vec<(&str, Option<&str>)> = emit
+            .steps
+            .iter()
+            .map(|s| (s.role.as_str(), s.text.as_deref()))
+            .collect();
+        assert_eq!(steps[0].0, "user");
+        assert_eq!(
+            steps[0].1,
+            Some("<user_query>\nWhat does split_lines return?\n</user_query>")
+        );
+        assert_eq!(steps[1].0, "assistant");
+        assert_eq!(steps[2], ("assistant", Some("It returns a Vec<&str>.")));
+        assert_eq!(emit.tool_calls.len(), 1);
+        assert_eq!(emit.tool_calls[0].raw_tool, "read_file");
+        assert_eq!(emit.tool_calls[0].step_id, emit.steps[1].step_id);
+        assert_eq!(emit.file_touches[0].path, "/work/demo-repo/src/lib.rs");
+        assert_eq!(emit.file_touches[0].op, "read");
+        assert_eq!(emit.sessions[0].project.as_deref(), Some("/work/demo-repo"));
+        assert_eq!(emit.sessions[0].n_steps, 3);
+
+        // Text without role markers stays one step.
+        let (_dir2, plain) = cursor_file("s3.txt", "just some notes\n");
+        let emit = parse_cursor(&plain, TextMode::Raw).unwrap();
+        assert_eq!(emit.steps.len(), 1);
+        assert_eq!(emit.steps[0].kind, "transcript_text");
+        assert_eq!(emit.sessions[0].project, None);
+    }
+
+    #[test]
+    fn opencode_reads_per_message_tokens_model_and_call_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, title text, model text,
+              tokens_input integer, tokens_output integer, tokens_cache_read integer,
+              tokens_cache_write integer, time_created integer, time_updated integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            CREATE TABLE session_part (message_id text, session_id text, ordinal integer,
+              type text, call_id text, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_a', '/w/r', 't', NULL, 300, 70, 900, 50, 1, 2);
+            INSERT INTO session_message VALUES ('m1', 'ses_a', 'user', 1, 1, '{"role":"user"}');
+            INSERT INTO session_message VALUES ('m2', 'ses_a', 'assistant', 2, 2,
+              '{"role":"assistant","modelID":"claude-x","providerID":"anthropic","tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":400,"write":50}}}');
+            INSERT INTO session_message VALUES ('m3', 'ses_a', 'assistant', 3, 3,
+              '{"role":"assistant","modelID":"claude-x","providerID":"anthropic","tokens":{"input":200,"output":45,"reasoning":0,"cache":{"read":500,"write":0}}}');
+            INSERT INTO session_part VALUES ('m2', 'ses_a', 0, 'tool', NULL, 2,
+              '{"type":"tool","callID":"toolu_1","tool":"read","state":{"status":"completed","input":{"filePath":"/w/r/a.rs"}}}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        type Counts = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+        let usage: Vec<Option<Counts>> = emit
+            .steps
+            .iter()
+            .map(|s| {
+                s.usage.map(|u| {
+                    (
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.cache_read_tokens,
+                        u.cache_write_tokens,
+                    )
+                })
+            })
+            .collect();
+        // Each assistant step carries its own message's tokens, reasoning in output; the
+        // session totals land nowhere else, so nothing is counted twice.
+        assert_eq!(
+            usage,
+            [
+                None,
+                Some((Some(100), Some(25), Some(400), Some(50))),
+                Some((Some(200), Some(45), Some(500), None))
+            ]
+        );
+        assert_eq!(
+            emit.tool_calls[0].native_call_id.as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            emit.sessions[0].model.as_deref(),
+            Some("anthropic/claude-x")
+        );
+    }
+
+    #[test]
+    fn opencode_without_message_tokens_keeps_session_usage_on_last_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              tokens_input integer, tokens_output integer, time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_b', '/w/r', 'p/m', 10, 3, 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_b', 'user', 1, 1, '{"role":"user"}');
+            INSERT INTO session_message VALUES ('m2', 'ses_b', 'assistant', 2, 2, '{"role":"assistant"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        assert_eq!(emit.steps[0].usage, None);
+        let last = emit.steps[1].usage.unwrap();
+        assert_eq!((last.input_tokens, last.output_tokens), (Some(10), Some(3)));
+        assert_eq!(emit.sessions[0].model.as_deref(), Some("p/m"));
+    }
+
+    #[test]
+    fn opencode_partial_message_tokens_keep_session_usage_on_last_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              tokens_input integer, tokens_output integer, time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_c', '/w/r', 'p/m', 30, 9, 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_c', 'assistant', 1, 1,
+              '{"role":"assistant","tokens":{"input":10,"output":3}}');
+            INSERT INTO session_message VALUES ('m2', 'ses_c', 'assistant', 2, 2, '{"role":"assistant"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        assert_eq!(emit.steps[0].usage, None);
+        let last = emit.steps[1].usage.unwrap();
+        assert_eq!((last.input_tokens, last.output_tokens), (Some(30), Some(9)));
+    }
+
+    #[test]
+    fn opencode_partial_message_tokens_without_session_totals_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_d', '/w/r', 'p/m', 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_d', 'assistant', 1, 1,
+              '{"role":"assistant","tokens":{"input":10,"output":3}}');
+            INSERT INTO session_message VALUES ('m2', 'ses_d', 'assistant', 2, 2, '{"role":"assistant"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        let first = emit.steps[0].usage.unwrap();
+        assert_eq!(
+            (first.input_tokens, first.output_tokens),
+            (Some(10), Some(3))
+        );
+        assert_eq!(emit.steps[1].usage, None);
+    }
+
+    #[test]
+    fn opencode_huge_token_counts_do_not_overflow() {
+        let t = serde_json::json!({"output": i64::MAX, "reasoning": 1});
+        assert_eq!(
+            opencode_tokens(Some(&t)).unwrap().output_tokens,
+            Some(i64::MAX)
+        );
+    }
 }
 
 #[cfg(test)]
