@@ -62,6 +62,45 @@ struct HermesMsg {
     reasoning: Option<String>,
 }
 
+/// Read a Hermes timestamp cell, rounded to whole microseconds.
+/// REAL epoch seconds carry float noise (`...05.4` reads back as `...05.400000095`);
+/// rounding to microseconds matches `parse_ts`, which every JSON-based adapter uses.
+fn hermes_ts(val: &SqlValue) -> Option<chrono::NaiveDateTime> {
+    use chrono::SubsecRound;
+    sql_value_ts(val).map(|t| t.round_subsecs(6))
+}
+
+/// Resolve each session's thread: a child session joins its parent's thread, a root session
+/// uses its own `thread_id` / `session_key`, else its id. Returned ids carry the `hermes:` prefix.
+fn resolve_hermes_threads(sessions: &[HermesSess]) -> HashMap<String, String> {
+    let by_id: HashMap<&str, &HermesSess> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut out = HashMap::new();
+    for hs in sessions {
+        let mut cur_id = hs.id.as_str();
+        let mut cur = Some(hs);
+        let mut seen: HashSet<&str> = HashSet::new();
+        // Walk up parent links to the root; a parent missing from this db is still the thread root.
+        while let Some(c) = cur {
+            if !seen.insert(c.id.as_str()) {
+                break;
+            }
+            match c.parent_session_id.as_deref() {
+                Some(p) if !p.is_empty() && !seen.contains(p) => {
+                    cur_id = p;
+                    cur = by_id.get(p).copied();
+                }
+                _ => break,
+            }
+        }
+        let root_thread = by_id
+            .get(cur_id)
+            .and_then(|r| r.thread_id.clone())
+            .unwrap_or_else(|| cur_id.to_string());
+        out.insert(hs.id.clone(), format!("hermes:{root_thread}"));
+    }
+    out
+}
+
 /// Parse a Hermes `state.db` SQLite store into an `Emit`.
 pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let db = ReadOnlySqlite::open(path)?;
@@ -186,9 +225,9 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let git_branch = sql_value_str(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
             let parent_session_id =
                 sql_value_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
-            let started_at = sql_value_ts(&r.get::<_, SqlValue>(10).unwrap_or(SqlValue::Null));
-            let ended_at = sql_value_ts(&r.get::<_, SqlValue>(11).unwrap_or(SqlValue::Null))
-                .or_else(|| sql_value_ts(&r.get::<_, SqlValue>(12).unwrap_or(SqlValue::Null)));
+            let started_at = hermes_ts(&r.get::<_, SqlValue>(10).unwrap_or(SqlValue::Null));
+            let ended_at = hermes_ts(&r.get::<_, SqlValue>(11).unwrap_or(SqlValue::Null))
+                .or_else(|| hermes_ts(&r.get::<_, SqlValue>(12).unwrap_or(SqlValue::Null)));
             let input_tokens = r.get::<_, Option<i64>>(13).unwrap_or(None);
             let output_tokens = r.get::<_, Option<i64>>(14).unwrap_or(None);
             let cache_read_tokens = r.get::<_, Option<i64>>(15).unwrap_or(None);
@@ -284,7 +323,7 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let tool_call_id = sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
             let tool_calls_json = sql_value_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
             let tool_name = sql_value_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
-            let ts = sql_value_ts(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
+            let ts = hermes_ts(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
             let token_count = r.get::<_, Option<i64>>(8).unwrap_or(None);
             let reasoning = sql_value_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
             msgs_by_sess.entry(sid).or_default().push(HermesMsg {
@@ -301,6 +340,7 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         }
     }
 
+    let threads = resolve_hermes_threads(&sessions);
     let mut out = Emit::default();
     for hs in sessions {
         let session_id = format!("hermes:{}", hs.id);
@@ -498,7 +538,7 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
 
         sub.sessions.push(SessionRow {
             session_id,
-            thread_id: hs.thread_id.or(Some(hs.id)),
+            thread_id: threads.get(&hs.id).cloned(),
             agent: AGENT_HERMES.to_string(),
             source_path: path.to_string_lossy().into_owned(),
             title: hs.title,
@@ -522,4 +562,66 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Timelike;
+
+    fn build_db(dir: &Path) -> PathBuf {
+        let db = dir.join("state.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, parent_session_id TEXT,
+                 started_at REAL, ended_at REAL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+                 role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('root', '/w', NULL, 1797501600.0, 1797501660.5);
+             INSERT INTO sessions VALUES ('child', '/w', 'root', 1797501630.0, 1797501640.0);
+             INSERT INTO sessions VALUES ('grandchild', '/w', 'child', 1797501632.0, 1797501633.0);
+             INSERT INTO sessions VALUES ('orphan', '/w', 'gone', 1797501650.0, 1797501651.0);
+             INSERT INTO messages (session_id, role, content, timestamp)
+                 VALUES ('root', 'tool', 'x', 1797501605.4);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn real_epoch_timestamps_are_rounded_to_microseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let emit = parse_hermes(&build_db(dir.path()), TextMode::Raw).unwrap();
+        let step = emit
+            .steps
+            .iter()
+            .find(|s| s.session_id == "hermes:root")
+            .unwrap();
+        let ts = step.ts.unwrap();
+        assert_eq!(ts.and_utc().timestamp(), 1_797_501_605);
+        assert_eq!(ts.nanosecond(), 400_000_000);
+        let root = emit
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "hermes:root")
+            .unwrap();
+        assert_eq!(root.ended_at.unwrap().nanosecond(), 500_000_000);
+    }
+
+    #[test]
+    fn thread_ids_are_prefixed_and_children_join_the_parent_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let emit = parse_hermes(&build_db(dir.path()), TextMode::Raw).unwrap();
+        let thread = |sid: &str| {
+            emit.sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .and_then(|s| s.thread_id.clone())
+        };
+        assert_eq!(thread("hermes:root").as_deref(), Some("hermes:root"));
+        assert_eq!(thread("hermes:child").as_deref(), Some("hermes:root"));
+        assert_eq!(thread("hermes:grandchild").as_deref(), Some("hermes:root"));
+        // A parent absent from this db is still the identifiable thread root.
+        assert_eq!(thread("hermes:orphan").as_deref(), Some("hermes:gone"));
+    }
 }

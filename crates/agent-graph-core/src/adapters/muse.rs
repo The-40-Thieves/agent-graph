@@ -94,6 +94,120 @@ fn extract_muse_usage(val: Option<&Value>) -> Option<TokenUsage> {
     }
 }
 
+/// Session-level facts read from a Muse transcript without building steps:
+/// enough to follow a subagent up to its parent session.
+#[derive(Default)]
+struct MuseLink {
+    stream_id: Option<String>,
+    workspace: Option<String>,
+    parent_raw: Option<String>,
+}
+
+fn non_empty(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn read_muse_link(path: &Path) -> Option<MuseLink> {
+    let mut link = MuseLink::default();
+    let mut scratch = Emit::default();
+    read_jsonl_records(path, &mut scratch, |_, rec| {
+        if link.stream_id.is_none() {
+            link.stream_id =
+                non_empty(rec.get("stream").and_then(|s| s.get("id"))).map(ToString::to_string);
+        }
+        let Some(pay) = rec.get("payload").and_then(Value::as_object) else {
+            return;
+        };
+        let pt = rec
+            .get("payload_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let candidate = match pt {
+            "runtime.session.metadata" => {
+                if let Some(ws) =
+                    value_to_opt_str(pay.get("record").and_then(|r| r.get("workspace_root")))
+                {
+                    link.workspace = Some(ws);
+                }
+                None
+            }
+            "runtime.user_intent.accepted" => non_empty(pay.get("source_session_id")),
+            "runtime.session" => non_empty(
+                pay.get("record")
+                    .and_then(|r| r.get("root_session_id"))
+                    .or_else(|| pay.get("event").and_then(|e| e.get("parent_session_id"))),
+            ),
+            _ => None,
+        };
+        if let Some(c) = candidate
+            && link.stream_id.as_deref() != Some(c)
+        {
+            link.parent_raw = Some(c.to_string());
+        }
+    })
+    .ok()?;
+    Some(link)
+}
+
+/// Locate the transcript of parent session `parent_raw` for the transcript at `path`:
+/// the nearest enclosing `<parent_raw>/session.jsonl`, else the session that owns an
+/// enclosing `subagents/` directory.
+fn find_muse_parent_file(path: &Path, parent_raw: &str) -> Option<PathBuf> {
+    let own_dir = path.parent()?;
+    let is_root_file = strip_transcript_ext(path) == "session";
+    let mut subagents_owner = None;
+    for anc in own_dir.ancestors() {
+        if is_root_file && anc == own_dir {
+            continue;
+        }
+        let name = anc.file_name().map(|n| n.to_string_lossy());
+        if name.as_deref() == Some(parent_raw) {
+            let cand = anc.join("session.jsonl");
+            if cand.is_file() && cand != path {
+                return Some(cand);
+            }
+        }
+        if subagents_owner.is_none() && name.as_deref() == Some("subagents") {
+            subagents_owner = anc
+                .parent()
+                .map(|p| p.join("session.jsonl"))
+                .filter(|c| c.is_file() && c != path);
+        }
+    }
+    subagents_owner
+}
+
+/// Follow parent links from a subagent transcript: returns the first workspace found up the
+/// chain and the raw id of the topmost identifiable ancestor (the thread root).
+fn resolve_muse_ancestry(path: &Path, parent_raw: &str) -> (Option<String>, String) {
+    let mut workspace = None;
+    let mut root = parent_raw.to_string();
+    let mut cur_path = path.to_path_buf();
+    let mut cur_parent = Some(parent_raw.to_string());
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    while let Some(p) = cur_parent.take() {
+        root.clone_from(&p);
+        let Some(file) = find_muse_parent_file(&cur_path, &p) else {
+            break;
+        };
+        if !seen.insert(file.clone()) || seen.len() > 8 {
+            break;
+        }
+        let Some(link) = read_muse_link(&file) else {
+            break;
+        };
+        if let Some(sid) = link.stream_id {
+            root = sid;
+        }
+        if workspace.is_none() {
+            workspace = link.workspace;
+        }
+        cur_parent = link.parent_raw;
+        cur_path = file;
+    }
+    (workspace, root)
+}
+
 /// Parse a Muse Code JSONL transcript into an `Emit`.
 pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut emit = Emit::default();
@@ -528,6 +642,36 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         }
     })?;
 
+    // A transcript under `<parent>/subagents/` names its parent by location even without a link record.
+    if parent_session_id.is_none()
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "subagents")
+        && let Some(owner) = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    {
+        parent_session_id = Some(format!("muse:{owner}"));
+    }
+    let mut thread_id = thread_id
+        .map(|t| format!("muse:{t}"))
+        .or_else(|| Some(session_id.clone()));
+    if let Some(parent_raw) = parent_session_id
+        .as_deref()
+        .and_then(|p| p.strip_prefix("muse:"))
+    {
+        // A subagent shares its parent's thread and, lacking workspace metadata, its project.
+        let (inherited_ws, root) = resolve_muse_ancestry(path, parent_raw);
+        thread_id = Some(format!("muse:{root}"));
+        if cwd.is_none() {
+            cwd = inherited_ws;
+        }
+    }
+
     let project = cwd.as_deref().and_then(|c| normalize_path(Some(c)));
     resolve_relative(&mut emit, project.as_deref());
     let project_key = project.as_deref().map(path_key);
@@ -559,4 +703,82 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         workspace_original: project,
     });
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, lines: &[&str]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    fn fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        let root = dir.join("sessions/2026/12/17/ms-root");
+        let parent = root.join("session.jsonl");
+        write(
+            &parent,
+            &[
+                r#"{"recorded_at":1797508800000000,"stream":{"id":"ms-root"},"sequence":1,"payload_type":"runtime.session.metadata","payload":{"record":{"workspace_root":"/work/demo"}}}"#,
+            ],
+        );
+        let child = root.join("subagents/sub-1.jsonl");
+        write(
+            &child,
+            &[
+                r#"{"recorded_at":1797508801200000,"stream":{"id":"sub-1"},"sequence":1,"payload_type":"runtime.user_intent.accepted","payload":{"source_session_id":"ms-root","model_messages":[{"role":"user","content":[{"type":"text","text":"Summarise src/lexer.rs"}]}]}}"#,
+            ],
+        );
+        (parent, child)
+    }
+
+    #[test]
+    fn subagent_inherits_parent_project_and_resolves_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, child) = fixture(dir.path());
+        let emit = parse_muse(&child, TextMode::Raw).unwrap();
+        let s = &emit.sessions[0];
+        assert_eq!(s.parent_session_id.as_deref(), Some("muse:ms-root"));
+        assert_eq!(s.project.as_deref(), Some("/work/demo"));
+        assert!(
+            emit.file_touches
+                .iter()
+                .any(|t| t.path == "/work/demo/src/lexer.rs"),
+            "touches: {:?}",
+            emit.file_touches
+                .iter()
+                .map(|t| &t.path)
+                .collect::<Vec<_>>()
+        );
+        assert!(emit.file_touches.iter().all(|t| t.path.starts_with('/')));
+    }
+
+    #[test]
+    fn thread_ids_are_prefixed_and_subagent_joins_parent_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent, child) = fixture(dir.path());
+        let p = parse_muse(&parent, TextMode::Raw).unwrap();
+        assert_eq!(p.sessions[0].session_id, "muse:ms-root");
+        assert_eq!(p.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
+        let c = parse_muse(&child, TextMode::Raw).unwrap();
+        assert_eq!(c.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
+    }
+
+    #[test]
+    fn subagent_without_link_record_takes_parent_from_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, child) = fixture(dir.path());
+        write(
+            &child,
+            &[
+                r#"{"recorded_at":1797508801500000,"stream":{"id":"sub-1"},"sequence":2,"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"assistant_message_committed","text":"done"}}}"#,
+            ],
+        );
+        let c = parse_muse(&child, TextMode::Raw).unwrap();
+        let s = &c.sessions[0];
+        assert_eq!(s.parent_session_id.as_deref(), Some("muse:ms-root"));
+        assert_eq!(s.thread_id.as_deref(), Some("muse:ms-root"));
+        assert_eq!(s.project.as_deref(), Some("/work/demo"));
+    }
 }
