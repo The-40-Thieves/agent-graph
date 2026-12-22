@@ -10,6 +10,7 @@ All notable changes to agent-graph are recorded here. The format follows [Keep a
   - global `-v` (debug), `-vv` (trace) and `-q` (errors only), which `RUST_LOG` overrides;
   - the MCP server now logs its start and every tool call that returns an error.
 - A warning when an agent's lines start failing to parse, a sign that its transcript format changed. `extract-report.json` now records failed and skipped lines per agent.
+- Signed releases: `SHA256SUMS.txt` is signed with Sigstore (keyless), every archive gets a GitHub build provenance attestation, and release notes come from this changelog.
 - Golden fixtures for every adapter, and an end-to-end test of the MCP server over stdio.
 - CI now checks formatting, licenses and advisories (`cargo-deny`) and the 1.89 MSRV, and measures coverage. Dependabot is enabled.
 - Docs:

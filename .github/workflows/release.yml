@@ -152,7 +152,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Keyless signing (cosign) and build provenance attestations use the job's OIDC token.
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - name: Download release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -190,6 +198,61 @@ jobs:
             LC_ALL=C sha256sum agent-graph-*.tar.gz agent-graph-*.zip | sort -k2 > SHA256SUMS.txt
           )
           cat dist/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/agent-graph-*.tar.gz
+            dist/agent-graph-*.zip
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign SHA256SUMS.txt (keyless)
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.txt.sigstore.json dist/SHA256SUMS.txt
+          cosign verify-blob dist/SHA256SUMS.txt \
+            --bundle dist/SHA256SUMS.txt.sigstore.json \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+      - name: Release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The section under "## [VERSION]", up to the next "## [" heading.
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > dist/release-notes.md
+          {
+            echo
+            echo "### Verify this release"
+            echo
+            echo 'Check an archive against the signed checksums:'
+            echo
+            echo '```sh'
+            echo 'cosign verify-blob SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json \'
+            echo "  --certificate-identity https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v${VERSION} \\"
+            echo '  --certificate-oidc-issuer https://token.actions.githubusercontent.com'
+            echo 'sha256sum --check --ignore-missing SHA256SUMS.txt'
+            echo '```'
+            echo
+            echo "Or check an archive's build provenance with \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`."
+          } >> dist/release-notes.md
+          if ! grep -q '[^[:space:]]' <(sed '/### Verify this release/,$d' dist/release-notes.md); then
+            echo "::warning::CHANGELOG.md has no section for $VERSION; the release will use generated notes"
+            rm dist/release-notes.md
+          fi
+          cat dist/release-notes.md 2>/dev/null || true
 
       - name: Generate Homebrew formula
         shell: bash
@@ -335,15 +398,21 @@ jobs:
             dist/agent-graph-*.tar.gz
             dist/agent-graph-*.zip
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sigstore.json
             dist/agent-graph.rb
             dist/agent-graph.json
           )
+          if [ -f dist/release-notes.md ]; then
+            NOTES=(--notes-file dist/release-notes.md)
+          else
+            NOTES=(--generate-notes)
+          fi
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
           else
             gh release create "$TAG" \
               --repo "$REPO" \
               --title "agent-graph $TAG" \
-              --generate-notes \
+              "${NOTES[@]}" \
               "${ASSETS[@]}"
           fi
