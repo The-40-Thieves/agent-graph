@@ -52,7 +52,7 @@ agent-graph refresh
 The refresh processes only what changed since the last run.
 
 <Note>
-`refresh`, and so the hooks, store redacted message text, which is the default. If you built the graph with `--text none`, the first refresh rebuilds it with redacted text. To keep it metadata-only, run `agent-graph extract --text none --incremental` on your own schedule instead of installing the hooks.
+`refresh`, and so the hooks, keep the text and redaction modes the graph was built with. A graph built with `--text none` stays metadata-only. To change a mode, run `agent-graph extract` once with the new `--text` or `--redaction` flag; later refreshes keep the new mode.
 </Note>
 
 Add `-v` to any command for more detail, or `-q` for errors only. See the [CLI reference](/cli-reference) for every command.
