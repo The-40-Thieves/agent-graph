@@ -4,9 +4,7 @@
 use crate::adapters::ALL_AGENTS;
 use crate::discovery::{HostEnv, discover_all_vendors};
 use crate::git_anchor::run_git;
-use crate::git_hooks::{
-    NoteSignatureStatus, VerifyPrOptions, blame_file, verify_pr_range,
-};
+use crate::git_hooks::{NoteSignatureStatus, VerifyPrOptions, blame_file, verify_pr_range};
 use crate::host::{
     AnalyticsFilter, CallerIdentity, FileHistoryQuery, HostContext, PackRequest, RegisteredRoot,
     SessionFilter, SessionSummaryRecord, StepRecord, path_within_root,
@@ -18,9 +16,7 @@ use crate::inventory::{
 };
 use crate::manifest::load_manifest;
 use crate::paths::{normalize_path, path_key};
-use crate::search::{
-    RelatedSessionsQuery, SearchHit, SearchQuery, compute_aggregations,
-};
+use crate::search::{RelatedSessionsQuery, SearchHit, SearchQuery, compute_aggregations};
 use crate::session_ops::{TransferMode, TransferOptions, build_session_handoff};
 use crate::store::current_fingerprint;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
@@ -455,7 +451,11 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
         // First trim any remaining top-level array (including non-collection arrays like error_kinds).
         let longest_arr = map
             .iter()
-            .filter_map(|(k, v)| v.as_array().filter(|a| !a.is_empty()).map(|a| (k.clone(), a.len())))
+            .filter_map(|(k, v)| {
+                v.as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| (k.clone(), a.len()))
+            })
             .max_by_key(|(_, len)| *len);
         if let Some((k, len)) = longest_arr {
             if let Some(Value::Array(arr)) = map.get_mut(&k) {
@@ -463,24 +463,24 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
                 arr.truncate(target_len);
                 truncated_fields.insert(k);
             }
-        } else if let Some(drop_sess_key) = map
-            .get("session")
-            .and_then(Value::as_object)
-            .and_then(|sess_map| {
-                sess_map
-                    .iter()
-                    .filter(|(k, _)| {
-                        !matches!(k.as_str(), "session_id" | "agent" | "trust_tier")
-                    })
-                    .max_by_key(|(_, v)| {
-                        if v.is_null() {
-                            usize::MAX
-                        } else {
-                            serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)
-                        }
-                    })
-                    .map(|(k, _)| k.clone())
-            })
+        } else if let Some(drop_sess_key) =
+            map.get("session")
+                .and_then(Value::as_object)
+                .and_then(|sess_map| {
+                    sess_map
+                        .iter()
+                        .filter(|(k, _)| {
+                            !matches!(k.as_str(), "session_id" | "agent" | "trust_tier")
+                        })
+                        .max_by_key(|(_, v)| {
+                            if v.is_null() {
+                                usize::MAX
+                            } else {
+                                serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)
+                            }
+                        })
+                        .map(|(k, _)| k.clone())
+                })
         {
             if let Some(Value::Object(sess_map)) = map.get_mut("session") {
                 sess_map.remove(&drop_sess_key);
@@ -490,9 +490,7 @@ pub fn apply_budget(data: &mut Value, max_tokens: usize) -> (usize, Vec<String>)
             // Next drop the largest top-level field (preserving `window`, `steps`, & `session` until last).
             let candidate_key = map
                 .iter()
-                .filter(|(k, _)| {
-                    !matches!(k.as_str(), "window" | "session" | "steps")
-                })
+                .filter(|(k, _)| !matches!(k.as_str(), "window" | "session" | "steps"))
                 .max_by_key(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
                 .or_else(|| {
                     map.iter()
@@ -880,12 +878,7 @@ impl McpService {
             return (None, None);
         };
         let freshness = load_manifest(&out_dir.join("manifest.json")).map(|m| m.built_at);
-        let schema_fp = self
-            .ctx
-            .store
-            .is_schema_v1()
-            .ok()
-            .map(current_fingerprint);
+        let schema_fp = self.ctx.store.is_schema_v1().ok().map(current_fingerprint);
         (freshness, schema_fp)
     }
 
@@ -1001,7 +994,10 @@ impl McpService {
             if err_text.contains("denied access") {
                 return Err(StructuredError::new(
                     "forbidden",
-                    format!("caller '{}' is not authorized for root '{rid}'", caller.subject),
+                    format!(
+                        "caller '{}' is not authorized for root '{rid}'",
+                        caller.subject
+                    ),
                     Some("Request one of the caller's authorized roots from graph_status."),
                     false,
                 ));
@@ -1017,8 +1013,13 @@ impl McpService {
         if allowed.is_empty() {
             return Err(StructuredError::new(
                 "forbidden",
-                format!("caller '{}' has no authorized registered roots", caller.subject),
-                Some("Register a project root in roots.json for this caller or pass an authorized root_id."),
+                format!(
+                    "caller '{}' has no authorized registered roots",
+                    caller.subject
+                ),
+                Some(
+                    "Register a project root in roots.json for this caller or pass an authorized root_id.",
+                ),
                 false,
             ));
         }
@@ -1192,7 +1193,9 @@ impl McpService {
         !s.chars().any(|c| c.is_whitespace() || c.is_control())
     }
 
-    fn root_contains_git_toplevel(root: &RegisteredRoot) -> Result<Option<PathBuf>, StructuredError> {
+    fn root_contains_git_toplevel(
+        root: &RegisteredRoot,
+    ) -> Result<Option<PathBuf>, StructuredError> {
         let top_raw = match run_git(Path::new(&root.path), &["rev-parse", "--show-toplevel"]) {
             Ok(Some(s)) if !s.trim().is_empty() => s,
             Ok(_) | Err(_) => return Ok(None),
@@ -1210,7 +1213,9 @@ impl McpService {
                     "registered root '{}' is a subdirectory of an enclosing git repository; git-wide inspection is not authorized",
                     root.id
                 ),
-                Some("Register the git repository root directory to authorize repository-wide git operations."),
+                Some(
+                    "Register the git repository root directory to authorize repository-wide git operations.",
+                ),
                 false,
             ))
         }
@@ -1242,7 +1247,9 @@ impl McpService {
     pub fn describe_surface(&self, req: &DescribeSurfaceRequest) -> ToolResponse {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
-            Err(e) => return self.finish_err("describe_surface", "anonymous", None, e, &req.budget),
+            Err(e) => {
+                return self.finish_err("describe_surface", "anonymous", None, e, &req.budget);
+            }
         };
         let data = json!({
             "surface": "agent-graph-mcp",
@@ -1550,7 +1557,10 @@ impl McpService {
         }
 
         let paged_sessions: Vec<_> = accepted.into_iter().skip(offset).take(limit).collect();
-        let page_sids: Vec<String> = paged_sessions.iter().map(|s| s.session_id.clone()).collect();
+        let page_sids: Vec<String> = paged_sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
         let commit_badges = self
             .out_dir
             .as_deref()
@@ -1575,7 +1585,10 @@ impl McpService {
                     badge.map(|b| b.status.as_str()),
                     now,
                 );
-                let title = s.title.as_deref().map(|t| self.redact_str(t, &mut redaction_hits));
+                let title = s
+                    .title
+                    .as_deref()
+                    .map(|t| self.redact_str(t, &mut redaction_hits));
                 let project = s
                     .project
                     .as_deref()
@@ -1644,7 +1657,10 @@ impl McpService {
         while out.len() < max_steps {
             let remaining = max_steps - out.len();
             let fetch = remaining.min(500);
-            let chunk = self.ctx.store.get_session_steps(session_id, cursor, fetch)?;
+            let chunk = self
+                .ctx
+                .store
+                .get_session_steps(session_id, cursor, fetch)?;
             if chunk.is_empty() {
                 break;
             }
@@ -1672,11 +1688,16 @@ impl McpService {
         };
         if let Some(tail_n) = req.tail {
             let take_n = tail_n.clamp(1, 100);
-            if let Ok(steps) = self.ctx.store.get_session_steps_before(session_id, max_seq, take_n) {
+            if let Ok(steps) = self
+                .ctx
+                .store
+                .get_session_steps_before(session_id, max_seq, take_n)
+            {
                 return Ok(steps);
             }
             let fast_start = (max_seq - (take_n as i64 * 16)).max(min_seq);
-            let mut steps = self.collect_steps_bounded(session_id, fast_start, MAX_FALLBACK_SCAN)?;
+            let mut steps =
+                self.collect_steps_bounded(session_id, fast_start, MAX_FALLBACK_SCAN)?;
             if steps.len() < take_n && fast_start > min_seq {
                 steps = self.collect_steps_bounded(session_id, min_seq, MAX_FALLBACK_SCAN)?;
             }
@@ -1685,7 +1706,11 @@ impl McpService {
         }
 
         if let Some(target_seq) = req.around_step {
-            let combined = match self.ctx.store.get_session_steps_before(session_id, target_seq, limit) {
+            let combined = match self
+                .ctx
+                .store
+                .get_session_steps_before(session_id, target_seq, limit)
+            {
                 Ok(mut before) => {
                     let after = self.ctx.store.get_session_steps(
                         session_id,
@@ -1721,20 +1746,33 @@ impl McpService {
         const TOOL: &str = "card_sessions";
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
-            Err(e) => return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget),
+            Err(e) => {
+                return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget);
+            }
         };
         if let Some(e) = Self::card_args_error(req.board.as_deref(), &req.card) {
             return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
         }
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
-            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+            Err(e) => {
+                return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
         };
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
-        let visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit) {
-            Ok(v) => v,
-            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
-        };
+        let visible =
+            match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit) {
+                Ok(v) => v,
+                Err(e) => {
+                    return self.finish_err(
+                        TOOL,
+                        &caller.subject,
+                        req.root_id.clone(),
+                        e,
+                        &req.budget,
+                    );
+                }
+            };
         let mut redaction_hits = 0usize;
         let mut out = Vec::new();
         for (link, sess, root_id) in visible {
@@ -1760,7 +1798,14 @@ impl McpService {
             "board": req.board,
             "sessions": out,
         });
-        self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget)
+        self.finish_ok(
+            TOOL,
+            &caller,
+            req.root_id.clone(),
+            redaction_hits,
+            data,
+            &req.budget,
+        )
     }
 
     /// The repository files the sessions linked to a card touched, as keys
@@ -1771,22 +1816,35 @@ impl McpService {
         const TOOL: &str = "card_touches";
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
-            Err(e) => return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget),
+            Err(e) => {
+                return self.finish_err(TOOL, "anonymous", req.root_id.clone(), e, &req.budget);
+            }
         };
         if let Some(e) = Self::card_args_error(req.board.as_deref(), &req.card) {
             return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
         }
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
-            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
+            Err(e) => {
+                return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget);
+            }
         };
         let limit = req.limit.unwrap_or(100).clamp(1, 100);
         // One more than the limit, to tell a cut list from a full one: files
         // only older sessions touched would otherwise go missing unflagged.
-        let mut visible = match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit + 1) {
-            Ok(v) => v,
-            Err(e) => return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), e, &req.budget),
-        };
+        let mut visible =
+            match self.visible_card_sessions(&roots, req.board.as_deref(), &req.card, limit + 1) {
+                Ok(v) => v,
+                Err(e) => {
+                    return self.finish_err(
+                        TOOL,
+                        &caller.subject,
+                        req.root_id.clone(),
+                        e,
+                        &req.budget,
+                    );
+                }
+            };
         // A cut list is flagged in meta.truncated, as the token budget flags
         // its own cuts, so a caller checking overlap knows it saw only part.
         let mut extra = BTreeSet::new();
@@ -1806,7 +1864,13 @@ impl McpService {
                 Ok(t) => t,
                 Err(e) => {
                     let se = self.map_store_error(e);
-                    return self.finish_err(TOOL, &caller.subject, req.root_id.clone(), se, &req.budget);
+                    return self.finish_err(
+                        TOOL,
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
                 }
             };
             for t in touches {
@@ -1853,8 +1917,14 @@ impl McpService {
             .into_iter()
             .map(|t| {
                 let before = redaction_hits;
-                let root = t.repo_root.as_deref().map(|r| self.redact_str(r, &mut redaction_hits));
-                let path = t.repo_path.as_deref().map(|p| self.redact_str(p, &mut redaction_hits));
+                let root = t
+                    .repo_root
+                    .as_deref()
+                    .map(|r| self.redact_str(r, &mut redaction_hits));
+                let path = t
+                    .repo_path
+                    .as_deref()
+                    .map(|p| self.redact_str(p, &mut redaction_hits));
                 let key = match (&root, &path) {
                     (Some(r), Some(p)) if redaction_hits > before => path_key(&format!("{r}::{p}")),
                     _ => self.redact_str(&t.repo_key, &mut redaction_hits),
@@ -1873,7 +1943,14 @@ impl McpService {
             "sessions": sessions,
             "files": files,
         });
-        let resp = self.finish_ok(TOOL, &caller, req.root_id.clone(), redaction_hits, data, &req.budget);
+        let resp = self.finish_ok(
+            TOOL,
+            &caller,
+            req.root_id.clone(),
+            redaction_hits,
+            data,
+            &req.budget,
+        );
         Self::merge_extra_truncation(resp, extra)
     }
 
@@ -1949,7 +2026,13 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("get_session", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "get_session",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         if req.session_id.trim().is_empty() {
@@ -2094,7 +2177,10 @@ impl McpService {
             .as_deref()
             .map(|d| d.join("agentgraph.duckdb"))
             .map(|db| {
-                crate::git_anchor::query_session_commit_badges(&db, Some(std::slice::from_ref(&req.session_id)))
+                crate::git_anchor::query_session_commit_badges(
+                    &db,
+                    Some(std::slice::from_ref(&req.session_id)),
+                )
             })
             .and_then(|mut m| m.remove(&req.session_id));
         let sess_tier = compute_trust_tier_with_commit(
@@ -2154,13 +2240,8 @@ impl McpService {
                 md_lines.push(String::new());
             }
 
-            let step_tier = compute_trust_tier(
-                st.ts.as_deref(),
-                true,
-                None,
-                sess.source_pruned,
-                now,
-            );
+            let step_tier =
+                compute_trust_tier(st.ts.as_deref(), true, None, sess.source_pruned, now);
             steps_json.push(json!({
                 "step_id": st.step_id,
                 "seq": st.seq,
@@ -2317,7 +2398,13 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("file_history", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "file_history",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
 
@@ -2415,8 +2502,7 @@ impl McpService {
                     );
                 }
             };
-            touches =
-                crate::host::merge_file_history_touches(touches, alias_touches, query_limit);
+            touches = crate::host::merge_file_history_touches(touches, alias_touches, query_limit);
         }
 
         let now = Utc::now();
@@ -2433,7 +2519,8 @@ impl McpService {
         for t in touches {
             if matched_root.is_some_and(|r| {
                 path_within_root(Path::new(&r.path), Path::new(&t.path)).is_none()
-                    && path_within_root(Path::new(&resolved.root_path), Path::new(&t.path)).is_none()
+                    && path_within_root(Path::new(&resolved.root_path), Path::new(&t.path))
+                        .is_none()
             }) {
                 continue;
             }
@@ -2558,7 +2645,9 @@ impl McpService {
     pub fn pack(&self, req: &McpPackRequest) -> ToolResponse {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
-            Err(e) => return self.finish_err("pack", "anonymous", req.root_id.clone(), e, &req.budget),
+            Err(e) => {
+                return self.finish_err("pack", "anonymous", req.root_id.clone(), e, &req.budget);
+            }
         };
         if req.include_inferred
             && let Ok(resolved) =
@@ -2749,7 +2838,13 @@ impl McpService {
                     }
                     Err(e) => {
                         let se = self.map_store_error(e);
-                        return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                        return self.finish_err(
+                            "search",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            se,
+                            &req.budget,
+                        );
                     }
                 },
                 Ok(None) => {
@@ -2768,7 +2863,13 @@ impl McpService {
                 }
                 Err(e) => {
                     let se = self.map_store_error(e);
-                    return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
                 }
             }
 
@@ -2780,7 +2881,13 @@ impl McpService {
                 Ok(r) => r,
                 Err(e) => {
                     let se = self.map_store_error(e);
-                    return self.finish_err("search", &caller.subject, req.root_id.clone(), se, &req.budget);
+                    return self.finish_err(
+                        "search",
+                        &caller.subject,
+                        req.root_id.clone(),
+                        se,
+                        &req.budget,
+                    );
                 }
             };
 
@@ -2878,35 +2985,36 @@ impl McpService {
         }
 
         let resolved_file_paths = if let Some(ref raw_path) = req.file_path {
-            let resolved = match self
-                .ctx
-                .roots
-                .resolve_path(&caller, raw_path, req.root_id.as_deref())
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let msg = e.to_string();
-                    let kind = if msg.contains("unknown registered root") {
-                        "root_not_found"
-                    } else if msg.contains("empty") {
-                        "invalid_argument"
-                    } else {
-                        "forbidden"
-                    };
-                    return self.finish_err(
-                        "search",
-                        &caller.subject,
-                        req.root_id.clone(),
-                        StructuredError::new(
-                            kind,
-                            msg,
-                            Some("Supply a file_path inside an authorized registered root."),
-                            false,
-                        ),
-                        &req.budget,
-                    );
-                }
-            };
+            let resolved =
+                match self
+                    .ctx
+                    .roots
+                    .resolve_path(&caller, raw_path, req.root_id.as_deref())
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let kind = if msg.contains("unknown registered root") {
+                            "root_not_found"
+                        } else if msg.contains("empty") {
+                            "invalid_argument"
+                        } else {
+                            "forbidden"
+                        };
+                        return self.finish_err(
+                            "search",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            StructuredError::new(
+                                kind,
+                                msg,
+                                Some("Supply a file_path inside an authorized registered root."),
+                                false,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                };
             let matched_root = roots.iter().find(|r| r.id == resolved.root_id);
             if req.include_inferred
                 && let Some(root) = matched_root
@@ -2955,7 +3063,10 @@ impl McpService {
             );
         }
         if let Some(ref rb) = req.rank_by
-            && !matches!(rb.trim().to_ascii_lowercase().as_str(), "relevance" | "recency" | "balanced")
+            && !matches!(
+                rb.trim().to_ascii_lowercase().as_str(),
+                "relevance" | "recency" | "balanced"
+            )
         {
             return self.finish_err(
                 "search",
@@ -3042,16 +3153,15 @@ impl McpService {
             }
             for hit in hits_batch {
                 let sess_ok = if hit.content_kind == "memory" || hit.content_kind == "instruction" {
-                    let path_candidate = hit
-                        .source_path
-                        .as_deref()
-                        .or(hit.project.as_deref());
+                    let path_candidate = hit.source_path.as_deref().or(hit.project.as_deref());
                     let root_ok = path_candidate
                         .and_then(|p| Self::path_matching_root(&roots, p))
                         .is_some();
                     if !root_ok {
                         false
-                    } else if hit.session_id.starts_with("instruction:") || hit.session_id.starts_with("memory:") {
+                    } else if hit.session_id.starts_with("instruction:")
+                        || hit.session_id.starts_with("memory:")
+                    {
                         true
                     } else {
                         self.ctx
@@ -3116,7 +3226,10 @@ impl McpService {
             query: req.query.clone(),
             mode_requested: mode_requested.clone(),
             mode_applied: mode_requested.clone(),
-            rank_by: req.rank_by.clone().unwrap_or_else(|| "relevance".to_string()),
+            rank_by: req
+                .rank_by
+                .clone()
+                .unwrap_or_else(|| "relevance".to_string()),
             fuzzy_fallback: false,
             fuzzy_rewrites: Vec::new(),
             semantic_fallback: false,
@@ -3397,7 +3510,10 @@ impl McpService {
             obj.insert("cost_summary".to_string(), json!(r.cost_summary));
             obj.insert("cache_hit".to_string(), json!(r.cache_hit));
             obj.insert("scorecard".to_string(), json!(r.scorecard));
-            obj.insert("skill_usage_by_agent".to_string(), json!(r.skill_usage_by_agent));
+            obj.insert(
+                "skill_usage_by_agent".to_string(),
+                json!(r.skill_usage_by_agent),
+            );
             obj.insert("mcp_usage".to_string(), json!(r.mcp_usage));
             obj.insert("timeline".to_string(), json!(r.daily_timeline));
             obj.insert("hourly_heatmap".to_string(), json!(r.hourly_heatmap));
@@ -3506,7 +3622,13 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("get_memory", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "get_memory",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
@@ -3641,40 +3763,47 @@ impl McpService {
         let out_dir = match self.require_out_dir() {
             Ok(d) => d,
             Err(e) => {
-                return self.finish_err("brief", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "brief",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
 
         let (root, resolved_file) = if let Some(ref raw_file) = req.file {
-            let resolved = match self
-                .ctx
-                .roots
-                .resolve_path(&caller, raw_file, req.root_id.as_deref())
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let msg = e.to_string();
-                    let kind = if msg.contains("unknown registered root") {
-                        "root_not_found"
-                    } else if msg.contains("empty") {
-                        "invalid_argument"
-                    } else {
-                        "forbidden"
-                    };
-                    return self.finish_err(
-                        "brief",
-                        &caller.subject,
-                        req.root_id.clone(),
-                        StructuredError::new(
-                            kind,
-                            msg,
-                            Some("Supply a file path inside an authorized registered root."),
-                            false,
-                        ),
-                        &req.budget,
-                    );
-                }
-            };
+            let resolved =
+                match self
+                    .ctx
+                    .roots
+                    .resolve_path(&caller, raw_file, req.root_id.as_deref())
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let kind = if msg.contains("unknown registered root") {
+                            "root_not_found"
+                        } else if msg.contains("empty") {
+                            "invalid_argument"
+                        } else {
+                            "forbidden"
+                        };
+                        return self.finish_err(
+                            "brief",
+                            &caller.subject,
+                            req.root_id.clone(),
+                            StructuredError::new(
+                                kind,
+                                msg,
+                                Some("Supply a file path inside an authorized registered root."),
+                                false,
+                            ),
+                            &req.budget,
+                        );
+                    }
+                };
             let roots = match self.resolve_allowed_roots(&caller, Some(&resolved.root_id)) {
                 Ok(r) => r,
                 Err(e) => {
@@ -3908,11 +4037,9 @@ impl McpService {
                 }
                 if let Some(ref sid) = cand.session_id {
                     let sess_ok = db_available
-                        && self
-                            .ctx
-                            .store
-                            .get_session(sid)?
-                            .is_some_and(|sess| self.session_allowed(roots, &sess).unwrap_or(false));
+                        && self.ctx.store.get_session(sid)?.is_some_and(|sess| {
+                            self.session_allowed(roots, &sess).unwrap_or(false)
+                        });
                     if !sess_ok {
                         continue;
                     }
@@ -3940,19 +4067,37 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("lessons", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "lessons",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let out_dir = match self.require_out_dir() {
             Ok(d) => d,
             Err(e) => {
-                return self.finish_err("lessons", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "lessons",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
             Err(e) => {
-                return self.finish_err("lessons", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "lessons",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
 
@@ -4097,18 +4242,19 @@ impl McpService {
                         resolved_root_id = Some(mr.id.clone());
                     }
                 } else {
-                    let anchor_root = match self.resolve_single_root(&caller, req.root_id.as_deref()) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return self.finish_err(
-                                "lessons",
-                                &caller.subject,
-                                req.root_id.clone(),
-                                e,
-                                &req.budget,
-                            );
-                        }
-                    };
+                    let anchor_root =
+                        match self.resolve_single_root(&caller, req.root_id.as_deref()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return self.finish_err(
+                                    "lessons",
+                                    &caller.subject,
+                                    req.root_id.clone(),
+                                    e,
+                                    &req.budget,
+                                );
+                            }
+                        };
                     resolved_root_id = Some(anchor_root.id.clone());
                     let anchor_proj = normalize_path(Some(&anchor_root.path))
                         .unwrap_or_else(|| anchor_root.path.clone());
@@ -4381,7 +4527,10 @@ impl McpService {
                     Some(root.id.clone()),
                     StructuredError::new(
                         "invalid_argument",
-                        format!("registered root '{}' is not inside a git repository", root.id),
+                        format!(
+                            "registered root '{}' is not inside a git repository",
+                            root.id
+                        ),
                         Some("Use blame on a root backed by a git working tree."),
                         false,
                     ),
@@ -4480,7 +4629,9 @@ impl McpService {
         let unsigned_agent_lines = report
             .lines
             .iter()
-            .filter(|l| l.author_kind == "agent" && l.signature_status != NoteSignatureStatus::Verified)
+            .filter(|l| {
+                l.author_kind == "agent" && l.signature_status != NoteSignatureStatus::Verified
+            })
             .count();
         let passed_signed_check = !req.require_signed || unsigned_agent_lines == 0;
 
@@ -4515,13 +4666,25 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("verify_pr", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "verify_pr",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let root = match self.resolve_single_root(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
             Err(e) => {
-                return self.finish_err("verify_pr", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "verify_pr",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
 
@@ -4551,7 +4714,10 @@ impl McpService {
                     Some(root.id.clone()),
                     StructuredError::new(
                         "invalid_argument",
-                        format!("registered root '{}' is not inside a git repository", root.id),
+                        format!(
+                            "registered root '{}' is not inside a git repository",
+                            root.id
+                        ),
                         Some("Use verify_pr on a root backed by a git repository."),
                         false,
                     ),
@@ -4559,7 +4725,13 @@ impl McpService {
                 );
             }
             Err(e) => {
-                return self.finish_err("verify_pr", &caller.subject, Some(root.id), e, &req.budget);
+                return self.finish_err(
+                    "verify_pr",
+                    &caller.subject,
+                    Some(root.id),
+                    e,
+                    &req.budget,
+                );
             }
         }
 
@@ -4639,19 +4811,37 @@ impl McpService {
         let caller = match self.authenticate(req.credential.as_deref()) {
             Ok(c) => c,
             Err(e) => {
-                return self.finish_err("handoff", "anonymous", req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "handoff",
+                    "anonymous",
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let out_dir = match self.require_out_dir() {
             Ok(d) => d,
             Err(e) => {
-                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
         let roots = match self.resolve_allowed_roots(&caller, req.root_id.as_deref()) {
             Ok(r) => r,
             Err(e) => {
-                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), e, &req.budget);
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    e,
+                    &req.budget,
+                );
             }
         };
 
@@ -4707,7 +4897,13 @@ impl McpService {
             }
             Err(e) => {
                 let se = self.map_store_error(e);
-                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), se, &req.budget);
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
             }
         };
 
@@ -4715,7 +4911,13 @@ impl McpService {
             Ok(v) => v,
             Err(e) => {
                 let se = self.map_store_error(e);
-                return self.finish_err("handoff", &caller.subject, req.root_id.clone(), se, &req.budget);
+                return self.finish_err(
+                    "handoff",
+                    &caller.subject,
+                    req.root_id.clone(),
+                    se,
+                    &req.budget,
+                );
             }
         };
         if !allowed {
@@ -4877,7 +5079,8 @@ impl McpService {
         };
 
         let env = HostEnv::from_system();
-        let report = discover_all_vendors(&selected_agents, &std::collections::BTreeMap::new(), &env);
+        let report =
+            discover_all_vendors(&selected_agents, &std::collections::BTreeMap::new(), &env);
         let mut redaction_hits = 0usize;
         let home_str = self.redact_str(&report.home_dir.to_string_lossy(), &mut redaction_hits);
 

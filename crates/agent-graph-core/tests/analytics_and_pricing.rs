@@ -1,4 +1,6 @@
-use agent_graph_core::adapters::{AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_HERMES, parse_agent_file};
+use agent_graph_core::adapters::{
+    AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_HERMES, parse_agent_file,
+};
 use agent_graph_core::analytics::{
     AnalyticsQuery, PRICING_DISCLAIMER, PricingCatalog, backfill_step_costs,
     default_pricing_cache_path, default_pricing_overrides_path, query_full_analytics,
@@ -6,7 +8,9 @@ use agent_graph_core::analytics::{
 };
 use agent_graph_core::host::{ConfigRootRegistry, HostContext, LocalDuckDbStore, RegisteredRoot};
 use agent_graph_core::mcp_service::{AnalyticsRequest, BudgetOptions, McpService};
-use agent_graph_core::model::{CostSource, Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow};
+use agent_graph_core::model::{
+    CostSource, Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow,
+};
 use agent_graph_core::paths::path_key;
 use agent_graph_core::store::{IncrementalStreamLoader, load_full};
 use chrono::{NaiveDate, Utc};
@@ -39,7 +43,10 @@ fn codex_token_count_attaches_to_preceding_assistant_turn_without_double_countin
     assert_eq!(assistant_steps.len(), 2);
     assert_eq!(assistant_steps[0].usage.unwrap().input_tokens, Some(1200));
     assert_eq!(assistant_steps[0].usage.unwrap().output_tokens, Some(45));
-    assert_eq!(assistant_steps[0].usage.unwrap().cache_read_tokens, Some(800));
+    assert_eq!(
+        assistant_steps[0].usage.unwrap().cache_read_tokens,
+        Some(800)
+    );
     assert_eq!(assistant_steps[1].usage.unwrap().input_tokens, Some(500));
 
     // Token count rows must not keep duplicate usage once attached to the preceding assistant step.
@@ -133,7 +140,11 @@ fn layered_pricing_resolves_all_five_layers_and_stamps_duckdb() {
     assert!(r3.cost_usd.unwrap() > 0.0);
 
     // 4. Static model-family fallback
-    let r4 = catalog.resolve_cost(Some("claude-sonnet-4-5-20250929"), AGENT_CLAUDE, &sample_usage);
+    let r4 = catalog.resolve_cost(
+        Some("claude-sonnet-4-5-20250929"),
+        AGENT_CLAUDE,
+        &sample_usage,
+    );
     assert_eq!(r4.cost_source, Some(CostSource::FamilyFallback));
     assert!(r4.cost_usd.unwrap() > 0.0);
 
@@ -549,7 +560,11 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
     let inc_json = serde_json::to_string(&full.incidents).unwrap();
     assert!(!inc_json.contains("RAW_TEXT_DO_NOT_LEAK_IN_INCIDENTS"));
     assert!(!inc_json.contains("SECRET_RAW_ARG_TEXT"));
-    assert!(full.incidents.iter().any(|i| i.category == "shell_command_failed"));
+    assert!(
+        full.incidents
+            .iter()
+            .any(|i| i.category == "shell_command_failed")
+    );
 
     // Weekly digest Markdown renders disclaimer, n/a labels, MCP usage & incidents
     let md = render_weekly_digest_markdown(&full, 7);
@@ -743,7 +758,11 @@ fn codex_mini_fallback_rate_precedes_gpt5_and_normalized_cache_avoids_double_cou
     load_full(&db_path, &[emit], false).unwrap();
 
     let report = query_full_analytics(&db_path, &AnalyticsQuery::default()).unwrap();
-    let cx = report.scorecard.iter().find(|r| r.agent == AGENT_CODEX).unwrap();
+    let cx = report
+        .scorecard
+        .iter()
+        .find(|r| r.agent == AGENT_CODEX)
+        .unwrap();
     // Codex total_tokens = 1000 (inp.max(800)) + 100 (out) = 1100, NOT 1900.
     assert_eq!(cx.total_tokens.as_value(), Some(&1100));
     assert!((*cx.cache_hit_ratio.as_value().unwrap() - 0.80).abs() < 1e-6);
@@ -858,9 +877,17 @@ fn incremental_replace_clears_stale_session_model_when_replaced_without_model() 
     loader.replace_batch(&[second], &stale).unwrap();
     loader.finish(&[], &[]).unwrap();
 
-    let ro = Connection::open_with_flags(&db_path, Config::default().access_mode(AccessMode::ReadOnly).unwrap()).unwrap();
+    let ro = Connection::open_with_flags(
+        &db_path,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
     let src: Option<String> = ro
-        .query_row("SELECT cost_source FROM steps WHERE step_id = 's-mod:0'", [], |r| r.get(0))
+        .query_row(
+            "SELECT cost_source FROM steps WHERE step_id = 's-mod:0'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(src.as_deref(), Some("unpriced"));
 }

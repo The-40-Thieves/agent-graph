@@ -123,7 +123,11 @@ impl SecretRotationBuilder {
 
     /// Finalize a deterministic rotation report sorted by `(occurrences desc, kind, fingerprint)`.
     #[must_use]
-    pub fn finish(self, generated_at: impl Into<String>, redaction_mode: RedactionMode) -> SecretRotationReport {
+    pub fn finish(
+        self,
+        generated_at: impl Into<String>,
+        redaction_mode: RedactionMode,
+    ) -> SecretRotationReport {
         let mut items: Vec<RotationItem> = self
             .buckets
             .into_iter()
@@ -245,27 +249,30 @@ fn redact_assignments_enclosing_tokens(
         return text.to_string();
     };
     let mut count = 0usize;
-    let replaced = assigned.regex.replace_all(text, |caps: &regex::Captures<'_>| {
-        let whole = caps.get(0).map_or("", |m| m.as_str());
-        let Some(value) = assigned_value(caps) else {
-            return whole.to_string();
-        };
-        let value = value.as_str();
-        let encloses_token = rules
-            .iter()
-            .filter(|r| !r.assigned)
-            .any(|r| r.regex.find_iter(value).any(|m| m.len() < value.len()));
-        if !encloses_token {
-            return whole.to_string();
-        }
-        count += 1;
-        findings.push(SecretFinding {
-            kind: assigned.kind.to_string(),
-            fingerprint_prefix: digest(Some(value), 8).unwrap_or_else(|| "00000000".to_string()),
+    let replaced = assigned
+        .regex
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let whole = caps.get(0).map_or("", |m| m.as_str());
+            let Some(value) = assigned_value(caps) else {
+                return whole.to_string();
+            };
+            let value = value.as_str();
+            let encloses_token = rules
+                .iter()
+                .filter(|r| !r.assigned)
+                .any(|r| r.regex.find_iter(value).any(|m| m.len() < value.len()));
+            if !encloses_token {
+                return whole.to_string();
+            }
+            count += 1;
+            findings.push(SecretFinding {
+                kind: assigned.kind.to_string(),
+                fingerprint_prefix: digest(Some(value), 8)
+                    .unwrap_or_else(|| "00000000".to_string()),
+            });
+            let var = caps.get(1).map_or("", |m| m.as_str());
+            format!("{var}=[REDACTED:assigned_secret]")
         });
-        let var = caps.get(1).map_or("", |m| m.as_str());
-        format!("{var}=[REDACTED:assigned_secret]")
-    });
     if count > 0 {
         *hits.entry(assigned.kind.to_string()).or_insert(0) += count;
     }
@@ -282,32 +289,36 @@ pub fn redact_with_findings(text: &str) -> (String, BTreeMap<String, usize>, Vec
     for rule in secret_rules() {
         let mut count = 0usize;
         if rule.assigned {
-            let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
-                count += 1;
-                let secret_val = assigned_value(caps).map_or("", |m| m.as_str());
-                findings.push(SecretFinding {
-                    kind: rule.kind.to_string(),
-                    fingerprint_prefix: digest(Some(secret_val), 8)
-                        .unwrap_or_else(|| "00000000".to_string()),
+            let replaced = rule
+                .regex
+                .replace_all(&current, |caps: &regex::Captures<'_>| {
+                    count += 1;
+                    let secret_val = assigned_value(caps).map_or("", |m| m.as_str());
+                    findings.push(SecretFinding {
+                        kind: rule.kind.to_string(),
+                        fingerprint_prefix: digest(Some(secret_val), 8)
+                            .unwrap_or_else(|| "00000000".to_string()),
+                    });
+                    let var = caps.get(1).map_or("", |m| m.as_str());
+                    format!("{var}=[REDACTED:assigned_secret]")
                 });
-                let var = caps.get(1).map_or("", |m| m.as_str());
-                format!("{var}=[REDACTED:assigned_secret]")
-            });
             if count > 0 {
                 current = replaced.into_owned();
             }
         } else {
             let marker = format!("[REDACTED:{}]", rule.kind);
-            let replaced = rule.regex.replace_all(&current, |caps: &regex::Captures<'_>| {
-                count += 1;
-                let secret_val = caps.get(0).map_or("", |m| m.as_str());
-                findings.push(SecretFinding {
-                    kind: rule.kind.to_string(),
-                    fingerprint_prefix: digest(Some(secret_val), 8)
-                        .unwrap_or_else(|| "00000000".to_string()),
+            let replaced = rule
+                .regex
+                .replace_all(&current, |caps: &regex::Captures<'_>| {
+                    count += 1;
+                    let secret_val = caps.get(0).map_or("", |m| m.as_str());
+                    findings.push(SecretFinding {
+                        kind: rule.kind.to_string(),
+                        fingerprint_prefix: digest(Some(secret_val), 8)
+                            .unwrap_or_else(|| "00000000".to_string()),
+                    });
+                    marker.as_str()
                 });
-                marker.as_str()
-            });
             if count > 0 {
                 current = replaced.into_owned();
             }
@@ -369,11 +380,7 @@ pub fn redact_lines_for_mode(lines: &[String], mode: RedactionMode) -> Vec<Strin
             if rule.assigned
                 && let Some(val) = caps.get(2)
             {
-                multiline_masks.push((
-                    val.start(),
-                    val.end(),
-                    format!("[REDACTED:{}]", rule.kind),
-                ));
+                multiline_masks.push((val.start(), val.end(), format!("[REDACTED:{}]", rule.kind)));
             } else {
                 multiline_masks.push((
                     whole.start(),
@@ -515,14 +522,20 @@ pub fn apply_text_policy(
     let length = text.chars().count() as i64;
     match mode {
         TextMode::None => (None, length),
-        TextMode::Raw => (Some(take_chars(text, COMPAT_PREVIEW_CHARS).to_string()), length),
+        TextMode::Raw => (
+            Some(take_chars(text, COMPAT_PREVIEW_CHARS).to_string()),
+            length,
+        ),
         TextMode::CompatPreview => {
             // Redact the whole text before cutting it, so a secret that straddles the cut
             // cannot survive as a fragment too short for its rule to match.
             let (clean, hits, findings) = redact_with_findings(text);
             emit.note_redactions(hits);
             emit.note_findings(findings);
-            (Some(take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()), length)
+            (
+                Some(take_chars(&clean, COMPAT_PREVIEW_CHARS).to_string()),
+                length,
+            )
         }
         TextMode::TieredRedacted => {
             let (clean, hits, findings) = redact_with_findings(text);
@@ -622,8 +635,13 @@ mod tests {
             "z".repeat(FAILED_TOOL_HALF_CHARS - 11)
         );
         let mut emit = Emit::default();
-        let (out, _) =
-            apply_text_policy(Some(&src), TextMode::TieredRedacted, "tool", true, &mut emit);
+        let (out, _) = apply_text_policy(
+            Some(&src),
+            TextMode::TieredRedacted,
+            "tool",
+            true,
+            &mut emit,
+        );
         let out = out.unwrap();
         assert!(out.contains("...[truncated]..."));
         assert!(!out.contains("RRRR"), "tail kept a fragment of the token");
@@ -650,7 +668,10 @@ mod tests {
     #[test]
     fn assigned_secret_matches_passwords_with_symbols() {
         let (out, hits) = redact(r#"DB_PASSWORD="Tr0ub4dor&3!@#%horse""#);
-        assert!(out.contains("DB_PASSWORD=[REDACTED:assigned_secret]"), "{out}");
+        assert!(
+            out.contains("DB_PASSWORD=[REDACTED:assigned_secret]"),
+            "{out}"
+        );
         assert!(!out.contains("horse"), "{out}");
         assert_eq!(hits.get("assigned_secret"), Some(&1));
     }

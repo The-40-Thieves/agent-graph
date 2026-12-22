@@ -58,7 +58,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()>
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
     Ok(())
 }
 
@@ -266,9 +267,8 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
 
     let built_at = manifest.as_ref().map(|m| m.built_at.clone());
     let age_secs = built_at.as_deref().and_then(manifest_age_secs);
-    let stale = !db_exists
-        || !manifest_exists
-        || age_secs.is_none_or(|age| age > cfg.stale_threshold_secs);
+    let stale =
+        !db_exists || !manifest_exists || age_secs.is_none_or(|age| age > cfg.stale_threshold_secs);
 
     let mut warnings = Vec::new();
     let (counts, schema_version, has_prov, db_meta_redaction_mode) = if db_exists {
@@ -280,11 +280,18 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
             warnings.push("failed to read row counts from DuckDB store".to_string());
         }
         if v1 {
-            warnings.push("DuckDB schema is v1 (run doctor apply or migrate to upgrade)".to_string());
+            warnings
+                .push("DuckDB schema is v1 (run doctor apply or migrate to upgrade)".to_string());
         }
         (
             c,
-            Some(if v1 { 1 } else if prov { 3 } else { 2 }),
+            Some(if v1 {
+                1
+            } else if prov {
+                3
+            } else {
+                2
+            }),
             prov,
             meta.get("redaction_mode").cloned(),
         )
@@ -309,7 +316,9 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
         ));
     }
     if redaction_mode == "off" {
-        warnings.push("storage redaction_mode is 'off' — DuckDB may contain unredacted secrets".to_string());
+        warnings.push(
+            "storage redaction_mode is 'off' — DuckDB may contain unredacted secrets".to_string(),
+        );
     }
 
     let search_path = default_search_index_path(&db_path);
@@ -336,7 +345,9 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
 
     let quarantine_count = list_quarantine(out_dir).map_or(0, |v| v.len());
     if quarantine_count > 0 {
-        warnings.push(format!("{quarantine_count} source file(s) are in quarantine"));
+        warnings.push(format!(
+            "{quarantine_count} source file(s) are in quarantine"
+        ));
     }
 
     let gap_report = compute_gaps(out_dir, &BTreeMap::new(), manifest.as_ref()).unwrap_or_default();
@@ -545,10 +556,7 @@ pub fn run_doctor(out_dir: &Path) -> anyhow::Result<DoctorReport> {
             checks.push(DoctorCheck {
                 id: "duckdb.schema".to_string(),
                 severity: CheckSeverity::Pass,
-                summary: format!(
-                    "Schema version is {}",
-                    health.schema_version.unwrap_or(2)
-                ),
+                summary: format!("Schema version is {}", health.schema_version.unwrap_or(2)),
                 detail: format!("has_provenance={}", health.has_provenance),
             });
         }
@@ -1035,18 +1043,22 @@ pub fn run_selftest() -> anyhow::Result<SelftestReport> {
     let mut rot_builder = SecretRotationBuilder::default();
     let sess_ids: Vec<String> = emit.sessions.iter().map(|s| s.session_id.clone()).collect();
     let src_str = transcript.display().to_string();
-    rot_builder.record(&emit.secret_findings, "claude_code", &sess_ids, Some(&src_str));
+    rot_builder.record(
+        &emit.secret_findings,
+        "claude_code",
+        &sess_ids,
+        Some(&src_str),
+    );
     let rot_report = rot_builder.finish(utc_now_rfc3339(), RedactionMode::Full);
     let rot_path = out_dir.join("secret-rotation-report.json");
     write_rotation_report(&rot_path, &rot_report)?;
     let rot_json = std::fs::read_to_string(&rot_path)?;
     let redaction_ok = !rot_json.contains(&raw_secret)
         && rot_report.unique_secrets >= 1
-        && emit.steps.iter().all(|s| {
-            s.text
-                .as_deref()
-                .is_none_or(|t| !t.contains(&raw_secret))
-        });
+        && emit
+            .steps
+            .iter()
+            .all(|s| s.text.as_deref().is_none_or(|t| !t.contains(&raw_secret)));
     checks.push(SelftestCheck {
         name: "extract_and_redaction".to_string(),
         passed: redaction_ok,

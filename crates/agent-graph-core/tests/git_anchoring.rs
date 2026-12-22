@@ -51,7 +51,13 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "chore: initial commit", "--date", "2026-12-01T10:00:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "chore: initial commit",
+            "--date",
+            "2026-12-01T10:00:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
         .status()
         .unwrap();
@@ -93,7 +99,8 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
 
     // Normalize repo paths matching what extraction writes into DuckDB
     let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
-    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let repo_str =
+        normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
     let repo_key = path_key(&repo_str);
     let calc_str = format!("{repo_str}/src/calc.rs");
     let buggy_str = format!("{repo_str}/src/buggy.rs");
@@ -271,7 +278,10 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
     assert!(anchor.notes_written >= 2);
     assert_eq!(git(&repo_dir, &["rev-parse", "HEAD"]), head_before_notes);
 
-    let note_json = git(&repo_dir, &["notes", "--ref=refs/notes/agent-graph", "show", &feat_sha]);
+    let note_json = git(
+        &repo_dir,
+        &["notes", "--ref=refs/notes/agent-graph", "show", &feat_sha],
+    );
     assert!(note_json.contains("sess-feat"));
 
     // Verify exact agent vs human line attribution for feat_sha (2 agent lines vs 3 non-agent lines)
@@ -363,7 +373,8 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
 }
 
 #[test]
-fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persisted_revert_and_no_session_fallback() {
+fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persisted_revert_and_no_session_fallback()
+ {
     let tmp = tempdir().unwrap();
     let out_dir = tmp.path().join("out");
     let repo_dir = tmp.path().join("repo");
@@ -391,7 +402,13 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "chore: base", "--date", "2026-12-01T10:00:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "chore: base",
+            "--date",
+            "2026-12-01T10:00:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-01T10:00:00Z")
         .status()
         .unwrap();
@@ -405,7 +422,13 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "server only change", "--date", "2026-12-02T10:05:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "server only change",
+            "--date",
+            "2026-12-02T10:05:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-02T10:05:00Z")
         .status()
         .unwrap();
@@ -421,7 +444,13 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "add shared lines", "--date", "2026-12-03T10:04:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "add shared lines",
+            "--date",
+            "2026-12-03T10:04:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-03T10:04:00Z")
         .status()
         .unwrap();
@@ -434,12 +463,22 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let big_line_1 = "pub fn first_big_line() -> i32 { 1 }";
     let big_line_tail = "pub fn tail_past_2k() -> i32 { 2 }";
     let pad = "x".repeat(2050);
-    std::fs::write(&big_f, format!("// big\n{big_line_1}\n// {pad}\n{big_line_tail}\n")).unwrap();
+    std::fs::write(
+        &big_f,
+        format!("// big\n{big_line_1}\n// {pad}\n{big_line_tail}\n"),
+    )
+    .unwrap();
     git(&repo_dir, &["add", "src/big.rs"]);
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "big generated write", "--date", "2026-12-04T10:04:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "big generated write",
+            "--date",
+            "2026-12-04T10:04:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-04T10:04:00Z")
         .status()
         .unwrap();
@@ -691,7 +730,11 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let rep = anchor_repo_commits(&db_path, &cfg).unwrap();
 
     // Assertion 1: basename collision did not link sess-basename-only
-    assert!(!rep.links.iter().any(|l| l.session_id == "sess-basename-only"));
+    assert!(
+        !rep.links
+            .iter()
+            .any(|l| l.session_id == "sess-basename-only")
+    );
 
     // Assertion 2: cross-file line pool stays file-scoped (src/a.rs has agent=1, src/b.rs has agent=0, human=1)
     let ab_link = rep
@@ -716,7 +759,13 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "pad commit 1", "--date", "2026-12-05T10:00:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "pad commit 1",
+            "--date",
+            "2026-12-05T10:00:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-05T10:00:00Z")
         .status()
         .unwrap();
@@ -725,7 +774,13 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "pad commit 2", "--date", "2026-12-06T10:00:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "pad commit 2",
+            "--date",
+            "2026-12-06T10:00:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-06T10:00:00Z")
         .status()
         .unwrap();

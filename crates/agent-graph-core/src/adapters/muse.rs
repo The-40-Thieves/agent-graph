@@ -58,7 +58,11 @@ fn extract_intent_text(payload: &serde_json::Map<String, Value>) -> String {
     if let Some(arr) = payload.get("refill_blocks").and_then(Value::as_array) {
         let out: Vec<String> = arr
             .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str).map(ToString::to_string))
+            .filter_map(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .collect();
         if !out.is_empty() {
             return out.join("\n");
@@ -165,7 +169,8 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             }
             "session.workspace_branch.observed" => {
                 if let Some(r) = pay.get("record").and_then(Value::as_object)
-                    && let Some(b) = value_to_opt_str(r.get("branch").or_else(|| r.get("git_branch")))
+                    && let Some(b) =
+                        value_to_opt_str(r.get("branch").or_else(|| r.get("git_branch")))
                 {
                     git_branch = Some(b);
                 }
@@ -251,13 +256,8 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     "started" => {
                         let prompt = ev.get("prompt").and_then(Value::as_str).unwrap_or("");
                         if !prompt.is_empty() {
-                            let (stored, len) = apply_text_policy(
-                                Some(prompt),
-                                text_mode,
-                                "user",
-                                false,
-                                emit,
-                            );
+                            let (stored, len) =
+                                apply_text_policy(Some(prompt), text_mode, "user", false, emit);
                             emit.steps.push(StepRow {
                                 step_id: step_id.clone(),
                                 session_id: session_id.clone(),
@@ -354,16 +354,15 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                                 let tclass = classify_tool(Some(&name));
                                 let native_call = value_to_opt_str(tc.get("call_id"))
                                     .or_else(|| value_to_opt_str(tc.get("id")));
-                                let args_val = tc
-                                    .get("arguments")
-                                    .or_else(|| tc.get("input"))
-                                    .map(|v| match v {
-                                        Value::String(s) => {
-                                            serde_json::from_str(s).unwrap_or_else(|_| v.clone())
-                                        }
-                                        other => other.clone(),
-                                    })
-                                    .unwrap_or(Value::Null);
+                                let args_val =
+                                    tc.get("arguments")
+                                        .or_else(|| tc.get("input"))
+                                        .map(|v| match v {
+                                            Value::String(s) => serde_json::from_str(s)
+                                                .unwrap_or_else(|_| v.clone()),
+                                            other => other.clone(),
+                                        })
+                                        .unwrap_or(Value::Null);
                                 let args_str = py_json_dumps(&args_val);
                                 let args_slice = take_chars(&args_str, 200_000);
                                 let (preview, _) = apply_text_policy(
@@ -409,7 +408,8 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                                     &mut touch_seen,
                                 );
                                 let how = if tclass == "exec" { "shell" } else { "prose" };
-                                for (found, op, m) in mine_paths(Some(args_slice), "unknown", 40, how)
+                                for (found, op, m) in
+                                    mine_paths(Some(args_slice), "unknown", 40, how)
                                 {
                                     add_touch(
                                         emit,
@@ -433,7 +433,8 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         if let Some(results) = ev.get("results").and_then(Value::as_array) {
                             for res in results {
                                 let txt = res.get("text").and_then(Value::as_str).unwrap_or("");
-                                let err = res.get("is_error").and_then(Value::as_bool) == Some(true)
+                                let err = res.get("is_error").and_then(Value::as_bool)
+                                    == Some(true)
                                     || looks_failed_text(Some(txt))
                                     || txt == "tool cancelled";
                                 if err {

@@ -139,8 +139,7 @@ fn with_annotations_lock<T>(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("acquiring lock {}", lock_path.display()));
+                return Err(e).with_context(|| format!("acquiring lock {}", lock_path.display()));
             }
         }
     }
@@ -387,7 +386,11 @@ pub fn rename_annotation_sessions(
                     continue;
                 }
                 b.session_id = new.clone();
-                if let Some(seq) = b.step_id.as_deref().and_then(|s| s.strip_prefix(&step_prefix)) {
+                if let Some(seq) = b
+                    .step_id
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(&step_prefix))
+                {
                     b.step_id = Some(format!("{new}:{seq}"));
                 }
                 moved += 1;
@@ -481,7 +484,11 @@ fn open_db_readonly(db_path: &Path) -> anyhow::Result<Connection> {
     open_duckdb_readonly_resilient(db_path)
 }
 
-fn resolve_session_meta(con: &Connection, db_path: &Path, id_or_prefix: &str) -> anyhow::Result<LoadedSessionMeta> {
+fn resolve_session_meta(
+    con: &Connection,
+    db_path: &Path,
+    id_or_prefix: &str,
+) -> anyhow::Result<LoadedSessionMeta> {
     let needle = id_or_prefix.trim();
     if needle.is_empty() {
         bail!("session_id must not be empty");
@@ -692,8 +699,10 @@ fn load_session_commits(con: &Connection, session_id: &str) -> Vec<ExportedCommi
 fn home_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:[A-Z]:[/\\]Users[/\\][^/\s\\"'`<>]+|/Users/[^/\s"'`<>]+|/home/[^/\s"'`<>]+)"#)
-            .expect("valid home path regex")
+        Regex::new(
+            r#"(?i)(?:[A-Z]:[/\\]Users[/\\][^/\s\\"'`<>]+|/Users/[^/\s"'`<>]+|/home/[^/\s"'`<>]+)"#,
+        )
+        .expect("valid home path regex")
     })
 }
 
@@ -873,8 +882,8 @@ fn resolve_native_resume_id(
         "aider" => non_empty_trimmed(Some(source_path))
             .filter(|p| !p.starts_with("mirror://"))
             .map(ToString::to_string),
-        "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse"
-        | "cursor" | "qwen" => tid.or(stripped).map(ToString::to_string),
+        "codex" | "grok" | "droid" | "opencode" | "copilot" | "gemini_cli" | "muse" | "cursor"
+        | "qwen" => tid.or(stripped).map(ToString::to_string),
         _ => stripped.or(tid).map(ToString::to_string),
     }
 }
@@ -893,7 +902,10 @@ fn validate_native_resume_id(native_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn native_resume_command(agent: &str, native_id: &str) -> anyhow::Result<(&'static str, Vec<String>)> {
+fn native_resume_command(
+    agent: &str,
+    native_id: &str,
+) -> anyhow::Result<(&'static str, Vec<String>)> {
     let id = native_id.to_string();
     match agent {
         "claude_code" | "claude_desktop" => Ok(("claude", vec!["--resume".to_string(), id])),
@@ -1078,7 +1090,10 @@ pub fn build_resume_plan(
                 display_command: String::new(),
             });
         }
-        bail!("session '{}' has an empty native resume identifier", meta.session_id);
+        bail!(
+            "session '{}' has an empty native resume identifier",
+            meta.session_id
+        );
     };
 
     validate_native_resume_id(&native_id)?;
@@ -1133,7 +1148,10 @@ pub fn build_resume_plan(
         .collect::<Vec<_>>()
         .join(" ");
     let display_command = if let Some(ref dir) = cwd {
-        format!("(cd {} && {program} {rendered_args})", display_quote_arg(dir))
+        format!(
+            "(cd {} && {program} {rendered_args})",
+            display_quote_arg(dir)
+        )
     } else {
         format!("{program} {rendered_args}")
     };
@@ -1191,7 +1209,10 @@ pub fn execute_resume(plan: &ResumePlan) -> anyhow::Result<i32> {
         );
     }
     if plan.program.trim().is_empty() {
-        bail!("session '{}' has no native resume binary configured", plan.session_id);
+        bail!(
+            "session '{}' has no native resume binary configured",
+            plan.session_id
+        );
     }
     if let Some(ref dir) = plan.cwd
         && !Path::new(dir).is_dir()
@@ -1396,7 +1417,9 @@ fn render_transfer_markdown(
         opts.target_agent,
         opts.mode.as_str()
     ));
-    md.push_str("- **Experimental transfer**: reconstructed from archived `agent-graph` transcript\n");
+    md.push_str(
+        "- **Experimental transfer**: reconstructed from archived `agent-graph` transcript\n",
+    );
     md.push_str(&format!("- **Source session**: `{}`\n", meta.session_id));
     md.push_str(&format!("- **Title**: {title}\n"));
     if let Some(p) = proj {
@@ -1636,7 +1659,11 @@ fn load_verified_lessons_from_out_dir(
             .or_else(|| rec.get("note").and_then(|v| v.as_str()))
             .unwrap_or(title);
         let formatted = sanitize_text_counted(
-            &format!("{}: {}", title.trim(), truncate_chars_with_ellipsis(lesson.trim(), 180)),
+            &format!(
+                "{}: {}",
+                title.trim(),
+                truncate_chars_with_ellipsis(lesson.trim(), 180)
+            ),
             red_sec,
             hide_home,
             redaction_hits,
@@ -1672,7 +1699,8 @@ fn build_handoff_packet(
     let raw_proj = ann
         .and_then(|a| a.manual_project.as_deref())
         .or(meta.project.as_deref());
-    let project = raw_proj.map(|p| sanitize_text_counted(p, red_sec, hide_home, &mut redaction_hits));
+    let project =
+        raw_proj.map(|p| sanitize_text_counted(p, red_sec, hide_home, &mut redaction_hits));
     let model = meta
         .model
         .as_deref()
@@ -1746,7 +1774,12 @@ fn build_handoff_packet(
                     .unwrap_or_default();
                 failed_notes.push(HandoffFailureNote {
                     seq: st.seq,
-                    tool: sanitize_text_counted(&tc.raw_tool, red_sec, hide_home, &mut redaction_hits),
+                    tool: sanitize_text_counted(
+                        &tc.raw_tool,
+                        red_sec,
+                        hide_home,
+                        &mut redaction_hits,
+                    ),
                     summary: truncate_chars_with_ellipsis(preview.trim(), 220),
                 });
             }
@@ -1862,7 +1895,10 @@ fn build_handoff_packet(
         packet.source_agent, packet.target_agent
     ));
     md.push_str(&format!("- **Schema**: `{}`\n", packet.schema));
-    md.push_str(&format!("- **Source session**: `{}`\n", packet.source_session_id));
+    md.push_str(&format!(
+        "- **Source session**: `{}`\n",
+        packet.source_session_id
+    ));
     md.push_str(&format!("- **Title**: {}\n", packet.title));
     if let Some(ref p) = packet.project {
         md.push_str(&format!("- **Project**: `{p}`\n"));
@@ -1946,14 +1982,8 @@ pub fn build_session_handoff(
 
     let (markdown, included, tool_notes, packet_opt, redaction_hits) =
         if opts.mode == TransferMode::Packet {
-            let (pkt, md, inc, tn, hits) = build_handoff_packet(
-                &meta,
-                &steps,
-                &store,
-                out_dir,
-                opts,
-                authorized_roots,
-            );
+            let (pkt, md, inc, tn, hits) =
+                build_handoff_packet(&meta, &steps, &store, out_dir, opts, authorized_roots);
             (md, inc, tn, Some(pkt), hits)
         } else {
             let (md, inc, tn, hits) = render_transfer_markdown(&meta, &steps, ann, opts);
@@ -1991,9 +2021,10 @@ pub fn transfer_session(
     let dest = opts.output_path.clone().unwrap_or_else(|| {
         let safe_sid = sanitize_filename_component(&handoff.source_session_id);
         let safe_tgt = sanitize_filename_component(&opts.target_agent);
-        out_dir
-            .join("transfers")
-            .join(format!("{safe_sid}-to-{safe_tgt}-{}.md", opts.mode.as_str()))
+        out_dir.join("transfers").join(format!(
+            "{safe_sid}-to-{safe_tgt}-{}.md",
+            opts.mode.as_str()
+        ))
     });
     let dest = if dest.is_absolute() {
         dest
@@ -2098,7 +2129,9 @@ impl ExportFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "md" | "markdown" => Ok(Self::Markdown),
             "html" => Ok(Self::Html),
-            other => Err(format!("unknown export format '{other}' (expected markdown or html)")),
+            other => Err(format!(
+                "unknown export format '{other}' (expected markdown or html)"
+            )),
         }
     }
 
@@ -2210,8 +2243,11 @@ pub fn decrypt_export_envelope(raw_or_html: &str, password: &str) -> anyhow::Res
     let trimmed = raw_or_html.trim();
     let json_str = if trimmed.starts_with('{') {
         trimmed
-    } else if let Some(start) = trimmed.find("<script id=\"ag-encrypted\" type=\"application/json\">") {
-        let after_tag = &trimmed[start + "<script id=\"ag-encrypted\" type=\"application/json\">".len()..];
+    } else if let Some(start) =
+        trimmed.find("<script id=\"ag-encrypted\" type=\"application/json\">")
+    {
+        let after_tag =
+            &trimmed[start + "<script id=\"ag-encrypted\" type=\"application/json\">".len()..];
         let end = after_tag
             .find("</script>")
             .context("malformed encrypted HTML envelope")?;
@@ -2220,8 +2256,8 @@ pub fn decrypt_export_envelope(raw_or_html: &str, password: &str) -> anyhow::Res
         bail!("input does not contain an encrypted agent-graph export envelope");
     };
 
-    let env: EncryptedExportEnvelope = serde_json::from_str(json_str)
-        .context("parsing encrypted export envelope")?;
+    let env: EncryptedExportEnvelope =
+        serde_json::from_str(json_str).context("parsing encrypted export envelope")?;
     if env.format != ENVELOPE_FORMAT {
         bail!("unsupported encrypted export format '{}'", env.format);
     }
@@ -2233,8 +2269,12 @@ pub fn decrypt_export_envelope(raw_or_html: &str, password: &str) -> anyhow::Res
             MAX_PBKDF2_ITERATIONS
         );
     }
-    let salt = BASE64_STD.decode(env.salt_b64.as_bytes()).context("invalid salt_b64")?;
-    let nonce_bytes = BASE64_STD.decode(env.nonce_b64.as_bytes()).context("invalid nonce_b64")?;
+    let salt = BASE64_STD
+        .decode(env.salt_b64.as_bytes())
+        .context("invalid salt_b64")?;
+    let nonce_bytes = BASE64_STD
+        .decode(env.nonce_b64.as_bytes())
+        .context("invalid nonce_b64")?;
     if nonce_bytes.len() != 12 {
         bail!("invalid nonce length {}", nonce_bytes.len());
     }
@@ -2300,11 +2340,7 @@ fn render_export_markdown(
     if let Some(a) = ann
         && !a.tags.is_empty()
     {
-        let sanitized_tags: Vec<String> = a
-            .tags
-            .iter()
-            .map(|t| sanitize_text(t, rs, rh))
-            .collect();
+        let sanitized_tags: Vec<String> = a.tags.iter().map(|t| sanitize_text(t, rs, rh)).collect();
         md.push_str(&format!("- **Tags**: `{}`\n", sanitized_tags.join("`, `")));
     }
     md.push_str(&format!(
@@ -2338,11 +2374,8 @@ fn render_export_markdown(
             let tag_str = if bm.tags.is_empty() {
                 String::new()
             } else {
-                let sanitized_bm_tags: Vec<String> = bm
-                    .tags
-                    .iter()
-                    .map(|t| sanitize_text(t, rs, rh))
-                    .collect();
+                let sanitized_bm_tags: Vec<String> =
+                    bm.tags.iter().map(|t| sanitize_text(t, rs, rh)).collect();
                 format!(" [{}]", sanitized_bm_tags.join(", "))
             };
             md.push_str(&format!(
@@ -2399,7 +2432,10 @@ fn render_export_markdown(
             if let Some(ref p) = tc.arg_preview
                 && !p.trim().is_empty()
             {
-                md.push_str(&format!(": `{}`", sanitize_text(&p.replace('\n', " "), rs, rh)));
+                md.push_str(&format!(
+                    ": `{}`",
+                    sanitize_text(&p.replace('\n', " "), rs, rh)
+                ));
             }
             md.push('\n');
         }
@@ -2546,7 +2582,11 @@ fn render_export_html(
                 st.file_touches.len()
             ));
             for tc in &st.tool_calls {
-                let cls = if tc.ok == Some(false) { " class=\"fail\"" } else { "" };
+                let cls = if tc.ok == Some(false) {
+                    " class=\"fail\""
+                } else {
+                    ""
+                };
                 let prev = tc
                     .arg_preview
                     .as_deref()
@@ -2627,7 +2667,9 @@ pub fn export_session(
     let commits = load_session_commits(&con, &meta.session_id);
 
     let plaintext = match opts.format {
-        ExportFormat::Markdown => render_export_markdown(&meta, &steps, &bookmarks, ann, &commits, opts),
+        ExportFormat::Markdown => {
+            render_export_markdown(&meta, &steps, &bookmarks, ann, &commits, opts)
+        }
         ExportFormat::Html => render_export_html(&meta, &steps, &bookmarks, ann, &commits, opts),
     };
 
@@ -2723,7 +2765,12 @@ pub fn expand_context(
             params![&meta.session_id, st_id],
             |r| r.get(0),
         )
-        .with_context(|| format!("step_id '{st_id}' not found in session '{}'", meta.session_id))?
+        .with_context(|| {
+            format!(
+                "step_id '{st_id}' not found in session '{}'",
+                meta.session_id
+            )
+        })?
     } else {
         con.query_row(
             "SELECT coalesce(min(seq), 0) FROM steps WHERE session_id = ?",
@@ -2762,8 +2809,7 @@ pub fn expand_context(
         .bookmarks
         .into_iter()
         .filter(|b| {
-            b.session_id == meta.session_id
-                && b.seq.is_none_or(|s| s >= start_seq && s <= end_seq)
+            b.session_id == meta.session_id && b.seq.is_none_or(|s| s >= start_seq && s <= end_seq)
         })
         .map(|mut b| {
             b.note = sanitize_text(&b.note, opts.redact_secrets, opts.redact_home_paths);

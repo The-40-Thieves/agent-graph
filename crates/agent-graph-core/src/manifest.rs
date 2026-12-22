@@ -105,7 +105,9 @@ impl Plan {
 
 /// Compute a 16-char SHA-256 fingerprint over sorted table -> sorted column -> SQL type.
 #[must_use]
-pub fn schema_fingerprint(columns: &BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>) -> String {
+pub fn schema_fingerprint(
+    columns: &BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>,
+) -> String {
     let mut root_map = Map::new();
     for (table, cols) in columns {
         let mut col_map = Map::new();
@@ -117,7 +119,10 @@ pub fn schema_fingerprint(columns: &BTreeMap<&'static str, BTreeMap<&'static str
     let blob = py_json_dumps(&Value::Object(root_map));
     let mut hasher = Sha256::new();
     hasher.update(blob.as_bytes());
-    format!("{:x}", hasher.finalize()).chars().take(16).collect()
+    format!("{:x}", hasher.finalize())
+        .chars()
+        .take(16)
+        .collect()
 }
 
 fn clean_abs_path(path: &Path) -> PathBuf {
@@ -366,7 +371,8 @@ pub fn build_plan_with_env(
             if let Some(entry) = prior {
                 plan.changed += 1;
                 plan.stale_sessions.extend(entry.sessions.iter().cloned());
-                plan.stale_by_path.insert(key.clone(), entry.sessions.clone());
+                plan.stale_by_path
+                    .insert(key.clone(), entry.sessions.clone());
             } else {
                 plan.added += 1;
             }
@@ -517,7 +523,10 @@ pub fn build_plan_with_options(
             agent_files: listed,
             roots: roots.clone(),
             full: true,
-            reason: format!("redaction mode changed {} -> {redaction_mode}", m.redaction_mode),
+            reason: format!(
+                "redaction mode changed {} -> {redaction_mode}",
+                m.redaction_mode
+            ),
             ..Plan::default()
         };
     }
@@ -692,7 +701,8 @@ mod tests {
             );
         }
 
-        let at_risk = history_at_risk_without_db(&files, Some(&mirror), std::slice::from_ref(&kept));
+        let at_risk =
+            history_at_risk_without_db(&files, Some(&mirror), std::slice::from_ref(&kept));
         let mut expected = vec![
             ("claude_code".to_string(), Some(manifest_key(&gone))),
             ("codex".to_string(), Some(manifest_key(&mirrored))),
@@ -711,7 +721,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let gone = dir.join(OsStr::from_bytes(b"ag-\xff.jsonl"));
         let present = dir.join(OsStr::from_bytes(b"ag-\xfe.jsonl"));
-        assert_eq!(manifest_key(&gone), manifest_key(&present), "lossy keys collide");
+        assert_eq!(
+            manifest_key(&gone),
+            manifest_key(&present),
+            "lossy keys collide"
+        );
         let files = BTreeMap::from([(
             manifest_key(&gone),
             FileEntry {

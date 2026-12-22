@@ -14,7 +14,9 @@ use anyhow::{Context, bail};
 use chrono::{NaiveDate, NaiveDateTime, Utc};
 use duckdb::Connection as DuckConnection;
 use regex::Regex;
-use rusqlite::{Connection as SqlConnection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection as SqlConnection, OpenFlags, OptionalExtension, params, types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -40,7 +42,8 @@ static SKILL_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SKILL_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)"(?:skill|skill_name|name)"\s*:\s*"([A-Za-z0-9._:/-]+)""#).expect("valid regex")
+    Regex::new(r#"(?i)"(?:skill|skill_name|name)"\s*:\s*"([A-Za-z0-9._:/-]+)""#)
+        .expect("valid regex")
 });
 
 // ---------------------------------------------------------------------------
@@ -351,7 +354,11 @@ fn l2_normalize(vec: &[f32]) -> Vec<f32> {
     vec.iter()
         .map(|&x| {
             let v = f64::from(x);
-            if v.is_finite() { (v / norm) as f32 } else { 0.0 }
+            if v.is_finite() {
+                (v / norm) as f32
+            } else {
+                0.0
+            }
         })
         .collect()
 }
@@ -383,7 +390,12 @@ fn extract_skill_names_from_text(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-pub(crate) fn extract_skills_from_call(raw_tool: &str, tool_class: &str, arg_preview: &str, out: &mut BTreeSet<String>) {
+pub(crate) fn extract_skills_from_call(
+    raw_tool: &str,
+    tool_class: &str,
+    arg_preview: &str,
+    out: &mut BTreeSet<String>,
+) {
     extract_skill_names_from_text(arg_preview, out);
     if tool_class.eq_ignore_ascii_case("skill")
         || raw_tool.eq_ignore_ascii_case("skill")
@@ -686,7 +698,8 @@ fn db_generation(dcon: &DuckConnection) -> String {
 
 /// The JSON a memory scan config is stamped with, or "" for the default scan.
 fn memory_config_json(cfg: Option<&crate::inventory::MemoryScanConfig>) -> String {
-    cfg.and_then(|c| serde_json::to_string(c).ok()).unwrap_or_default()
+    cfg.and_then(|c| serde_json::to_string(c).ok())
+        .unwrap_or_default()
 }
 
 /// Sessions an in-place refresh adds or changes, and those it removes.
@@ -706,7 +719,8 @@ fn plan_incremental(
     custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
 ) -> Option<IncrementalScope> {
     let meta = read_meta_map(sql_con);
-    if meta.get("schema_version").map(String::as_str) != Some(SEARCH_INDEX_VERSION.to_string().as_str())
+    if meta.get("schema_version").map(String::as_str)
+        != Some(SEARCH_INDEX_VERSION.to_string().as_str())
         || db_gen.is_empty()
         || meta.get("db_generation").map(String::as_str) != Some(db_gen)
     {
@@ -717,16 +731,29 @@ fn plan_incremental(
     {
         return None;
     }
-    let custom = if custom_mem_cfg.is_some() { "true" } else { "false" };
-    if meta.get("memory_scan_config_custom").map(String::as_str).unwrap_or("false") != custom
-        || meta.get("memory_scan_config").map(String::as_str).unwrap_or("")
+    let custom = if custom_mem_cfg.is_some() {
+        "true"
+    } else {
+        "false"
+    };
+    if meta
+        .get("memory_scan_config_custom")
+        .map(String::as_str)
+        .unwrap_or("false")
+        != custom
+        || meta
+            .get("memory_scan_config")
+            .map(String::as_str)
+            .unwrap_or("")
             != memory_config_json(custom_mem_cfg)
     {
         return None;
     }
     let mut index_sigs: HashMap<String, String> = HashMap::new();
     {
-        let mut stmt = sql_con.prepare("SELECT session_id, sig FROM session_sigs").ok()?;
+        let mut stmt = sql_con
+            .prepare("SELECT session_id, sig FROM session_sigs")
+            .ok()?;
         let mut rows = stmt.query([]).ok()?;
         while let Ok(Some(r)) = rows.next() {
             index_sigs.insert(r.get(0).ok()?, r.get(1).ok()?);
@@ -780,7 +807,8 @@ fn delete_incremental_scope(
          DELETE FROM affected_sessions;",
     )?;
     {
-        let mut ins = tx.prepare("INSERT OR IGNORE INTO affected_sessions (session_id) VALUES (?1)")?;
+        let mut ins =
+            tx.prepare("INSERT OR IGNORE INTO affected_sessions (session_id) VALUES (?1)")?;
         for sid in scope.changed.iter().chain(scope.removed.iter()) {
             ins.execute([sid])?;
         }
@@ -812,7 +840,9 @@ fn delete_incremental_scope(
     )
     .context("removing changed sessions from docs_fts")?;
     tx.execute(
-        &format!("DELETE FROM doc_embeddings WHERE doc_id IN (SELECT doc_id FROM docs WHERE {DOC_SCOPE})"),
+        &format!(
+            "DELETE FROM doc_embeddings WHERE doc_id IN (SELECT doc_id FROM docs WHERE {DOC_SCOPE})"
+        ),
         [],
     )?;
     tx.execute(&format!("DELETE FROM docs WHERE {DOC_SCOPE}"), [])?;
@@ -960,9 +990,12 @@ fn populate_index_connection(
         delete_incremental_scope(&tx, sc, &mut cached_embs)?;
     }
     let first_doc_id: i64 =
-        tx.query_row("SELECT coalesce(max(doc_id), 0) + 1 FROM docs", [], |r| r.get(0))?;
+        tx.query_row("SELECT coalesce(max(doc_id), 0) + 1 FROM docs", [], |r| {
+            r.get(0)
+        })?;
     let mut next_doc_id = first_doc_id;
-    let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut n_reused = 0usize;
     let mut n_computed = 0usize;
     let mut final_dim = embed_dim;
@@ -1097,9 +1130,9 @@ fn populate_index_connection(
             let prev_failed = prev_step_id
                 .as_deref()
                 .is_some_and(|p| failed_step_ids.contains(p));
-            let native_failed = native_id
-                .as_deref()
-                .is_some_and(|nid| failed_native_calls.contains(&(session_id.clone(), nid.to_string())));
+            let native_failed = native_id.as_deref().is_some_and(|nid| {
+                failed_native_calls.contains(&(session_id.clone(), nid.to_string()))
+            });
             let text_looks_failed =
                 !text.is_empty() && crate::adapters::looks_failed_text(Some(&text));
             let has_failed_tool = meta.has_failed
@@ -1145,7 +1178,8 @@ fn populate_index_connection(
             ])?;
 
             if let Some(emb) = active_embedder {
-                if let Some((cdim, cvec)) = cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
+                if let Some((cdim, cvec)) =
+                    cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
                     && *cdim > 0
                     && cvec.len() == cdim * 4
                 {
@@ -1242,8 +1276,7 @@ fn populate_index_connection(
                     pending_embed.push((doc_id, content_hash, embed_input));
                 }
             } else if let Some(ref pmodel) = preserve_model
-                && let Some((cdim, cvec)) =
-                    cached_embs.get(&(pmodel.clone(), content_hash.clone()))
+                && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
                 && *cdim > 0
                 && cvec.len() == cdim * 4
             {
@@ -1377,7 +1410,9 @@ fn populate_index_connection(
         }
     }
 
-    let sessions_updated = scope.as_ref().map_or(0, |sc| sc.changed.len() + sc.removed.len());
+    let sessions_updated = scope
+        .as_ref()
+        .map_or(0, |sc| sc.changed.len() + sc.removed.len());
     if scope.is_some() {
         // The totals, not only this refresh's rows.
         let count = |sql: &str| -> anyhow::Result<usize> {
@@ -1423,11 +1458,7 @@ fn read_saved_custom_memory_config(
 }
 
 /// Check whether the SQLite FTS5 search index at `index_path` matches `db_path` and `embedder`.
-pub fn is_index_fresh(
-    index_path: &Path,
-    db_path: &Path,
-    embedder: Option<&dyn Embedder>,
-) -> bool {
+pub fn is_index_fresh(index_path: &Path, db_path: &Path, embedder: Option<&dyn Embedder>) -> bool {
     is_index_fresh_with_memory_config(index_path, db_path, embedder, None)
 }
 
@@ -1492,8 +1523,8 @@ pub fn is_index_fresh_with_memory_config(
     } else {
         None
     };
-    let current_mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, effective_cfg)
-        .unwrap_or_default();
+    let current_mem_fp =
+        crate::inventory::memory_inventory_fingerprint(db_path, effective_cfg).unwrap_or_default();
     meta.get("memory_fingerprint").map(String::as_str) == Some(current_mem_fp.as_str())
 }
 
@@ -1587,7 +1618,9 @@ fn recover_hot_journal(index_path: &Path) {
     }
     if let Ok(con) = SqlConnection::open(index_path) {
         let _ = con.busy_timeout(Duration::from_millis(10_000));
-        let _ = con.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0));
+        let _ = con.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        });
     }
 }
 
@@ -1646,9 +1679,7 @@ pub fn build_or_refresh_search_index_with_memory_config(
         bail!("DuckDB store does not exist at {}", db_path.display());
     }
 
-    if !force
-        && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
-    {
+    if !force && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg) {
         return fresh_index_stats(index_path, start);
     }
 
@@ -1661,9 +1692,7 @@ pub fn build_or_refresh_search_index_with_memory_config(
         .with_context(|| format!("locking search index {}", index_path.display()))?;
     recover_hot_journal(index_path);
     // Another process may have refreshed the index while this one waited for the lock.
-    if !force
-        && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg)
-    {
+    if !force && is_index_fresh_with_memory_config(index_path, db_path, embedder, custom_mem_cfg) {
         return fresh_index_stats(index_path, start);
     }
 
@@ -1753,7 +1782,15 @@ fn open_or_build_search_conn(
     }
     // Read-only parent directory fallback: build ephemeral in-memory index.
     let mut mem = SqlConnection::open_in_memory()?;
-    populate_index_connection(db_path, &mut mem, HashMap::new(), None, embedder, None, false)?;
+    populate_index_connection(
+        db_path,
+        &mut mem,
+        HashMap::new(),
+        None,
+        embedder,
+        None,
+        false,
+    )?;
     Ok(mem)
 }
 
@@ -1764,7 +1801,9 @@ fn index_schema_is_current(index_path: &Path) -> bool {
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     SqlConnection::open_with_flags(index_path, flags).is_ok_and(|con| {
-        read_meta_map(&con).get("schema_version").map(String::as_str)
+        read_meta_map(&con)
+            .get("schema_version")
+            .map(String::as_str)
             == Some(SEARCH_INDEX_VERSION.to_string().as_str())
     })
 }
@@ -2007,7 +2046,10 @@ fn compile_atom(atom: &QueryAtom, fuzzy_map: Option<&HashMap<String, Vec<String>
     }
 }
 
-fn compile_fts5_match(parsed: &ParsedQuery, fuzzy_map: Option<&HashMap<String, Vec<String>>>) -> Option<String> {
+fn compile_fts5_match(
+    parsed: &ParsedQuery,
+    fuzzy_map: Option<&HashMap<String, Vec<String>>>,
+) -> Option<String> {
     if parsed.positive.is_empty() {
         return None;
     }
@@ -2028,7 +2070,11 @@ fn compile_fts5_match(parsed: &ParsedQuery, fuzzy_map: Option<&HashMap<String, V
     if parsed.negated.is_empty() {
         return Some(pos_expr);
     }
-    let neg_parts: Vec<String> = parsed.negated.iter().map(|a| compile_atom(a, None)).collect();
+    let neg_parts: Vec<String> = parsed
+        .negated
+        .iter()
+        .map(|a| compile_atom(a, None))
+        .collect();
     let neg_expr = if neg_parts.len() == 1 {
         neg_parts[0].clone()
     } else {
@@ -2162,7 +2208,13 @@ fn make_highlighted_snippet(text: &str, terms: &[String], max_chars: usize) -> O
             {
                 best_match = match best_match {
                     None => Some((pos, candidate_end)),
-                    Some((bp, be)) => if pos < bp { Some((pos, candidate_end)) } else { Some((bp, be)) },
+                    Some((bp, be)) => {
+                        if pos < bp {
+                            Some((pos, candidate_end))
+                        } else {
+                            Some((bp, be))
+                        }
+                    }
                 };
             } else {
                 // Unicode fallback: find byte offset safely
@@ -2254,22 +2306,23 @@ pub fn compute_aggregations(hits: &[SearchHit]) -> SearchAggregations {
         }
     }
 
-    let finish = |m: HashMap<String, (usize, HashSet<String>)>, sort_by_key_desc: bool| -> Vec<AggBucket> {
-        let mut out: Vec<AggBucket> = m
-            .into_iter()
-            .map(|(k, (hits, sess))| AggBucket {
-                key: k,
-                hits,
-                sessions: sess.len(),
-            })
-            .collect();
-        if sort_by_key_desc {
-            out.sort_by(|a, b| b.key.cmp(&a.key));
-        } else {
-            out.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.key.cmp(&b.key)));
-        }
-        out
-    };
+    let finish =
+        |m: HashMap<String, (usize, HashSet<String>)>, sort_by_key_desc: bool| -> Vec<AggBucket> {
+            let mut out: Vec<AggBucket> = m
+                .into_iter()
+                .map(|(k, (hits, sess))| AggBucket {
+                    key: k,
+                    hits,
+                    sessions: sess.len(),
+                })
+                .collect();
+            if sort_by_key_desc {
+                out.sort_by(|a, b| b.key.cmp(&a.key));
+            } else {
+                out.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.key.cmp(&b.key)));
+            }
+            out
+        };
 
     SearchAggregations {
         total_matches: hits.len(),
@@ -2386,7 +2439,11 @@ fn build_filter_clauses(
     }
     if query.file_path.is_some() || query.file_paths.is_some() {
         let mut fkeys = Vec::new();
-        for fpath in query.file_path.iter().chain(query.file_paths.iter().flatten()) {
+        for fpath in query
+            .file_path
+            .iter()
+            .chain(query.file_paths.iter().flatten())
+        {
             let fkey = canonical_file_key(fpath);
             if !fkey.is_empty() && !fkeys.contains(&fkey) {
                 fkeys.push(fkey);
@@ -2696,7 +2753,11 @@ fn build_hit(
         source_path: doc.source_path,
         source_pruned: doc.source_pruned,
         text_len: doc.text_len,
-        text: if doc.text.is_empty() { None } else { Some(doc.text) },
+        text: if doc.text.is_empty() {
+            None
+        } else {
+            Some(doc.text)
+        },
         snippet,
         score,
         bm25_score,
@@ -2751,7 +2812,11 @@ fn apply_ranking_and_finalize(
         "recency" => {
             hits.sort_by(|a, b| {
                 b.ts.cmp(&a.ts)
-                    .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .then_with(|| a.session_id.cmp(&b.session_id))
                     .then_with(|| b.seq.cmp(&a.seq))
             });
@@ -2833,7 +2898,15 @@ pub fn search_index(
         let norm = c.trim().to_ascii_lowercase();
         if !matches!(
             norm.as_str(),
-            "" | "all" | "transcript" | "transcripts" | "memory" | "memories" | "instruction" | "instructions" | "knowledge" | "context"
+            "" | "all"
+                | "transcript"
+                | "transcripts"
+                | "memory"
+                | "memories"
+                | "instruction"
+                | "instructions"
+                | "knowledge"
+                | "context"
         ) {
             bail!("unsupported content scope '{}'", c);
         }
@@ -2959,98 +3032,101 @@ pub fn search_index(
                         }
                         Ok(_) => {
                             semantic_fallback = true;
-                            semantic_reason =
-                                Some("embedder returned empty vector batch; failed open to BM25".to_string());
+                            semantic_reason = Some(
+                                "embedder returned empty vector batch; failed open to BM25"
+                                    .to_string(),
+                            );
                         }
                         Err(e) => {
                             semantic_fallback = true;
-                            semantic_reason = Some(format!("embedder error ({e}); failed open to BM25"));
+                            semantic_reason =
+                                Some(format!("embedder error ({e}); failed open to BM25"));
                         }
                     }
                 }
             }
             _ => {
                 semantic_fallback = true;
-                semantic_reason =
-                    Some("embedder unavailable; failed open to BM25".to_string());
+                semantic_reason = Some("embedder unavailable; failed open to BM25".to_string());
             }
         }
     }
 
-    let (mode_applied, raw_hits, final_terms) = if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {
-        if mode_req == "semantic" {
-            let mut terms = parsed.highlight_terms.clone();
-            if terms.is_empty() {
-                terms.push(trimmed.to_string());
+    let (mode_applied, raw_hits, final_terms) =
+        if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {
+            if mode_req == "semantic" {
+                let mut terms = parsed.highlight_terms.clone();
+                if terms.is_empty() {
+                    terms.push(trimmed.to_string());
+                }
+                let hits = semantic_docs
+                    .into_iter()
+                    .map(|(doc, sim)| {
+                        let matched_in = vec!["semantic".to_string()];
+                        build_hit(doc, sim, None, Some(sim), matched_in, &terms)
+                    })
+                    .collect();
+                ("semantic".to_string(), hits, terms)
+            } else {
+                // Hybrid Reciprocal Rank Fusion over BM25 + semantic rankings
+                let mut by_id: HashMap<i64, RawDocRow> = HashMap::new();
+                let mut bm25_rank: HashMap<i64, (usize, f64)> = HashMap::new();
+                for (idx, doc) in lexical_docs.into_iter().enumerate() {
+                    let id = doc.doc_id;
+                    bm25_rank.insert(id, (idx + 1, doc.bm25_raw));
+                    by_id.entry(id).or_insert(doc);
+                }
+                let mut sem_rank: HashMap<i64, (usize, f64)> = HashMap::new();
+                for (idx, (doc, sim)) in semantic_docs.into_iter().enumerate() {
+                    let id = doc.doc_id;
+                    sem_rank.insert(id, (idx + 1, sim));
+                    by_id.entry(id).or_insert(doc);
+                }
+                let mut terms = parsed.highlight_terms.clone();
+                for fw in &fuzzy_rewrites {
+                    terms.extend(fw.expanded.iter().cloned());
+                }
+                let mut fused = Vec::with_capacity(by_id.len());
+                for (id, doc) in by_id {
+                    let (b_r, b_s) = bm25_rank
+                        .get(&id)
+                        .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
+                    let (s_r, s_s) = sem_rank
+                        .get(&id)
+                        .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
+                    let total_rrf = b_r + s_r;
+                    let mut matched_in = if b_s.is_some() {
+                        infer_doc_matched_in(&doc, &terms)
+                    } else {
+                        Vec::new()
+                    };
+                    if s_s.is_some() {
+                        matched_in.push("semantic".to_string());
+                    }
+                    fused.push(build_hit(doc, total_rrf, b_s, s_s, matched_in, &terms));
+                }
+                ("hybrid".to_string(), fused, terms)
             }
-            let hits = semantic_docs
-                .into_iter()
-                .map(|(doc, sim)| {
-                    let matched_in = vec!["semantic".to_string()];
-                    build_hit(doc, sim, None, Some(sim), matched_in, &terms)
-                })
-                .collect();
-            ("semantic".to_string(), hits, terms)
         } else {
-            // Hybrid Reciprocal Rank Fusion over BM25 + semantic rankings
-            let mut by_id: HashMap<i64, RawDocRow> = HashMap::new();
-            let mut bm25_rank: HashMap<i64, (usize, f64)> = HashMap::new();
-            for (idx, doc) in lexical_docs.into_iter().enumerate() {
-                let id = doc.doc_id;
-                bm25_rank.insert(id, (idx + 1, doc.bm25_raw));
-                by_id.entry(id).or_insert(doc);
-            }
-            let mut sem_rank: HashMap<i64, (usize, f64)> = HashMap::new();
-            for (idx, (doc, sim)) in semantic_docs.into_iter().enumerate() {
-                let id = doc.doc_id;
-                sem_rank.insert(id, (idx + 1, sim));
-                by_id.entry(id).or_insert(doc);
-            }
+            let applied = if matches!(mode_req.as_str(), "semantic" | "hybrid") {
+                "bm25_fallback".to_string()
+            } else {
+                "bm25".to_string()
+            };
             let mut terms = parsed.highlight_terms.clone();
             for fw in &fuzzy_rewrites {
                 terms.extend(fw.expanded.iter().cloned());
             }
-            let mut fused = Vec::with_capacity(by_id.len());
-            for (id, doc) in by_id {
-                let (b_r, b_s) = bm25_rank
-                    .get(&id)
-                    .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
-                let (s_r, s_s) = sem_rank
-                    .get(&id)
-                    .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
-                let total_rrf = b_r + s_r;
-                let mut matched_in = if b_s.is_some() {
-                    infer_doc_matched_in(&doc, &terms)
-                } else {
-                    Vec::new()
-                };
-                if s_s.is_some() {
-                    matched_in.push("semantic".to_string());
-                }
-                fused.push(build_hit(doc, total_rrf, b_s, s_s, matched_in, &terms));
-            }
-            ("hybrid".to_string(), fused, terms)
-        }
-    } else {
-        let applied = if matches!(mode_req.as_str(), "semantic" | "hybrid") {
-            "bm25_fallback".to_string()
-        } else {
-            "bm25".to_string()
+            let hits = lexical_docs
+                .into_iter()
+                .map(|doc| {
+                    let bm = doc.bm25_raw;
+                    let matched_in = infer_doc_matched_in(&doc, &terms);
+                    build_hit(doc, bm, Some(bm), None, matched_in, &terms)
+                })
+                .collect();
+            (applied, hits, terms)
         };
-        let mut terms = parsed.highlight_terms.clone();
-        for fw in &fuzzy_rewrites {
-            terms.extend(fw.expanded.iter().cloned());
-        }
-        let hits = lexical_docs
-            .into_iter()
-            .map(|doc| {
-                let bm = doc.bm25_raw;
-                let matched_in = infer_doc_matched_in(&doc, &terms);
-                build_hit(doc, bm, Some(bm), None, matched_in, &terms)
-            })
-            .collect();
-        (applied, hits, terms)
-    };
 
     let (hits, total_matches, has_more, aggs) =
         apply_ranking_and_finalize(raw_hits, &rank_by, now_secs, query);
@@ -3307,11 +3383,7 @@ impl Embedder for EvalSemanticEmbedder {
 fn summarize_eval_ranks(ranks: &[Option<usize>], latencies: &[f64]) -> EvalSuiteSummary {
     let n = ranks.len().max(1) as f64;
     let h1 = ranks.iter().filter(|r| **r == Some(1)).count() as f64 / n;
-    let r5 = ranks
-        .iter()
-        .filter(|r| r.is_some_and(|v| v <= 5))
-        .count() as f64
-        / n;
+    let r5 = ranks.iter().filter(|r| r.is_some_and(|v| v <= 5)).count() as f64 / n;
     let mrr = ranks
         .iter()
         .map(|r| r.map_or(0.0, |v| 1.0 / (v as f64)))
@@ -3830,7 +3902,9 @@ pub fn run_search_eval(
             new_query: SearchQuery {
                 query: "index builder".to_string(),
                 mode: "bm25".to_string(),
-                file_path: Some("E:/Projects/agent-graph/crates/agent-graph-core/src/search.rs".to_string()),
+                file_path: Some(
+                    "E:/Projects/agent-graph/crates/agent-graph-core/src/search.rs".to_string(),
+                ),
                 ..Default::default()
             },
             notes: "Graph-backed file scoping narrows directly to touching session.",
@@ -3879,7 +3953,12 @@ pub fn run_search_eval(
         let idx = default_search_index_path(ldb);
         let noop = NoopEmbedder;
         let emb_ref: &dyn Embedder = live_embedder.unwrap_or(&noop);
-        Some(build_or_refresh_search_index(ldb, &idx, Some(emb_ref), false)?)
+        Some(build_or_refresh_search_index(
+            ldb,
+            &idx,
+            Some(emb_ref),
+            false,
+        )?)
     } else {
         None
     };

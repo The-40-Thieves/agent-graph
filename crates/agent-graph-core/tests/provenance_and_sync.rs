@@ -1,8 +1,11 @@
+use agent_graph_core::Emit;
 use agent_graph_core::host::{
     ConfigRootRegistry, FileHistoryQuery, FileTouchRecord, HostContext, LocalDuckDbStore,
     RegisteredRoot, SessionFilter, SessionSummaryRecord, Store,
 };
-use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, build_plan_with_provenance, manifest_key};
+use agent_graph_core::manifest::{
+    MANIFEST_VERSION, Manifest, build_plan_with_provenance, manifest_key,
+};
 use agent_graph_core::mcp_service::{
     AnalyticsRequest, FileHistoryRequest, ListSessionsRequest, McpService, SearchRequest,
 };
@@ -17,7 +20,6 @@ use agent_graph_core::provenance::{
 use agent_graph_core::store::{
     delete_sessions, has_provenance_columns, load_full, migrate_in_place, read_counts,
 };
-use agent_graph_core::Emit;
 use anyhow::bail;
 use chrono::{NaiveDateTime, Utc};
 use duckdb::{AccessMode, Config, Connection};
@@ -364,7 +366,12 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         }],
         ..Default::default()
     };
-    apply_provenance(&mut remote_emit, &ProvenanceConfig::default(), "remote-linux", "local");
+    apply_provenance(
+        &mut remote_emit,
+        &ProvenanceConfig::default(),
+        "remote-linux",
+        "local",
+    );
     load_full(&remote_db, &[remote_emit], false).unwrap();
 
     // First additive pull from remote-linux -> pc-desktop
@@ -383,13 +390,15 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     let ctx = HostContext::standalone(tmp.path())
         .unwrap()
         .with_store(Arc::new(LocalDuckDbStore::new(pc_db.clone())))
-        .with_roots(Arc::new(ConfigRootRegistry::from_roots(vec![RegisteredRoot {
-            id: "demo".to_string(),
-            path: local_demo_str,
-            label: Some("Demo".to_string()),
-            allow_subjects: Vec::new(),
-            allow_inferred: true,
-        }])));
+        .with_roots(Arc::new(ConfigRootRegistry::from_roots(vec![
+            RegisteredRoot {
+                id: "demo".to_string(),
+                path: local_demo_str,
+                label: Some("Demo".to_string()),
+                allow_subjects: Vec::new(),
+                allow_inferred: true,
+            },
+        ])));
     let svc = McpService::new(ctx, None);
 
     // Joined file_history across pc-desktop & remote-linux!
@@ -399,9 +408,14 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ..Default::default()
     });
     assert!(fh_both.ok);
-    let touches = fh_both.data.as_ref().unwrap()["touches"].as_array().unwrap();
+    let touches = fh_both.data.as_ref().unwrap()["touches"]
+        .as_array()
+        .unwrap();
     assert_eq!(touches.len(), 2);
-    let srcs: Vec<&str> = touches.iter().map(|t| t["source_id"].as_str().unwrap()).collect();
+    let srcs: Vec<&str> = touches
+        .iter()
+        .map(|t| t["source_id"].as_str().unwrap())
+        .collect();
     assert!(srcs.contains(&"pc-desktop"));
     assert!(srcs.contains(&"remote-linux"));
 
@@ -413,7 +427,9 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ..Default::default()
     });
     assert!(fh_remote.ok);
-    let remote_touches = fh_remote.data.as_ref().unwrap()["touches"].as_array().unwrap();
+    let remote_touches = fh_remote.data.as_ref().unwrap()["touches"]
+        .as_array()
+        .unwrap();
     assert_eq!(remote_touches.len(), 1);
     assert_eq!(remote_touches[0]["source_id"], "remote-linux");
 
@@ -423,7 +439,9 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ..Default::default()
     });
     assert!(sess_remote.ok);
-    let sarr = sess_remote.data.as_ref().unwrap()["sessions"].as_array().unwrap();
+    let sarr = sess_remote.data.as_ref().unwrap()["sessions"]
+        .as_array()
+        .unwrap();
     assert_eq!(sarr.len(), 2);
     assert_eq!(sarr[0]["workspace_original"], "/home/ubuntu/projects/demo");
 
@@ -441,7 +459,9 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
     // Analytics by_source & stats CLI helper
     let analytics = svc.get_analytics(&AnalyticsRequest::default());
     assert!(analytics.ok);
-    let by_source = analytics.data.as_ref().unwrap()["by_source"].as_array().unwrap();
+    let by_source = analytics.data.as_ref().unwrap()["by_source"]
+        .as_array()
+        .unwrap();
     assert_eq!(by_source.len(), 2);
 
     let stats = read_source_stats(&pc_db, None, true).unwrap();
@@ -454,9 +474,8 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
     let tmp = TempDir::new().unwrap();
     let canon_tmp = std::fs::canonicalize(tmp.path()).unwrap();
     let tmp_root_str = canon_tmp.to_string_lossy();
-    let tmp_root = std::path::PathBuf::from(
-        tmp_root_str.strip_prefix(r"\\?\").unwrap_or(&tmp_root_str),
-    );
+    let tmp_root =
+        std::path::PathBuf::from(tmp_root_str.strip_prefix(r"\\?\").unwrap_or(&tmp_root_str));
 
     // 1. Live `.git` file worktree on disk pointing to main_repo/.git/worktrees/feat-a
     let main_repo = tmp_root.join("main-repo");
@@ -565,7 +584,10 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
                 step_id: None,
                 session_id: "wt-s-live".to_string(),
                 agent: "claude".to_string(),
-                path: format!("{}/src/mod.rs", explicit_wt.to_string_lossy().replace('\\', "/")),
+                path: format!(
+                    "{}/src/mod.rs",
+                    explicit_wt.to_string_lossy().replace('\\', "/")
+                ),
                 path_key: String::new(),
                 op: "edit".to_string(),
                 collection_method: "tool_arg".to_string(),
@@ -603,9 +625,9 @@ fn test_worktree_mappings_explicit_gitdir_and_ephemeral_shape() {
 
     // Both touches fold to identical main-repo path_key so file_history joins them!
     assert_eq!(emit.file_touches[0].path_key, emit.file_touches[1].path_key);
-    assert!(emit.file_touches[2]
-        .path_key
-        .starts_with(&path_key(&explicit_repo.to_string_lossy().replace('\\', "/"))));
+    assert!(emit.file_touches[2].path_key.starts_with(&path_key(
+        &explicit_repo.to_string_lossy().replace('\\', "/")
+    )));
 }
 
 struct MockRemoteClient {
@@ -749,7 +771,13 @@ fn test_federated_query_fallback_reverse_maps_and_surfaces_warnings() {
 
     // Verify reverse mapping passed native POSIX path to remote-linux
     let recorded = seen.lock().unwrap();
-    assert_eq!(recorded[0], ("remote-linux".to_string(), "/home/ubuntu/projects/demo/src/lib.rs".to_string()));
+    assert_eq!(
+        recorded[0],
+        (
+            "remote-linux".to_string(),
+            "/home/ubuntu/projects/demo/src/lib.rs".to_string()
+        )
+    );
 
     // Merged partial results from both local + remote-linux, plus warning for offline-box!
     assert_eq!(res.touches.len(), 2);
@@ -1238,7 +1266,10 @@ fn test_pull_remote_db_rejects_unsafe_inputs() {
         remote_bin: None,
     };
     let err = pull_remote_db(&bad_dir, tmp.path(), 5, SyncPullTransport::Scp).unwrap_err();
-    assert!(err.to_string().contains("invalid remote_out_dir for SSH transport"));
+    assert!(
+        err.to_string()
+            .contains("invalid remote_out_dir for SSH transport")
+    );
 }
 
 #[test]
@@ -1377,5 +1408,9 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
         ..resolved
     };
     let schema_err = sync_ducklake_pull(&local_db, &bad_schema, &prov, None, true).unwrap_err();
-    assert!(schema_err.to_string().contains("invalid ducklake SQL schema identifier"));
+    assert!(
+        schema_err
+            .to_string()
+            .contains("invalid ducklake SQL schema identifier")
+    );
 }

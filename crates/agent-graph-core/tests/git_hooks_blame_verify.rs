@@ -1,5 +1,7 @@
 use agent_graph_core::adapters::AGENT_CLAUDE;
-use agent_graph_core::git_anchor::{AnchorConfig, GIT_NOTES_REF, GitNotePayload, anchor_repo_commits};
+use agent_graph_core::git_anchor::{
+    AnchorConfig, GIT_NOTES_REF, GitNotePayload, anchor_repo_commits,
+};
 use agent_graph_core::git_hooks::{
     NoteSignatureStatus, VerifyPrOptions, blame_file, handle_post_commit, handle_post_rewrite,
     install_git_hooks, load_or_create_signing_key, uninstall_git_hooks, verify_pr_range,
@@ -184,7 +186,11 @@ fn install_and_uninstall_git_hooks_preserve_existing_custom_lines() {
     std::fs::create_dir_all(&hooks_abs).unwrap();
     let custom_line = "echo custom-existing-hook";
     let post_commit_path = hooks_abs.join("post-commit");
-    std::fs::write(&post_commit_path, format!("#!/usr/bin/env sh\n{custom_line}\n")).unwrap();
+    std::fs::write(
+        &post_commit_path,
+        format!("#!/usr/bin/env sh\n{custom_line}\n"),
+    )
+    .unwrap();
 
     let inst1 = install_git_hooks(&repo_dir, Some(&out_dir), None, true).unwrap();
     assert_eq!(inst1.installed_hooks, vec!["post-commit", "post-rewrite"]);
@@ -194,7 +200,10 @@ fn install_and_uninstall_git_hooks_preserve_existing_custom_lines() {
     let _inst2 = install_git_hooks(&repo_dir, Some(&out_dir), None, true).unwrap();
     let after_install = std::fs::read_to_string(&post_commit_path).unwrap();
     assert!(after_install.contains(custom_line));
-    assert_eq!(after_install.matches("# >>> agent-graph hook >>>").count(), 1);
+    assert_eq!(
+        after_install.matches("# >>> agent-graph hook >>>").count(),
+        1
+    );
     assert!(after_install.contains("git-hooks post-commit"));
     assert!(after_install.contains("--sign"));
 
@@ -236,10 +245,12 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
     let feat_sha = commit_with_message(&repo_dir, "feat(billing): add tax helper");
 
     let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
-    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
-    let feat_ts = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &feat_sha]))
-        .unwrap()
-        .naive_utc();
+    let repo_str =
+        normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let feat_ts =
+        DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &feat_sha]))
+            .unwrap()
+            .naive_utc();
 
     let db_path = out_dir.join("agentgraph.duckdb");
     seed_session_for_edit(
@@ -279,7 +290,10 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
     assert_eq!(blame.unknown_lines, 0);
 
     assert_eq!(blame.lines[0].author_kind, "human");
-    assert_eq!(blame.lines[0].signature_status, NoteSignatureStatus::Unsigned);
+    assert_eq!(
+        blame.lines[0].signature_status,
+        NoteSignatureStatus::Unsigned
+    );
     assert_eq!(blame.lines[1].author_kind, "agent");
     assert_eq!(blame.lines[1].session_id.as_deref(), Some("sess-billing-1"));
     assert_eq!(blame.lines[1].model.as_deref(), Some("claude-sonnet-4-5"));
@@ -290,9 +304,15 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
             .unwrap_or_default()
             .contains("apply_tax")
     );
-    assert_eq!(blame.lines[1].signature_status, NoteSignatureStatus::Verified);
+    assert_eq!(
+        blame.lines[1].signature_status,
+        NoteSignatureStatus::Verified
+    );
     assert_eq!(blame.lines[4].author_kind, "human");
-    assert_eq!(blame.lines[4].signature_status, NoteSignatureStatus::Verified);
+    assert_eq!(
+        blame.lines[4].signature_status,
+        NoteSignatureStatus::Verified
+    );
 
     // Blame line slice (lines 2..3)
     let sliced = blame_file(
@@ -319,7 +339,11 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
         },
     )
     .unwrap();
-    assert!(pass_rep.passed, "violations: {:?}", pass_rep.policy_violations);
+    assert!(
+        pass_rep.passed,
+        "violations: {:?}",
+        pass_rep.policy_violations
+    );
     assert_eq!(pass_rep.verified_commits, 1);
     assert_eq!(pass_rep.agent_lines, 2);
 
@@ -362,11 +386,18 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
     );
 
     // Tamper with note JSON -> verify-pr catches InvalidSignature
-    let note_raw = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &feat_sha]);
+    let note_raw = git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &feat_sha],
+    );
     let mut payload: GitNotePayload = serde_json::from_str(&note_raw).unwrap();
     payload.sessions[0].agent_lines = 999;
     let tampered_path = tmp.path().join("tampered_note.json");
-    std::fs::write(&tampered_path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_string_pretty(&payload).unwrap(),
+    )
+    .unwrap();
     git(
         &repo_dir,
         &[
@@ -426,7 +457,10 @@ fn post_commit_blame_and_verify_pr_enforce_signatures_and_protected_paths() {
     );
 
     // Copy validly signed note from feat_sha onto unsigned_sha -> cross-commit replay must fail!
-    let valid_feat_note = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &feat_sha]);
+    let valid_feat_note = git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &feat_sha],
+    );
     let replay_note_path = tmp.path().join("replay_note.json");
     std::fs::write(&replay_note_path, valid_feat_note).unwrap();
     git(
@@ -477,7 +511,8 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     let base_sha = commit_with_message(&repo_dir, "chore: base");
 
     let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
-    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let repo_str =
+        normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
     let db_path = out_dir.join("agentgraph.duckdb");
 
     // Commit 1 attributed to sess-a
@@ -485,9 +520,10 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     std::fs::write(&mod_a, format!("// a header\n{line_a}\n")).unwrap();
     git(&repo_dir, &["add", "src/a.rs"]);
     let sha_a = commit_with_message(&repo_dir, "feat: add a");
-    let dt_a = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &sha_a]))
-        .unwrap()
-        .naive_utc();
+    let dt_a =
+        DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &sha_a]))
+            .unwrap()
+            .naive_utc();
     seed_session_for_edit(
         &db_path,
         &repo_str,
@@ -504,9 +540,10 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     std::fs::write(&mod_b, format!("// b header\n{line_b}\n")).unwrap();
     git(&repo_dir, &["add", "src/b.rs"]);
     let sha_b = commit_with_message(&repo_dir, "feat: add b");
-    let dt_b = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &sha_b]))
-        .unwrap()
-        .naive_utc();
+    let dt_b =
+        DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &sha_b]))
+            .unwrap()
+            .naive_utc();
     seed_session_for_edit(
         &db_path,
         &repo_str,
@@ -519,7 +556,11 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&sha_b), true).unwrap();
 
     // Test amend carry on sha_b (prepend a comment line so line_b shifts down by 1!)
-    std::fs::write(&mod_b, format!("// shifted header\n// b header\n{line_b}\n")).unwrap();
+    std::fs::write(
+        &mod_b,
+        format!("// shifted header\n// b header\n{line_b}\n"),
+    )
+    .unwrap();
     git(&repo_dir, &["add", "src/b.rs"]);
     git(&repo_dir, &["commit", "--amend", "--no-edit"]);
     let amended_b = git(&repo_dir, &["rev-parse", "HEAD"]);
@@ -544,14 +585,20 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     .unwrap();
     assert_eq!(blame_amended.lines[2].author_kind, "agent");
     assert_eq!(blame_amended.lines[2].session_id.as_deref(), Some("sess-b"));
-    assert_eq!(blame_amended.lines[2].signature_status, NoteSignatureStatus::Verified);
+    assert_eq!(
+        blame_amended.lines[2].signature_status,
+        NoteSignatureStatus::Verified
+    );
 
     // Now simulate many-to-one squash of (sha_a + amended_b) into one commit
     git(&repo_dir, &["reset", "--soft", &base_sha]);
     let squashed = commit_with_message(&repo_dir, "feat: squashed a + b");
     let squash_rep = handle_post_rewrite(
         &repo_dir,
-        &[(sha_a.clone(), squashed.clone()), (amended_b.clone(), squashed.clone())],
+        &[
+            (sha_a.clone(), squashed.clone()),
+            (amended_b.clone(), squashed.clone()),
+        ],
         Some(&out_dir),
         true,
     )
@@ -559,7 +606,10 @@ fn post_rewrite_carries_and_merges_attribution_across_amend_and_squash() {
     assert_eq!(squash_rep.target_commits_updated, 1);
     assert_eq!(squash_rep.sessions_carried, 2);
 
-    let note_raw = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &squashed]);
+    let note_raw = git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &squashed],
+    );
     let note: GitNotePayload = serde_json::from_str(&note_raw).unwrap();
     assert_eq!(note.sessions.len(), 2);
     assert!(note.rewrite_from.contains(&sha_a));
@@ -593,7 +643,8 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     git(&repo_dir, &["config", "user.name", "Dev"]);
 
     // 1. Missing HOOK_END_MARK keeps user commands below HOOK_START_MARK intact.
-    let hooks_dir_raw = Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
+    let hooks_dir_raw =
+        Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
     let hooks_abs = if hooks_dir_raw.is_absolute() {
         hooks_dir_raw
     } else {
@@ -633,10 +684,12 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     let pp_sha = commit_with_message(&repo_dir, "feat: add ++counter line");
 
     let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
-    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
-    let pp_dt = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &pp_sha]))
-        .unwrap()
-        .naive_utc();
+    let repo_str =
+        normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let pp_dt =
+        DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &pp_sha]))
+            .unwrap()
+            .naive_utc();
     let db_path = out_dir.join("agentgraph.duckdb");
     let emit_pp = build_session_edit_emit(
         &repo_str,
@@ -688,7 +741,10 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     assert_eq!(zero_hit.human_lines, 0);
 
     // 3. `anchor --write-notes` must preserve signed notes and unparseable raw notes.
-    let pp_raw_before = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha]);
+    let pp_raw_before = git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha],
+    );
     anchor_repo_commits(
         &db_path,
         &AnchorConfig {
@@ -698,7 +754,10 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
         },
     )
     .unwrap();
-    let pp_raw_after = git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha]);
+    let pp_raw_after = git(
+        &repo_dir,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &pp_sha],
+    );
     assert_eq!(pp_raw_after, pp_raw_before);
     let verify_after_anchor = verify_pr_range(
         &repo_dir,
@@ -737,7 +796,10 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     )
     .unwrap();
     assert_eq!(
-        git(&repo_dir, &["notes", "--ref", GIT_NOTES_REF, "show", &base_sha]),
+        git(
+            &repo_dir,
+            &["notes", "--ref", GIT_NOTES_REF, "show", &base_sha]
+        ),
         "custom-legacy-unparseable-note"
     );
 
@@ -745,15 +807,20 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     let amend_agent_line = "pub fn amend_agent_added() -> i32 { 99 }";
     std::fs::write(
         &cpp_file,
-        format!("// base\n{manual_line}\n{plus_plus_line}\n{after_plus_line}\n{amend_agent_line}\n"),
+        format!(
+            "// base\n{manual_line}\n{plus_plus_line}\n{after_plus_line}\n{amend_agent_line}\n"
+        ),
     )
     .unwrap();
     git(&repo_dir, &["add", "src/billing/core.rs"]);
     git(&repo_dir, &["commit", "--amend", "--no-edit"]);
     let amended_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
-    let amend_dt = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &amended_sha]))
-        .unwrap()
-        .naive_utc();
+    let amend_dt = DateTime::parse_from_rfc3339(&git(
+        &repo_dir,
+        &["show", "-s", "--format=%cI", &amended_sha],
+    ))
+    .unwrap()
+    .naive_utc();
     seed_session_for_edit(
         &db_path,
         &repo_str,
@@ -803,8 +870,7 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     .unwrap();
     assert!(!utf8_verify.passed);
     assert!(
-        utf8_verify
-            .commits[0]
+        utf8_verify.commits[0]
             .protected_files_hit
             .iter()
             .any(|p| p == "src/billing/café.rs")
@@ -817,7 +883,10 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     git(&repo_dir, &["add", "src/side.rs"]);
     commit_with_message(&repo_dir, "feat: side change");
     git(&repo_dir, &["checkout", &main_branch]);
-    git(&repo_dir, &["merge", "--no-ff", "--no-commit", "side-branch"]);
+    git(
+        &repo_dir,
+        &["merge", "--no-ff", "--no-commit", "side-branch"],
+    );
     std::fs::write(
         repo_dir.join("src/billing/merge_only.rs"),
         "pub fn sneak_in_merge() -> i32 { 1 }\n",
@@ -837,13 +906,12 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     )
     .unwrap();
     assert!(!merge_verify.passed);
-    assert!(
-        merge_verify
-            .commits
-            .iter()
-            .any(|c| c.commit_sha == merge_sha
-                && c.protected_files_hit.iter().any(|p| p == "src/billing/merge_only.rs"))
-    );
+    assert!(merge_verify.commits.iter().any(|c| {
+        c.commit_sha == merge_sha
+            && c.protected_files_hit
+                .iter()
+                .any(|p| p == "src/billing/merge_only.rs")
+    }));
 
     // Root commit checked against an unrelated branch (git log base..orphan evaluates orphan root commit)
     git(&repo_dir, &["checkout", "--orphan", "orphan-root"]);
@@ -868,13 +936,12 @@ fn review_regressions_unclosed_hook_plus_plus_lines_zero_hit_utf8_merge_root_and
     )
     .unwrap();
     assert!(!root_verify.passed);
-    assert!(
-        root_verify
-            .commits
-            .iter()
-            .any(|c| c.commit_sha == root_sha
-                && c.protected_files_hit.iter().any(|p| p == "src/billing/root_only.rs"))
-    );
+    assert!(root_verify.commits.iter().any(|c| {
+        c.commit_sha == root_sha
+            && c.protected_files_hit
+                .iter()
+                .any(|p| p == "src/billing/root_only.rs")
+    }));
 }
 
 #[test]
@@ -896,7 +963,8 @@ fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
 
     // 1. Relative out_dir passed to install_git_hooks is absolutized inside the hook script
     install_git_hooks(&repo_dir, Some(Path::new("rel-store")), None, false).unwrap();
-    let hooks_dir_raw = Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
+    let hooks_dir_raw =
+        Path::new(&git(&repo_dir, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
     let hooks_abs = if hooks_dir_raw.is_absolute() {
         hooks_dir_raw
     } else {
@@ -922,10 +990,12 @@ fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
     git(&repo_dir, &["add", "src/billing/café.rs"]);
     let utf8_sha = commit_with_message(&repo_dir, "feat: add latte");
     let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
-    let repo_str = normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
-    let dt_utf8 = DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &utf8_sha]))
-        .unwrap()
-        .naive_utc();
+    let repo_str =
+        normalize_path(Some(&canon_repo.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let dt_utf8 =
+        DateTime::parse_from_rfc3339(&git(&repo_dir, &["show", "-s", "--format=%cI", &utf8_sha]))
+            .unwrap()
+            .naive_utc();
     let db_path = out_dir.join("agentgraph.duckdb");
     seed_session_for_edit(
         &db_path,
@@ -936,7 +1006,8 @@ fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
         utf8_agent_line,
         dt_utf8,
     );
-    let post_rep = handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&utf8_sha), true).unwrap();
+    let post_rep =
+        handle_post_commit(&repo_dir, &db_path, &out_dir, Some(&utf8_sha), true).unwrap();
     assert_eq!(post_rep.agent_lines, 1);
 
     let signer = load_or_create_signing_key(&out_dir).unwrap();
@@ -950,7 +1021,10 @@ fn codex_r2_empty_subject_utf8_attribution_and_relative_hook_out_dir() {
     )
     .unwrap();
     assert_eq!(blame_utf8.lines[1].author_kind, "agent");
-    assert_eq!(blame_utf8.lines[1].signature_status, NoteSignatureStatus::Verified);
+    assert_eq!(
+        blame_utf8.lines[1].signature_status,
+        NoteSignatureStatus::Verified
+    );
 
     // 3. Unsigned commit with an EMPTY commit message cannot bypass verify_pr_range
     std::fs::write(
@@ -1005,7 +1079,11 @@ fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_n
     git(&repo_dir, &["config", "user.name", "Dev"]);
 
     let target = repo_dir.join("src/legacy.rs");
-    std::fs::write(&target, "pub fn mixed_agent() -> i32 { 1 }\npub fn mixed_human() -> i32 { 2 }\n").unwrap();
+    std::fs::write(
+        &target,
+        "pub fn mixed_agent() -> i32 { 1 }\npub fn mixed_human() -> i32 { 2 }\n",
+    )
+    .unwrap();
     git(&repo_dir, &["add", "src/legacy.rs"]);
     let mixed_sha = commit_with_message(&repo_dir, "feat: mixed legacy commit");
 
@@ -1028,7 +1106,11 @@ fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_n
         attestation: None,
     };
     let mixed_path = tmp.path().join("mixed_note.json");
-    std::fs::write(&mixed_path, serde_json::to_string_pretty(&mixed_note).unwrap()).unwrap();
+    std::fs::write(
+        &mixed_path,
+        serde_json::to_string_pretty(&mixed_note).unwrap(),
+    )
+    .unwrap();
     git(
         &repo_dir,
         &[
@@ -1065,7 +1147,11 @@ fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_n
         attestation: None,
     };
     let pure_path = tmp.path().join("pure_note.json");
-    std::fs::write(&pure_path, serde_json::to_string_pretty(&pure_note).unwrap()).unwrap();
+    std::fs::write(
+        &pure_path,
+        serde_json::to_string_pretty(&pure_note).unwrap(),
+    )
+    .unwrap();
     git(
         &repo_dir,
         &[
@@ -1088,7 +1174,10 @@ fn blame_reports_unknown_for_mixed_legacy_note_and_agent_for_pure_agent_legacy_n
     let pure_blame = blame_file(&repo_dir, "src/pure_legacy.rs", None, None, None, &[]).unwrap();
     assert_eq!(pure_blame.agent_lines, 1);
     assert_eq!(pure_blame.lines[0].author_kind, "agent");
-    assert_eq!(pure_blame.lines[0].session_id.as_deref(), Some("sess-pure-legacy"));
+    assert_eq!(
+        pure_blame.lines[0].session_id.as_deref(),
+        Some("sess-pure-legacy")
+    );
 }
 
 fn hooks_dir_of(repo_dir: &Path) -> std::path::PathBuf {
@@ -1117,9 +1206,18 @@ fn install_refuses_a_python_hook_and_leaves_both_hooks_untouched() {
     let err = install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("python3"), "{msg}");
-    assert!(msg.contains("git-hooks post-commit"), "the message names the command to run: {msg}");
-    assert_eq!(std::fs::read_to_string(hooks.join("post-commit")).unwrap(), python_hook);
-    assert!(!hooks.join("post-rewrite").exists(), "nothing is written when one hook is refused");
+    assert!(
+        msg.contains("git-hooks post-commit"),
+        "the message names the command to run: {msg}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(hooks.join("post-commit")).unwrap(),
+        python_hook
+    );
+    assert!(
+        !hooks.join("post-rewrite").exists(),
+        "nothing is written when one hook is refused"
+    );
 }
 
 #[test]
@@ -1131,7 +1229,11 @@ fn install_puts_the_block_before_an_early_exit_in_a_shell_hook() {
     std::fs::create_dir_all(&repo_dir).unwrap();
     git(&repo_dir, &["init"]);
     let hooks = hooks_dir_of(&repo_dir);
-    std::fs::write(hooks.join("post-commit"), "#!/bin/bash\necho before\nexit 0\n").unwrap();
+    std::fs::write(
+        hooks.join("post-commit"),
+        "#!/bin/bash\necho before\nexit 0\n",
+    )
+    .unwrap();
     std::fs::write(hooks.join("post-rewrite"), "echo no-shebang\n").unwrap();
 
     install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap();
@@ -1142,9 +1244,15 @@ fn install_puts_the_block_before_an_early_exit_in_a_shell_hook() {
     assert!(post_commit.contains("echo before"));
 
     let post_rewrite = std::fs::read_to_string(hooks.join("post-rewrite")).unwrap();
-    assert!(post_rewrite.starts_with("#!"), "a shebang is added: {post_rewrite}");
+    assert!(
+        post_rewrite.starts_with("#!"),
+        "a shebang is added: {post_rewrite}"
+    );
     assert!(post_rewrite.contains("echo no-shebang"));
-    assert!(post_rewrite.find("# >>> agent-graph hook >>>").unwrap() < post_rewrite.find("echo no-shebang").unwrap());
+    assert!(
+        post_rewrite.find("# >>> agent-graph hook >>>").unwrap()
+            < post_rewrite.find("echo no-shebang").unwrap()
+    );
 
     uninstall_git_hooks(&repo_dir).unwrap();
     let restored = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
@@ -1207,7 +1315,11 @@ fn an_existing_post_rewrite_hook_still_reads_the_rewritten_commits() {
     git(&repo_dir, &["config", "user.name", "t"]);
     git(&repo_dir, &["config", "commit.gpgsign", "false"]);
     let hooks = hooks_dir_of(&repo_dir);
-    std::fs::write(hooks.join("post-rewrite"), "#!/bin/sh\ncat > rewrite-input.txt\n").unwrap();
+    std::fs::write(
+        hooks.join("post-rewrite"),
+        "#!/bin/sh\ncat > rewrite-input.txt\n",
+    )
+    .unwrap();
     // A stand-in for agent-graph that drains stdin, as the real post-rewrite handler does.
     let fake_bin = tmp.path().join("fake-agent-graph");
     std::fs::write(&fake_bin, "#!/bin/sh\ncat >/dev/null\n").unwrap();
@@ -1244,5 +1356,8 @@ fn a_failed_second_hook_write_puts_the_first_hook_back() {
     std::fs::create_dir_all(hooks.join("post-rewrite")).unwrap();
 
     install_git_hooks(&repo_dir, Some(&out_dir), None, false).unwrap_err();
-    assert_eq!(std::fs::read_to_string(hooks.join("post-commit")).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(hooks.join("post-commit")).unwrap(),
+        original
+    );
 }

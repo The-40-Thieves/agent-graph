@@ -62,17 +62,62 @@ fn fancy_find_all(text: &str, pattern: &FancyRegex) -> Vec<(usize, usize)> {
 }
 
 pub const CODE_EXT: &[&str] = &[
-    "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "kt", "cs", "rb", "php",
-    "swift", "c", "h", "cpp", "hpp", "sh", "bash", "ps1", "psm1", "sql", "html", "css", "scss",
-    "md", "mdx", "json", "yaml", "yml", "toml", "ini", "cfg", "env", "txt", "ipynb", "vue",
-    "svelte", "astro", "proto", "graphql", "tf", "tfvars", "dockerfile", "makefile", "lock",
-    "xml", "csv",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "rs",
+    "go",
+    "java",
+    "kt",
+    "cs",
+    "rb",
+    "php",
+    "swift",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "sh",
+    "bash",
+    "ps1",
+    "psm1",
+    "sql",
+    "html",
+    "css",
+    "scss",
+    "md",
+    "mdx",
+    "json",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "env",
+    "txt",
+    "ipynb",
+    "vue",
+    "svelte",
+    "astro",
+    "proto",
+    "graphql",
+    "tf",
+    "tfvars",
+    "dockerfile",
+    "makefile",
+    "lock",
+    "xml",
+    "csv",
 ];
 
 const EXTRA_TRIM_EXT: &[&str] = &[
     "exe", "dll", "bat", "cmd", "msi", "zip", "gz", "tar", "log", "pdf", "png", "jpg", "jpeg",
-    "svg", "gif", "ico", "ttf", "woff", "woff2", "db", "sqlite", "parquet", "duckdb", "wav",
-    "mp3", "mp4", "bin", "so", "dylib",
+    "svg", "gif", "ico", "ttf", "woff", "woff2", "db", "sqlite", "parquet", "duckdb", "wav", "mp3",
+    "mp4", "bin", "so", "dylib",
 ];
 
 struct PathRegexes {
@@ -221,10 +266,10 @@ pub fn normalize_path(raw: Option<&str>) -> Option<String> {
     let r = rx();
     if r.file_uri.is_match(&text) {
         let stripped = r.file_uri.replace(&text, "");
-        text = percent_decode_str(&stripped).decode_utf8_lossy().into_owned();
-        if !r.win_drive.is_match(&text)
-            && !text.starts_with('/')
-            && !r.proto_colon.is_match(&text)
+        text = percent_decode_str(&stripped)
+            .decode_utf8_lossy()
+            .into_owned();
+        if !r.win_drive.is_match(&text) && !text.starts_with('/') && !r.proto_colon.is_match(&text)
         {
             text.insert(0, '/');
         }
@@ -355,7 +400,10 @@ pub fn mined_path_is_credible(path: &str) -> bool {
         .and_then(|m| m.as_str().chars().next());
 
     if let Some(letter) = drive {
-        if path.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+        if path
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
             return false;
         }
         if cfg!(windows) && !live_drives().contains(&letter.to_ascii_lowercase()) {
@@ -414,7 +462,11 @@ fn split_escaped_newline(raw: &str) -> &str {
     raw
 }
 
-fn blank_fancy_matches(text: &str, pattern: &FancyRegex, trim_words: bool) -> (String, Vec<String>) {
+fn blank_fancy_matches(
+    text: &str,
+    pattern: &FancyRegex,
+    trim_words: bool,
+) -> (String, Vec<String>) {
     let ranges = fancy_find_all(text, pattern);
     let found: Vec<String> = ranges
         .iter()
@@ -700,7 +752,10 @@ mod tests {
         }
         for (path, needs_absent) in rejects {
             if needs_absent {
-                assert!(!Path::new(&path).exists(), "fixture {path} exists unexpectedly");
+                assert!(
+                    !Path::new(&path).exists(),
+                    "fixture {path} exists unexpectedly"
+                );
             }
             assert!(!mined_path_is_credible(&path), "KEPT junk {path}");
         }
@@ -759,10 +814,15 @@ mod tests {
             .collect();
         assert!(mined.contains(&real_posix), "got {mined:?}");
 
-        let rel_hdr: Vec<_> = mine_paths(Some("*** Update File: C#/Program.cs"), "unknown", 40, "prose")
-            .into_iter()
-            .map(|(p, _, _)| p)
-            .collect();
+        let rel_hdr: Vec<_> = mine_paths(
+            Some("*** Update File: C#/Program.cs"),
+            "unknown",
+            40,
+            "prose",
+        )
+        .into_iter()
+        .map(|(p, _, _)| p)
+        .collect();
         assert!(rel_hdr.contains(&"C#/Program.cs".to_string()));
 
         let env = format!("*** Update File: {real_posix}");
@@ -785,7 +845,11 @@ mod tests {
 
         let want = "work/repo/run_analysis_tests.py";
         let cases = [
-            (format!("*** Update File: {want}\\n@@\\n+pass"), want, "edit"),
+            (
+                format!("*** Update File: {want}\\n@@\\n+pass"),
+                want,
+                "edit",
+            ),
             (format!("*** Update File: {want}\n@@\n+pass"), want, "edit"),
             (
                 "*** Add File: C:\\\\Users\\\\alice\\\\new\\\\x.ts\\n+pass".to_string(),

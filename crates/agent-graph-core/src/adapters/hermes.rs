@@ -91,23 +91,91 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
 
     let sel_s = [
         "id",
-        if s_cols.contains("thread_id") { "thread_id" } else { "NULL" },
-        if s_cols.contains("session_key") { "session_key" } else { "NULL" },
-        if s_cols.contains("title") { "title" } else { "NULL" },
-        if s_cols.contains("display_name") { "display_name" } else { "NULL" },
-        if s_cols.contains("model") { "model" } else { "NULL" },
-        if s_cols.contains("cwd") { "cwd" } else { "NULL" },
-        if s_cols.contains("git_repo_root") { "git_repo_root" } else { "NULL" },
-        if s_cols.contains("git_branch") { "git_branch" } else { "NULL" },
-        if s_cols.contains("parent_session_id") { "parent_session_id" } else { "NULL" },
-        if s_cols.contains("started_at") { "started_at" } else { "NULL" },
-        if s_cols.contains("ended_at") { "ended_at" } else { "NULL" },
-        if s_cols.contains("last_activity_at") { "last_activity_at" } else { "NULL" },
-        if s_cols.contains("input_tokens") { "input_tokens" } else { "NULL" },
-        if s_cols.contains("output_tokens") { "output_tokens" } else { "NULL" },
-        if s_cols.contains("cache_read_tokens") { "cache_read_tokens" } else { "NULL" },
-        if s_cols.contains("cache_write_tokens") { "cache_write_tokens" } else { "NULL" },
-        if s_cols.contains("archived") { "archived" } else { "0" },
+        if s_cols.contains("thread_id") {
+            "thread_id"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("session_key") {
+            "session_key"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("title") {
+            "title"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("display_name") {
+            "display_name"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("model") {
+            "model"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("cwd") {
+            "cwd"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("git_repo_root") {
+            "git_repo_root"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("git_branch") {
+            "git_branch"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("parent_session_id") {
+            "parent_session_id"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("started_at") {
+            "started_at"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("ended_at") {
+            "ended_at"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("last_activity_at") {
+            "last_activity_at"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("input_tokens") {
+            "input_tokens"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("output_tokens") {
+            "output_tokens"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("cache_read_tokens") {
+            "cache_read_tokens"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("cache_write_tokens") {
+            "cache_write_tokens"
+        } else {
+            "NULL"
+        },
+        if s_cols.contains("archived") {
+            "archived"
+        } else {
+            "0"
+        },
     ];
     let sess_sql = format!(
         "SELECT {} FROM sessions ORDER BY started_at, id",
@@ -176,13 +244,41 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             "session_id",
             if m_cols.contains("id") { "id" } else { "rowid" },
             "role",
-            if m_cols.contains("content") { "coalesce(content, '')" } else { "''" },
-            if m_cols.contains("tool_call_id") { "tool_call_id" } else { "NULL" },
-            if m_cols.contains("tool_calls") { "tool_calls" } else { "NULL" },
-            if m_cols.contains("tool_name") { "tool_name" } else { "NULL" },
-            if m_cols.contains("timestamp") { "timestamp" } else { "NULL" },
-            if m_cols.contains("token_count") { "token_count" } else { "NULL" },
-            if m_cols.contains("reasoning") { "reasoning" } else { "NULL" },
+            if m_cols.contains("content") {
+                "coalesce(content, '')"
+            } else {
+                "''"
+            },
+            if m_cols.contains("tool_call_id") {
+                "tool_call_id"
+            } else {
+                "NULL"
+            },
+            if m_cols.contains("tool_calls") {
+                "tool_calls"
+            } else {
+                "NULL"
+            },
+            if m_cols.contains("tool_name") {
+                "tool_name"
+            } else {
+                "NULL"
+            },
+            if m_cols.contains("timestamp") {
+                "timestamp"
+            } else {
+                "NULL"
+            },
+            if m_cols.contains("token_count") {
+                "token_count"
+            } else {
+                "NULL"
+            },
+            if m_cols.contains("reasoning") {
+                "reasoning"
+            } else {
+                "NULL"
+            },
         ];
         let msg_sql = format!(
             "SELECT {} FROM messages ORDER BY session_id, {ord}, rowid",
@@ -199,8 +295,8 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let Ok(sid) = r.get::<_, String>(0) else {
                 continue;
             };
-            let native_id = sql_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
-                .unwrap_or_default();
+            let native_id =
+                sql_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null)).unwrap_or_default();
             let role: String = r.get(2).unwrap_or_else(|_| "event".to_string());
             let content: String = r.get(3).unwrap_or_default();
             let tool_call_id = sql_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
@@ -334,7 +430,9 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     let args_val = func
                         .get("arguments")
                         .map(|v| match v {
-                            Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| v.clone()),
+                            Value::String(s) => {
+                                serde_json::from_str(s).unwrap_or_else(|_| v.clone())
+                            }
                             other => other.clone(),
                         })
                         .unwrap_or(Value::Null);
@@ -411,7 +509,10 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         let project = hs.cwd.as_deref().and_then(|c| normalize_path(Some(c)));
         resolve_relative(&mut sub, project.as_deref());
         let project_key = project.as_deref().map(path_key);
-        let parent_sid = hs.parent_session_id.as_deref().map(|p| format!("hermes:{p}"));
+        let parent_sid = hs
+            .parent_session_id
+            .as_deref()
+            .map(|p| format!("hermes:{p}"));
 
         sub.sessions.push(SessionRow {
             session_id,

@@ -307,26 +307,188 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
     let emit = Emit {
         sessions: vec![
             mk_resume_session("cl-1", None, AGENT_CLAUDE, &src, &proj, ts, false, None),
-            mk_resume_session("codex-state:cx-1", Some("cx-uuid-1"), AGENT_CODEX, &src, &proj, ts, false, None),
-            mk_resume_session("grok:gr-1", Some("gr-1"), AGENT_GROK, &src, &proj, ts, false, None),
-            mk_resume_session("ag-1", None, AGENT_ANTIGRAVITY, &src, &proj, ts, false, None),
-            mk_resume_session("gemini-cli:stem-1", Some("gem-uuid-1"), AGENT_GEMINI_CLI, &src, &proj, ts, false, None),
-            mk_resume_session("gemini-cli:rem-1", Some("gem-rem-1"), AGENT_GEMINI_CLI, &src, &proj, ts, false, Some("remote")),
-            mk_resume_session("opencode:oc-1", Some("oc-1"), AGENT_OPENCODE, &src, &proj, ts, false, None),
-            mk_resume_session("copilot:cp-1", Some("cp-1"), AGENT_COPILOT, &src, &proj, ts, false, None),
-            mk_resume_session("cursor:cur-1", None, AGENT_CURSOR, &src, &proj, ts, false, None),
+            mk_resume_session(
+                "codex-state:cx-1",
+                Some("cx-uuid-1"),
+                AGENT_CODEX,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "grok:gr-1",
+                Some("gr-1"),
+                AGENT_GROK,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "ag-1",
+                None,
+                AGENT_ANTIGRAVITY,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "gemini-cli:stem-1",
+                Some("gem-uuid-1"),
+                AGENT_GEMINI_CLI,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "gemini-cli:rem-1",
+                Some("gem-rem-1"),
+                AGENT_GEMINI_CLI,
+                &src,
+                &proj,
+                ts,
+                false,
+                Some("remote"),
+            ),
+            mk_resume_session(
+                "opencode:oc-1",
+                Some("oc-1"),
+                AGENT_OPENCODE,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "copilot:cp-1",
+                Some("cp-1"),
+                AGENT_COPILOT,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "cursor:cur-1",
+                None,
+                AGENT_CURSOR,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
             mk_resume_session("qwen:qw-1", None, AGENT_QWEN, &src, &proj, ts, false, None),
-            mk_resume_session("droid:dr-1", Some("dr-uuid-1"), AGENT_DROID, &src, &proj, ts, false, None),
+            mk_resume_session(
+                "droid:dr-1",
+                Some("dr-uuid-1"),
+                AGENT_DROID,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
             // Hermes `session_id` (`hermes:<hs.id>`) must win over external chat `thread_id`.
-            mk_resume_session("hermes:hm-pk-1", Some("discord-chan-999"), AGENT_HERMES, &src, &proj, ts, false, None),
-            mk_resume_session("muse:ms-1", Some("ms-stream-1"), AGENT_MUSE, &src, &proj, ts, false, None),
-            mk_resume_session("junie:jn-1", None, AGENT_JUNIE, &src, &proj, ts, false, None),
-            mk_resume_session("claude-desktop:cd-cli", Some("cd-cli-uuid"), AGENT_CLAUDE_DESKTOP, &src, &proj, ts, false, None),
-            mk_resume_session("claude-desktop:cd-gui", None, AGENT_CLAUDE_DESKTOP, &src, &proj, ts, false, None),
-            mk_resume_session("chat-export:chatgpt:exp-1", Some("exp-1"), AGENT_CHAT_EXPORT, &src, &proj, ts, false, None),
-            mk_resume_session("gemini-cli:bad-flag", Some("--evil-flag"), AGENT_GEMINI_CLI, &src, &proj, ts, false, None),
-            mk_resume_session("codex:bad-ctrl", Some("bad\nid"), AGENT_CODEX, &src, &proj, ts, false, None),
-            mk_resume_session("mystery-1", None, "mystery_agent", &src, &proj, ts, false, None),
+            mk_resume_session(
+                "hermes:hm-pk-1",
+                Some("discord-chan-999"),
+                AGENT_HERMES,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "muse:ms-1",
+                Some("ms-stream-1"),
+                AGENT_MUSE,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "junie:jn-1",
+                None,
+                AGENT_JUNIE,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "claude-desktop:cd-cli",
+                Some("cd-cli-uuid"),
+                AGENT_CLAUDE_DESKTOP,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "claude-desktop:cd-gui",
+                None,
+                AGENT_CLAUDE_DESKTOP,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "chat-export:chatgpt:exp-1",
+                Some("exp-1"),
+                AGENT_CHAT_EXPORT,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "gemini-cli:bad-flag",
+                Some("--evil-flag"),
+                AGENT_GEMINI_CLI,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "codex:bad-ctrl",
+                Some("bad\nid"),
+                AGENT_CODEX,
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
+            mk_resume_session(
+                "mystery-1",
+                None,
+                "mystery_agent",
+                &src,
+                &proj,
+                ts,
+                false,
+                None,
+            ),
         ],
         ..Default::default()
     };
@@ -339,7 +501,11 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
         ("codex-state:cx-1", "codex", vec!["resume", "cx-uuid-1"]),
         ("grok:gr-1", "grok", vec!["--resume", "gr-1"]),
         ("ag-1", "agy", vec!["--conversation", "ag-1"]),
-        ("gemini-cli:stem-1", "gemini", vec!["--resume", "gem-uuid-1"]),
+        (
+            "gemini-cli:stem-1",
+            "gemini",
+            vec!["--resume", "gem-uuid-1"],
+        ),
         ("opencode:oc-1", "opencode", vec!["--session", "oc-1"]),
         ("copilot:cp-1", "copilot", vec!["--resume", "cp-1"]),
         ("cursor:cur-1", "cursor-agent", vec!["--resume", "cur-1"]),
@@ -348,11 +514,19 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
         ("hermes:hm-pk-1", "hermes", vec!["--resume", "hm-pk-1"]),
         ("muse:ms-1", "muse", vec!["resume", "ms-stream-1"]),
         ("junie:jn-1", "junie", vec!["--session-id", "jn-1"]),
-        ("claude-desktop:cd-cli", "claude", vec!["--resume", "cd-cli-uuid"]),
+        (
+            "claude-desktop:cd-cli",
+            "claude",
+            vec!["--resume", "cd-cli-uuid"],
+        ),
     ];
     for (sid, prog, args) in expected {
         let plan = build_resume_plan(&db_path, Some(&out_dir), sid, &opts).unwrap();
-        assert!(plan.resumable, "expected {sid} to be resumable: {:?}", plan.pruned_reason);
+        assert!(
+            plan.resumable,
+            "expected {sid} to be resumable: {:?}",
+            plan.pruned_reason
+        );
         assert_eq!(plan.program, prog, "program mismatch for {sid}");
         let expected_args: Vec<String> = args.into_iter().map(ToString::to_string).collect();
         assert_eq!(plan.args, expected_args, "args mismatch for {sid}");
@@ -361,7 +535,13 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
     // Remote gemini_cli session reports non-resumable cleanly.
     let p_rem = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:rem-1", &opts).unwrap();
     assert!(!p_rem.resumable);
-    assert!(p_rem.pruned_reason.as_deref().unwrap_or("").contains("remote"));
+    assert!(
+        p_rem
+            .pruned_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("remote")
+    );
 
     // GUI-only claude_desktop and static chat_export return Ok(resumable=false) with claude_code handoff hint.
     for (sid, msg_needle) in [
@@ -373,8 +553,18 @@ fn resume_plans_cover_all_15_adapters_and_guard_unsafe_ids() {
         assert!(plan.native_resume_id.is_empty());
         assert!(plan.program.is_empty());
         assert!(plan.args.is_empty());
-        assert!(plan.pruned_reason.as_deref().unwrap_or("").contains(msg_needle));
-        assert!(plan.fallback_hint.as_deref().unwrap_or("").contains("--to claude_code"));
+        assert!(
+            plan.pruned_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(msg_needle)
+        );
+        assert!(
+            plan.fallback_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("--to claude_code")
+        );
         assert!(execute_resume(&plan).is_err());
     }
 
@@ -393,7 +583,11 @@ fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binar
     std::fs::create_dir_all(&proj_dir).unwrap();
 
     // 1. Standard Junie layout: sessions/<session_id>/events.jsonl
-    let junie_sess_dir = tmp.path().join("junie").join("sessions").join("session-251209-172932-1ze8");
+    let junie_sess_dir = tmp
+        .path()
+        .join("junie")
+        .join("sessions")
+        .join("session-251209-172932-1ze8");
     std::fs::create_dir_all(&junie_sess_dir).unwrap();
     let junie_events = junie_sess_dir.join("events.jsonl");
     std::fs::write(
@@ -402,14 +596,21 @@ fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binar
     )
     .unwrap();
     let junie_emit = parse_agent_file(AGENT_JUNIE, &junie_events, TextMode::Raw).unwrap();
-    assert_eq!(junie_emit.sessions[0].session_id, "junie:session-251209-172932-1ze8");
+    assert_eq!(
+        junie_emit.sessions[0].session_id,
+        "junie:session-251209-172932-1ze8"
+    );
     assert_eq!(
         junie_emit.sessions[0].thread_id.as_deref(),
         Some("session-251209-172932-1ze8")
     );
 
     // 2. Legacy Junie row with generic `junie:events` in a valid session dir vs flat sessions/events.jsonl
-    let legacy_junie_dir = tmp.path().join("legacy_junie").join("sessions").join("session-legacy-99");
+    let legacy_junie_dir = tmp
+        .path()
+        .join("legacy_junie")
+        .join("sessions")
+        .join("session-legacy-99");
     std::fs::create_dir_all(&legacy_junie_dir).unwrap();
     let legacy_events = legacy_junie_dir.join("events.jsonl");
     std::fs::write(&legacy_events, "{}\n").unwrap();
@@ -422,7 +623,11 @@ fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binar
     // 3. Gemini CLI with .project_root vs without any project root
     let gem_with_root_dir = tmp.path().join("gemini").join("hash_with_root");
     std::fs::create_dir_all(gem_with_root_dir.join("chats")).unwrap();
-    std::fs::write(gem_with_root_dir.join(".project_root"), format!("{}\n", proj_dir.display())).unwrap();
+    std::fs::write(
+        gem_with_root_dir.join(".project_root"),
+        format!("{}\n", proj_dir.display()),
+    )
+    .unwrap();
     let gem_chat_with = gem_with_root_dir.join("chats").join("session-with.json");
     std::fs::write(
         &gem_chat_with,
@@ -452,7 +657,8 @@ fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binar
         .to_string(),
     )
     .unwrap();
-    let gem_emit_without = parse_agent_file(AGENT_GEMINI_CLI, &gem_chat_without, TextMode::Raw).unwrap();
+    let gem_emit_without =
+        parse_agent_file(AGENT_GEMINI_CLI, &gem_chat_without, TextMode::Raw).unwrap();
     assert!(gem_emit_without.sessions[0].project.is_none());
 
     let ts = NaiveDate::from_ymd_opt(2026, 12, 14)
@@ -475,34 +681,66 @@ fn resume_review_regressions_junie_events_gemini_project_and_cursor_strict_binar
         ..Default::default()
     };
     let db_path = out_dir.join("agentgraph.duckdb");
-    load_full(&db_path, &[junie_emit, gem_emit_with, gem_emit_without, extra_emit], false).unwrap();
+    load_full(
+        &db_path,
+        &[junie_emit, gem_emit_with, gem_emit_without, extra_emit],
+        false,
+    )
+    .unwrap();
 
     let opts = ResumeOptions::default();
-    let p_junie = build_resume_plan(&db_path, Some(&out_dir), "junie:session-251209-172932-1ze8", &opts).unwrap();
+    let p_junie = build_resume_plan(
+        &db_path,
+        Some(&out_dir),
+        "junie:session-251209-172932-1ze8",
+        &opts,
+    )
+    .unwrap();
     assert!(p_junie.resumable);
     assert_eq!(p_junie.program, "junie");
-    assert_eq!(p_junie.args, vec!["--session-id", "session-251209-172932-1ze8"]);
+    assert_eq!(
+        p_junie.args,
+        vec!["--session-id", "session-251209-172932-1ze8"]
+    );
 
     let p_legacy = build_resume_plan(&db_path, Some(&out_dir), "junie:events", &opts).unwrap();
     assert!(p_legacy.resumable);
     assert_eq!(p_legacy.args, vec!["--session-id", "session-legacy-99"]);
 
     // Verify Gemini with .project_root resumes cleanly; Gemini without project requires --cwd.
-    let p_gem_with = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-with", &opts).unwrap();
+    let p_gem_with =
+        build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-with", &opts).unwrap();
     assert!(p_gem_with.resumable);
     assert!(p_gem_with.cwd.is_some());
     assert_eq!(p_gem_with.args, vec!["--resume", "gem-with-root-id"]);
 
-    let p_gem_without = build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-no-root", &opts).unwrap();
+    let p_gem_without = build_resume_plan(
+        &db_path,
+        Some(&out_dir),
+        "gemini-cli:session-no-root",
+        &opts,
+    )
+    .unwrap();
     assert!(!p_gem_without.resumable);
-    assert!(p_gem_without.pruned_reason.as_deref().unwrap_or("").contains("--cwd"));
+    assert!(
+        p_gem_without
+            .pruned_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("--cwd")
+    );
 
     let opts_with_cwd = ResumeOptions {
         verify_local_file: true,
         cwd_override: Some(proj_dir.clone()),
     };
-    let p_gem_override =
-        build_resume_plan(&db_path, Some(&out_dir), "gemini-cli:session-no-root", &opts_with_cwd).unwrap();
+    let p_gem_override = build_resume_plan(
+        &db_path,
+        Some(&out_dir),
+        "gemini-cli:session-no-root",
+        &opts_with_cwd,
+    )
+    .unwrap();
     assert!(p_gem_override.resumable);
     assert_eq!(p_gem_override.args, vec!["--resume", "gem-no-root-id"]);
 
@@ -826,7 +1064,11 @@ fn review_regressions_v1_fidelity_abs_handoff_sanitized_annotations_missing_cwd_
     )
     .unwrap();
     assert_eq!(v1_codex_plan.native_resume_id, "019c1234-codex-uuid");
-    assert!(v1_codex_plan.args.contains(&"019c1234-codex-uuid".to_string()));
+    assert!(
+        v1_codex_plan
+            .args
+            .contains(&"019c1234-codex-uuid".to_string())
+    );
 
     // Unavailable resume directory rejects execution instead of silently launching in caller cwd
     let mut missing_plan = build_resume_plan(
@@ -993,7 +1235,13 @@ fn graphify_regressions_pbkdf2_bounds_annotation_errors_and_metadata_redaction()
     // 3. Malformed annotations.json propagates error instead of silently omitting bookmarks/tags
     std::fs::write(out_dir.join("annotations.json"), "{not-valid-json").unwrap();
     assert!(
-        export_session(&db_path, &out_dir, "sess-meta-secret", &ExportOptions::default()).is_err()
+        export_session(
+            &db_path,
+            &out_dir,
+            "sess-meta-secret",
+            &ExportOptions::default()
+        )
+        .is_err()
     );
     assert!(
         transfer_session(
@@ -1040,7 +1288,11 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&proj_dir).unwrap();
     let aider_hist = proj_dir.join(".aider.chat.history.md");
-    std::fs::write(&aider_hist, "# aider chat started at 2026-12-08 10:00:00\n#### ping\n").unwrap();
+    std::fs::write(
+        &aider_hist,
+        "# aider chat started at 2026-12-08 10:00:00\n#### ping\n",
+    )
+    .unwrap();
     let aider_multi = tmp.path().join("multi/.aider.chat.history.md");
     std::fs::create_dir_all(aider_multi.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1145,9 +1397,16 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
         ]
     );
 
-    let p_aider_multi = build_resume_plan(&db_path, Some(&out_dir), "aider:multi:1", &opts).unwrap();
+    let p_aider_multi =
+        build_resume_plan(&db_path, Some(&out_dir), "aider:multi:1", &opts).unwrap();
     assert!(!p_aider_multi.resumable);
-    assert!(p_aider_multi.pruned_reason.as_deref().unwrap_or("").contains("multiple sessions"));
+    assert!(
+        p_aider_multi
+            .pruned_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("multiple sessions")
+    );
 
     let p_web = build_resume_plan(&db_path, Some(&out_dir), "chat-export:web-1", &opts).unwrap();
     assert!(!p_web.resumable);
@@ -1160,7 +1419,10 @@ fn resume_plans_cover_aider_cli_and_mark_ide_harnesses_non_cli() {
         "zed:z-1",
     ] {
         let plan = build_resume_plan(&db_path, Some(&out_dir), ide_sid, &opts).unwrap();
-        assert!(!plan.resumable, "{ide_sid} should be marked non-CLI resumable=false");
+        assert!(
+            !plan.resumable,
+            "{ide_sid} should be marked non-CLI resumable=false"
+        );
         assert!(plan.native_resume_id.is_empty());
         assert!(plan.program.is_empty());
         assert!(plan.fallback_hint.is_some());
@@ -1180,8 +1442,15 @@ fn renamed_sessions_keep_their_annotations_and_bookmarks() {
         Some(Some("worth a look")),
     )
     .unwrap();
-    update_session_annotation(&out_dir, "B/agent-a1", &["kept".to_string()], &[], None, None)
-        .unwrap();
+    update_session_annotation(
+        &out_dir,
+        "B/agent-a1",
+        &["kept".to_string()],
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
     add_bookmark(
         &out_dir,
         AddBookmarkRequest {
@@ -1205,10 +1474,8 @@ fn renamed_sessions_keep_their_annotations_and_bookmarks() {
     )
     .unwrap();
 
-    let renames = std::collections::BTreeMap::from([(
-        "agent-a1".to_string(),
-        "B/agent-a1".to_string(),
-    )]);
+    let renames =
+        std::collections::BTreeMap::from([("agent-a1".to_string(), "B/agent-a1".to_string())]);
     assert_eq!(rename_annotation_sessions(&out_dir, &renames).unwrap(), 2);
 
     let anns = list_session_annotations(&out_dir, None, None).unwrap();
@@ -1224,7 +1491,11 @@ fn renamed_sessions_keep_their_annotations_and_bookmarks() {
     assert_eq!(moved[0].step_id.as_deref(), Some("B/agent-a1:3"));
     let other = list_bookmarks(&out_dir, Some("other"), None).unwrap();
     assert_eq!(other[0].step_id.as_deref(), Some("other:1"));
-    assert!(list_bookmarks(&out_dir, Some("agent-a1"), None).unwrap().is_empty());
+    assert!(
+        list_bookmarks(&out_dir, Some("agent-a1"), None)
+            .unwrap()
+            .is_empty()
+    );
 
     // Nothing left to move: a second run changes nothing.
     assert_eq!(rename_annotation_sessions(&out_dir, &renames).unwrap(), 0);

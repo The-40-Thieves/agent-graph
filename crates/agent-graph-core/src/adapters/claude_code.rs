@@ -213,9 +213,7 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             .as_ref()
             .is_some_and(|k| native_index.contains_key(k));
         let parent = value_to_opt_str(rec.get("parentUuid"));
-        let prev_step_id = parent
-            .as_ref()
-            .and_then(|p| native_index.get(p).cloned());
+        let prev_step_id = parent.as_ref().and_then(|p| native_index.get(p).cloned());
         if let Some(p) = parent
             && prev_step_id.is_none()
         {
@@ -270,10 +268,7 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             let Some(block_obj) = block.as_object() else {
                 continue;
             };
-            let btype = block_obj
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let btype = block_obj.get("type").and_then(Value::as_str).unwrap_or("");
             if btype == "tool_result" {
                 if let Some(uid) = value_to_opt_str(block_obj.get("tool_use_id"))
                     && let Some(&target) = call_index.get(&uid)
@@ -512,8 +507,14 @@ mod tests {
     fn a_subagent_copied_under_a_second_session_gets_its_own_id() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("projects").join("-tmp-demo");
-        let original = proj.join("A").join("subagents").join("agent-a0000000000000001.jsonl");
-        let copy = proj.join("B").join("subagents").join("agent-a0000000000000001.jsonl");
+        let original = proj
+            .join("A")
+            .join("subagents")
+            .join("agent-a0000000000000001.jsonl");
+        let copy = proj
+            .join("B")
+            .join("subagents")
+            .join("agent-a0000000000000001.jsonl");
         write_lines(&original, Some("A"));
         write_lines(&copy, Some("A"));
 
@@ -524,7 +525,11 @@ mod tests {
         assert_eq!(a.sessions[0].parent_session_id.as_deref(), Some("A"));
         assert_eq!(b.sessions[0].session_id, "B/agent-a0000000000000001");
         assert_eq!(b.sessions[0].parent_session_id.as_deref(), Some("B"));
-        assert!(b.steps.iter().all(|s| s.session_id == "B/agent-a0000000000000001"));
+        assert!(
+            b.steps
+                .iter()
+                .all(|s| s.session_id == "B/agent-a0000000000000001")
+        );
         assert!(b.steps[0].step_id.starts_with("B/agent-a0000000000000001:"));
     }
 
@@ -546,9 +551,16 @@ mod tests {
         assert_eq!(e.sessions[0].parent_session_id.as_deref(), Some("A"));
 
         // A top-level transcript is never scoped.
-        let top = tmp.path().join("projects").join("-tmp-demo").join("A.jsonl");
+        let top = tmp
+            .path()
+            .join("projects")
+            .join("-tmp-demo")
+            .join("A.jsonl");
         write_lines(&top, Some("A"));
-        assert_eq!(parse_claude_code(&top, TextMode::None).unwrap().sessions[0].session_id, "A");
+        assert_eq!(
+            parse_claude_code(&top, TextMode::None).unwrap().sessions[0].session_id,
+            "A"
+        );
     }
 
     #[test]
@@ -579,5 +591,4 @@ mod tests {
         let e = parse_claude_code(&path, TextMode::None).unwrap();
         assert_eq!(e.sessions[0].session_id, "agent-a3");
     }
-
 }

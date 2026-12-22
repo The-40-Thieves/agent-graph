@@ -5,9 +5,9 @@ use agent_graph_core::host::{
     ConfigRootRegistry, Ed25519Signer, HostContext, LocalDuckDbStore, NoopEmbedder, RegisteredRoot,
     StaticKeyIdentity, StaticKeySpec,
 };
-use agent_graph_core::manifest::{write_manifest, Manifest, MANIFEST_VERSION};
+use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
 use agent_graph_core::mcp_service::{CardSessionsRequest, GetSessionRequest, McpService};
-use agent_graph_core::model::{SessionRow, StepRow, ToolCallRow, DERIVATION_VERSION};
+use agent_graph_core::model::{DERIVATION_VERSION, SessionRow, StepRow, ToolCallRow};
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::{current_fingerprint, load_full};
 use agent_graph_core::{Emit, TextMode};

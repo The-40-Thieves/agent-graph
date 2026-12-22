@@ -1197,10 +1197,16 @@ fn install_scheduler_for_os(
             let nightly_svc_path = unit_dir.join(SYSTEMD_NIGHTLY_SERVICE_NAME);
             let nightly_timer_path = unit_dir.join(SYSTEMD_NIGHTLY_TIMER_NAME);
 
-            let mut files = vec![svc_path.display().to_string(), timer_path.display().to_string()];
+            let mut files = vec![
+                svc_path.display().to_string(),
+                timer_path.display().to_string(),
+            ];
             if !opts.dry_run {
                 atomic_write_text(&svc_path, &render_systemd_refresh_service(env))?;
-                atomic_write_text(&timer_path, &render_systemd_refresh_timer(opts.interval_minutes))?;
+                atomic_write_text(
+                    &timer_path,
+                    &render_systemd_refresh_timer(opts.interval_minutes),
+                )?;
             }
             if opts.nightly_verify {
                 files.push(nightly_svc_path.display().to_string());
@@ -1230,7 +1236,8 @@ fn install_scheduler_for_os(
             if env.activate_scheduler && !opts.dry_run && cfg!(target_os = "linux") {
                 match run_bounded_cmd("systemctl", &["--user", "daemon-reload"], &[]) {
                     Ok((true, _)) => {
-                        let mut enable_args = vec!["--user", "enable", "--now", SYSTEMD_REFRESH_TIMER_NAME];
+                        let mut enable_args =
+                            vec!["--user", "enable", "--now", SYSTEMD_REFRESH_TIMER_NAME];
                         if opts.nightly_verify {
                             enable_args.push(SYSTEMD_NIGHTLY_TIMER_NAME);
                         }
@@ -1388,7 +1395,12 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
 "#;
                 let res = run_bounded_cmd(
                     "powershell.exe",
-                    &["-NoProfile", "-NonInteractive", "-Command", register_refresh_ps],
+                    &[
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        register_refresh_ps,
+                    ],
                     &[
                         ("AG_HOOK_SCRIPT", &script_s),
                         ("AG_HOOK_WORKDIR", &workdir_s),
@@ -1429,7 +1441,12 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
 "#;
                     let n_res = run_bounded_cmd(
                         "powershell.exe",
-                        &["-NoProfile", "-NonInteractive", "-Command", register_nightly_ps],
+                        &[
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            register_nightly_ps,
+                        ],
                         &[
                             ("AG_HOOK_SCRIPT", &script_s),
                             ("AG_HOOK_WORKDIR", &workdir_s),
@@ -1451,7 +1468,12 @@ if (Get-ScheduledTask -TaskName $env:AG_HOOK_NIGHTLY -ErrorAction SilentlyContin
 "#;
                     if let Ok((false, out)) = run_bounded_cmd(
                         "powershell.exe",
-                        &["-NoProfile", "-NonInteractive", "-Command", unreg_nightly_ps],
+                        &[
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            unreg_nightly_ps,
+                        ],
                         &[("AG_HOOK_NIGHTLY", WINDOWS_NIGHTLY_TASK_NAME)],
                     ) {
                         sched_warnings.push(format!(
@@ -1493,7 +1515,11 @@ fn inspect_scheduler_status(env: &HooksEnv) -> SchedulerStatus {
             let installed = svc.is_file() && timer.is_file();
             let nightly_verify_installed = n_svc.is_file() && n_timer.is_file();
             let active = if installed && env.activate_scheduler && cfg!(target_os = "linux") {
-                match run_bounded_cmd("systemctl", &["--user", "is-active", SYSTEMD_REFRESH_TIMER_NAME], &[]) {
+                match run_bounded_cmd(
+                    "systemctl",
+                    &["--user", "is-active", SYSTEMD_REFRESH_TIMER_NAME],
+                    &[],
+                ) {
                     Ok((true, _)) => Some(true),
                     Ok((false, _)) => Some(false),
                     Err(e) => {
@@ -1650,7 +1676,8 @@ fn uninstall_scheduler_for_os(
                     if !dry_run && env.activate_scheduler && cfg!(target_os = "macos") {
                         if let Some(ref uid_val) = uid {
                             let domain = format!("gui/{uid_val}");
-                            let _ = run_bounded_cmd("launchctl", &["bootout", &domain, &p_str], &[]);
+                            let _ =
+                                run_bounded_cmd("launchctl", &["bootout", &domain, &p_str], &[]);
                         }
                         let _ = run_bounded_cmd("launchctl", &["unload", "-w", &p_str], &[]);
                     }
@@ -1731,7 +1758,8 @@ mod tests {
         assert_eq!(resolved.out_dir, cwd.join("tmp-out"));
         assert!(resolved.claude_settings_path.is_absolute());
         assert!(resolved.agent_graph_bin.is_absolute());
-        let cmd = build_claude_hook_command(&resolved, &resolved.hooks_dir().join("session-start.sh"));
+        let cmd =
+            build_claude_hook_command(&resolved, &resolved.hooks_dir().join("session-start.sh"));
         assert!(cmd.contains(&cwd.join("tmp-out").to_string_lossy().into_owned()));
         assert!(!cmd.contains(".."));
     }
@@ -1750,14 +1778,14 @@ mod tests {
             &[],
         );
         #[cfg(not(windows))]
-        let res = run_bounded_cmd(
-            "sh",
-            &["-c", "printf '%0.s x' $(seq 1 110000)"],
-            &[],
-        );
+        let res = run_bounded_cmd("sh", &["-c", "printf '%0.s x' $(seq 1 110000)"], &[]);
 
         let (ok, out) = res.expect("large output command should finish cleanly");
         assert!(ok, "command should succeed: {out}");
-        assert!(out.len() >= 150_000, "expected >=150KB drained output, got {}", out.len());
+        assert!(
+            out.len() >= 150_000,
+            "expected >=150KB drained output, got {}",
+            out.len()
+        );
     }
 }

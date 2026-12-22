@@ -249,7 +249,11 @@ pub fn default_skills_scan_config(extra_project_roots: &[PathBuf]) -> SkillsScan
     }
     SkillsScanConfig {
         roots,
-        installed_plugins_json: Some(home.join(".claude").join("plugins").join("installed_plugins.json")),
+        installed_plugins_json: Some(
+            home.join(".claude")
+                .join("plugins")
+                .join("installed_plugins.json"),
+        ),
         gemini_plugins_dir: Some(home.join(".gemini").join("config").join("plugins")),
         project_roots: extra_project_roots.to_vec(),
     }
@@ -610,8 +614,7 @@ pub fn query_top_skill_counts_filtered(
     until: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<SkillCountRow>> {
-    let filter: Option<HashSet<String>> =
-        session_ids.map(|ids| ids.iter().cloned().collect());
+    let filter: Option<HashSet<String>> = session_ids.map(|ids| ids.iter().cloned().collect());
     let usage = query_skill_usage(db_path, filter.as_ref(), since, until)?;
     let mut rows: Vec<SkillCountRow> = usage
         .into_iter()
@@ -976,10 +979,8 @@ pub fn default_memory_scan_config(
 ) -> anyhow::Result<MemoryScanConfig> {
     let home = home_dir();
     let mut project_roots: Vec<PathBuf> = extra_project_roots.to_vec();
-    let mut seen_pkeys: HashSet<String> = project_roots
-        .iter()
-        .map(|p| normalized_raw(p).1)
-        .collect();
+    let mut seen_pkeys: HashSet<String> =
+        project_roots.iter().map(|p| normalized_raw(p).1).collect();
 
     if let Some(db) = db_path {
         for (pk, norm) in discover_db_projects(db) {
@@ -1040,7 +1041,13 @@ pub fn default_memory_scan_config(
 fn encode_claude_project_dir_key(proj_norm: &str) -> String {
     proj_norm
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect()
 }
 
@@ -1085,7 +1092,10 @@ fn load_file_last_touches(db_path: &Path) -> HashMap<String, TouchProvenance> {
     out
 }
 
-fn match_codex_rollout_session(db_path: Option<&Path>, stem: &str) -> Option<(String, Option<String>)> {
+fn match_codex_rollout_session(
+    db_path: Option<&Path>,
+    stem: &str,
+) -> Option<(String, Option<String>)> {
     let db = db_path?;
     if !db.is_file() {
         return None;
@@ -1168,9 +1178,7 @@ fn collect_memories_internal(
     db_path: Option<&Path>,
     cfg: &MemoryScanConfig,
 ) -> (Vec<MemoryEntry>, Vec<IndexableMemoryDoc>) {
-    let touches = db_path
-        .map(load_file_last_touches)
-        .unwrap_or_default();
+    let touches = db_path.map(load_file_last_touches).unwrap_or_default();
     let db_projects = db_path.map(discover_db_projects).unwrap_or_default();
 
     let mut entries = Vec::new();
@@ -1277,7 +1285,10 @@ fn collect_memories_internal(
         // Map encoded workspace slugs back to known project paths for attribution + DB scoping
         let mut slug_to_project: HashMap<String, String> = HashMap::new();
         for (_pk, pnorm) in db_projects.iter().chain(known_proj_map.iter()) {
-            slug_to_project.insert(encode_claude_project_dir_key(pnorm).to_ascii_lowercase(), pnorm.clone());
+            slug_to_project.insert(
+                encode_claude_project_dir_key(pnorm).to_ascii_lowercase(),
+                pnorm.clone(),
+            );
         }
 
         if let Ok(read_dirs) = std::fs::read_dir(claude_proj_dir) {
@@ -1459,7 +1470,13 @@ pub fn collect_indexable_memory_docs(
 pub fn memory_docs_fingerprint(docs: &[IndexableMemoryDoc]) -> String {
     let mut rows: Vec<(String, String, String)> = docs
         .iter()
-        .map(|d| (d.doc_key.clone(), d.source_path.clone(), sha256_prefix(&d.text, 64)))
+        .map(|d| {
+            (
+                d.doc_key.clone(),
+                d.source_path.clone(),
+                sha256_prefix(&d.text, 64),
+            )
+        })
         .collect();
     rows.sort();
     let mut hasher = Sha256::new();
@@ -1933,11 +1950,7 @@ fn make_candidate(
 ) -> PlurCandidate {
     let clean_title = take_chars(redact(title).0.trim(), 160).to_string();
     let clean_lesson = take_chars(redact(lesson).0.trim(), 1200).to_string();
-    let clean_files: Vec<String> = files
-        .into_iter()
-        .map(|f| redact(&f).0)
-        .take(12)
-        .collect();
+    let clean_files: Vec<String> = files.into_iter().map(|f| redact(&f).0).take(12).collect();
     PlurCandidate {
         candidate_id: format!("plur-exp-{}", sha256_prefix(dedup_key, 16)),
         plane: "experiential".to_string(),
@@ -2044,7 +2057,10 @@ fn mine_session_lessons(
         let heading = title
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .map_or_else(|| format!("Recovered failed {tool_name} in session {sid}"), |t| redact(t).0);
+            .map_or_else(
+                || format!("Recovered failed {tool_name} in session {sid}"),
+                |t| redact(t).0,
+            );
         let clean_arg = fail_arg
             .as_deref()
             .map(|a| redact(a.trim()).0)
@@ -2382,14 +2398,10 @@ pub fn build_task_brief(
 ) -> anyhow::Result<TaskBriefReport> {
     let db_path = out_dir.join("agentgraph.duckdb");
     let extra_roots: Vec<PathBuf> = project.into_iter().map(Path::to_path_buf).collect();
-    let mem_cfg = default_memory_scan_config(
-        db_path.is_file().then_some(db_path.as_path()),
-        &extra_roots,
-    )?;
-    let mem_report = build_memory_inventory(
-        db_path.is_file().then_some(db_path.as_path()),
-        &mem_cfg,
-    )?;
+    let mem_cfg =
+        default_memory_scan_config(db_path.is_file().then_some(db_path.as_path()), &extra_roots)?;
+    let mem_report =
+        build_memory_inventory(db_path.is_file().then_some(db_path.as_path()), &mem_cfg)?;
 
     let proj_norm = project.map(|p| normalized_canon(p).0);
     let proj_key = project.map(|p| normalized_canon(p).1);
@@ -2400,9 +2412,9 @@ pub fn build_task_brief(
             .into_iter()
             .filter(|m| {
                 if let Some(ref pk) = proj_key {
-                    m.project_key.as_deref().is_none_or(|mk| {
-                        mk == pk.as_str() || proj_key_raw.as_deref() == Some(mk)
-                    })
+                    m.project_key
+                        .as_deref()
+                        .is_none_or(|mk| mk == pk.as_str() || proj_key_raw.as_deref() == Some(mk))
                 } else {
                     true
                 }
@@ -2449,7 +2461,8 @@ pub fn build_task_brief(
                  FROM sessions WHERE project_key = ? OR project_key = ? \
                  ORDER BY ended_at DESC NULLS LAST LIMIT 8",
             )
-            && let Ok(mut rows) = stmt.query([pk.as_str(), proj_key_raw.as_deref().unwrap_or(pk.as_str())])
+            && let Ok(mut rows) =
+                stmt.query([pk.as_str(), proj_key_raw.as_deref().unwrap_or(pk.as_str())])
         {
             while let Ok(Some(r)) = rows.next() {
                 if let (Ok(sid), Ok(ag), Ok(title), Ok(ended)) = (
@@ -2546,8 +2559,8 @@ pub fn estimate_brief_tokens(text: &str) -> usize {
 fn run_git_brief_cmd(repo: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(args);
-    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(GIT_TIMEOUT_SECS), false)
-        .ok()??;
+    let out =
+        run_command_with_timeout(&mut cmd, Duration::from_secs(GIT_TIMEOUT_SECS), false).ok()??;
     if !out.status.success() {
         return None;
     }
@@ -2577,30 +2590,33 @@ fn collect_live_git_context(repo: &Path) -> (Option<String>, Vec<String>, Vec<St
         })
         .unwrap_or_default();
 
-    let hot_files = run_git_brief_cmd(&top, &["-c", "core.quotePath=false", "status", "--porcelain"])
-        .map(|raw| {
-            let mut files = Vec::new();
-            let mut seen = HashSet::new();
-            for line in raw.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let path_part = line[3..].trim();
-                let rel = path_part
-                    .rsplit_once(" -> ")
-                    .map_or(path_part, |(_, rhs)| rhs)
-                    .trim_matches('"')
-                    .replace('\\', "/");
-                if !rel.is_empty() && seen.insert(rel.clone()) {
-                    files.push(redact(&rel).0);
-                    if files.len() >= 10 {
-                        break;
-                    }
+    let hot_files = run_git_brief_cmd(
+        &top,
+        &["-c", "core.quotePath=false", "status", "--porcelain"],
+    )
+    .map(|raw| {
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for line in raw.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let path_part = line[3..].trim();
+            let rel = path_part
+                .rsplit_once(" -> ")
+                .map_or(path_part, |(_, rhs)| rhs)
+                .trim_matches('"')
+                .replace('\\', "/");
+            if !rel.is_empty() && seen.insert(rel.clone()) {
+                files.push(redact(&rel).0);
+                if files.len() >= 10 {
+                    break;
                 }
             }
-            files
-        })
-        .unwrap_or_default();
+        }
+        files
+    })
+    .unwrap_or_default();
 
     (branch, commits, hot_files)
 }
@@ -2670,7 +2686,12 @@ pub fn render_budgeted_brief_markdown(
             }
             let _ = push_budget_line(&mut buf, &meta, max_tokens, &mut truncated);
         } else if let Some(br) = git_branch {
-            let _ = push_budget_line(&mut buf, &format!("branch: {br}"), max_tokens, &mut truncated);
+            let _ = push_budget_line(
+                &mut buf,
+                &format!("branch: {br}"),
+                max_tokens,
+                &mut truncated,
+            );
         }
         if let Some(ref f) = report.file {
             let _ = push_budget_line(&mut buf, &format!("file: {f}"), max_tokens, &mut truncated);
@@ -2823,7 +2844,12 @@ pub fn build_budgeted_task_brief(
 ) -> anyhow::Result<BudgetedTaskBrief> {
     let db_path = out_dir.join("agentgraph.duckdb");
     let proj_opt = opts.repo.as_deref();
-    let mut report = build_task_brief(out_dir, proj_opt, opts.file.as_deref(), opts.task.as_deref())?;
+    let mut report = build_task_brief(
+        out_dir,
+        proj_opt,
+        opts.file.as_deref(),
+        opts.task.as_deref(),
+    )?;
 
     if opts.include_deprecated {
         let proj_norm = proj_opt.map(|p| normalized_canon(p).0);

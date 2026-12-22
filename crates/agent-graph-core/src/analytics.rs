@@ -208,7 +208,10 @@ fn read_bounded_bytes(path: &Path, cap: u64) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     f.take(cap + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
-        anyhow::bail!("{} exceeds safety read limit of {cap} bytes", path.display());
+        anyhow::bail!(
+            "{} exceeds safety read limit of {cap} bytes",
+            path.display()
+        );
     }
     Ok(buf)
 }
@@ -295,8 +298,12 @@ fn compute_step_cost(rate: ModelPrice, usage: &TokenUsage, openai_inclusive: boo
         input
     };
 
-    let cw_rate = rate.cache_write_per_token.unwrap_or(rate.input_per_token * 1.25);
-    let cr_rate = rate.cache_read_per_token.unwrap_or(rate.input_per_token * 0.1);
+    let cw_rate = rate
+        .cache_write_per_token
+        .unwrap_or(rate.input_per_token * 1.25);
+    let cr_rate = rate
+        .cache_read_per_token
+        .unwrap_or(rate.input_per_token * 0.1);
 
     let raw = billed_input * rate.input_per_token
         + output * rate.output_per_token
@@ -315,14 +322,28 @@ fn lookup_family_fallback(raw_model: &str) -> Option<ModelPrice> {
     let m = low.rsplit('/').next().unwrap_or(&low);
 
     // Anthropic Claude family list prices
-    if m.contains("claude") || m.starts_with("opus") || m.starts_with("sonnet") || m.starts_with("haiku") {
-        if m.contains("opus-4-6") || m.contains("opus-4.6") || m.contains("opus-4-5") || m.contains("opus-4.5") {
+    if m.contains("claude")
+        || m.starts_with("opus")
+        || m.starts_with("sonnet")
+        || m.starts_with("haiku")
+    {
+        if m.contains("opus-4-6")
+            || m.contains("opus-4.6")
+            || m.contains("opus-4-5")
+            || m.contains("opus-4.5")
+        {
             return Some(ModelPrice::from_per_1m(5.0, 25.0, Some(6.25), Some(0.50)));
         }
         if m.contains("opus-4") || m == "opus" {
             return Some(ModelPrice::from_per_1m(15.0, 75.0, Some(18.75), Some(1.50)));
         }
-        if m.contains("sonnet-4") || m.contains("3-7-sonnet") || m.contains("3.7-sonnet") || m.contains("3-5-sonnet") || m.contains("3.5-sonnet") || m == "sonnet" {
+        if m.contains("sonnet-4")
+            || m.contains("3-7-sonnet")
+            || m.contains("3.7-sonnet")
+            || m.contains("3-5-sonnet")
+            || m.contains("3.5-sonnet")
+            || m == "sonnet"
+        {
             return Some(ModelPrice::from_per_1m(3.0, 15.0, Some(3.75), Some(0.30)));
         }
         if m.contains("haiku-4") || m.contains("4-5-haiku") {
@@ -340,7 +361,11 @@ fn lookup_family_fallback(raw_model: &str) -> Option<ModelPrice> {
     if m.starts_with("codex-mini") || m.contains("codex-mini") {
         return Some(ModelPrice::from_per_1m(1.50, 6.0, None, Some(0.375)));
     }
-    if m.starts_with("gpt-5") || m.starts_with("gpt-5.") || m.contains("codex-max") || m == "gpt-5-codex" {
+    if m.starts_with("gpt-5")
+        || m.starts_with("gpt-5.")
+        || m.contains("codex-max")
+        || m == "gpt-5-codex"
+    {
         return Some(ModelPrice::from_per_1m(1.25, 10.0, None, Some(0.125)));
     }
     if m.starts_with("gpt-4.1-mini") {
@@ -435,7 +460,9 @@ impl PricingCatalog {
             let cw = obj
                 .get("cache_creation_input_token_cost")
                 .and_then(Value::as_f64);
-            let cr = obj.get("cache_read_input_token_cost").and_then(Value::as_f64);
+            let cr = obj
+                .get("cache_read_input_token_cost")
+                .and_then(Value::as_f64);
             let rate = ModelPrice {
                 input_per_token: inp,
                 output_per_token: outp,
@@ -515,7 +542,11 @@ impl PricingCatalog {
         let Some(model_str) = model.map(str::trim).filter(|s| !s.is_empty()) else {
             if let Some(def) = self.default_rate {
                 return PricingResolution {
-                    cost_usd: Some(compute_step_cost(def, usage, is_openai_cached_inclusive(None, agent))),
+                    cost_usd: Some(compute_step_cost(
+                        def,
+                        usage,
+                        is_openai_cached_inclusive(None, agent),
+                    )),
                     cost_source: Some(CostSource::DefaultRate),
                 };
             }
@@ -656,7 +687,11 @@ pub fn refresh_pricing_catalog(
             cache_path: cache_path.display().to_string(),
             refreshed: false,
             model_count: existing.litellm_exact.len(),
-            detail: format!("cache fresh ({}s old, TTL={}s)", age.as_secs(), PRICING_CACHE_TTL_SECS),
+            detail: format!(
+                "cache fresh ({}s old, TTL={}s)",
+                age.as_secs(),
+                PRICING_CACHE_TTL_SECS
+            ),
         });
     }
 
@@ -757,7 +792,10 @@ pub fn refresh_pricing_catalog(
 }
 
 /// Idempotently stamp or re-evaluate `cost_usd` & `cost_source` on existing DuckDB steps.
-pub fn backfill_step_costs(db_path: &Path, out_dir: Option<&Path>) -> anyhow::Result<BackfillStats> {
+pub fn backfill_step_costs(
+    db_path: &Path,
+    out_dir: Option<&Path>,
+) -> anyhow::Result<BackfillStats> {
     if !db_path.is_file() || is_schema_v1(db_path)? {
         return Ok(BackfillStats {
             updated_steps: 0,
@@ -1076,7 +1114,13 @@ fn classify_incident_category(raw_tool: &str, tool_class: &str) -> &'static str 
         || tc == "edit"
         || matches!(
             rt.as_str(),
-            "edit" | "write" | "apply_patch" | "applypatch" | "edit_file" | "write_file" | "multiedit"
+            "edit"
+                | "write"
+                | "apply_patch"
+                | "applypatch"
+                | "edit_file"
+                | "write_file"
+                | "multiedit"
         )
     {
         return "file_edit_failed";
@@ -1147,7 +1191,11 @@ fn compute_cache_ratio(
     cache_read_tok: i64,
 ) -> MetricValue<f64> {
     let denom = normalized_prompt_tokens(agent, model, input_tok, cache_write_tok, cache_read_tok);
-    cache_ratio_from_totals(cache_read_tok > 0 || cache_write_tok > 0, denom, cache_read_tok)
+    cache_ratio_from_totals(
+        cache_read_tok > 0 || cache_write_tok > 0,
+        denom,
+        cache_read_tok,
+    )
 }
 
 /// Run comprehensive analytics over DuckDB, bounded & cleanly handling missing metrics with `n/a`.
@@ -1403,10 +1451,8 @@ pub fn query_full_analytics(
             totals.cache_read_tokens += cr;
 
             let step_model = session_models.get(&sid).and_then(|o| o.as_deref());
-            let step_tok_sum =
-                normalized_total_tokens(&agent, step_model, inp, outp, cw, cr);
-            let step_prompt_denom =
-                normalized_prompt_tokens(&agent, step_model, inp, cw, cr);
+            let step_tok_sum = normalized_total_tokens(&agent, step_model, inp, outp, cw, cr);
+            let step_prompt_denom = normalized_prompt_tokens(&agent, step_model, inp, cw, cr);
 
             overall_prompt_denom += step_prompt_denom;
             overall_cache_read += cr;
@@ -1447,7 +1493,10 @@ pub fn query_full_analytics(
 
             if step_tok_sum > 0 {
                 let src_label = cost_src.clone().unwrap_or_else(|| "unpriced".to_string());
-                *cost_summary.by_cost_source.entry(src_label.clone()).or_insert(0) += 1;
+                *cost_summary
+                    .by_cost_source
+                    .entry(src_label.clone())
+                    .or_insert(0) += 1;
                 if let Some(c) = cost_usd {
                     cost_summary.estimated_cost_usd += c;
                     cost_summary.priced_steps += 1;
@@ -1488,9 +1537,7 @@ pub fn query_full_analytics(
                 && (0..=23).contains(&hr)
             {
                 let mon0 = (dow + 6) % 7;
-                let h_entry = heat_map
-                    .entry((mon0, hr, agent, source_id))
-                    .or_default();
+                let h_entry = heat_map.entry((mon0, hr, agent, source_id)).or_default();
                 h_entry.sessions.insert(sid);
                 h_entry.steps += 1;
             }
@@ -1520,8 +1567,7 @@ pub fn query_full_analytics(
         last_seen: Option<String>,
     }
     let mut mcp_accum: HashMap<(String, String, String), McpAccum> = HashMap::new();
-    let mut agent_skill_accum: HashMap<(String, String), (usize, HashSet<String>)> =
-        HashMap::new();
+    let mut agent_skill_accum: HashMap<(String, String), (usize, HashSet<String>)> = HashMap::new();
     let mut incident_accum: HashMap<(&'static str, String, String), IncidentAccum> = HashMap::new();
     let mut tmp_skills = BTreeSet::new();
 
@@ -1563,9 +1609,7 @@ pub fn query_full_analytics(
                 || raw_tool.to_ascii_lowercase().starts_with("mcp__")
             {
                 let (srv, tool) = parse_mcp_server_and_tool(&raw_tool);
-                let entry = mcp_accum
-                    .entry((agent.clone(), srv, tool))
-                    .or_default();
+                let entry = mcp_accum.entry((agent.clone(), srv, tool)).or_default();
                 entry.calls += 1;
                 if ok_opt == Some(false) {
                     entry.errors += 1;
@@ -1602,7 +1646,11 @@ pub fn query_full_analytics(
     for (agent, acc) in &agent_map {
         cache_by_agent.insert(
             agent.clone(),
-            cache_ratio_from_totals(acc.has_cache_signal, acc.prompt_denom, acc.cache_read_tokens),
+            cache_ratio_from_totals(
+                acc.has_cache_signal,
+                acc.prompt_denom,
+                acc.cache_read_tokens,
+            ),
         );
     }
     let overall_cache = cache_ratio_from_totals(
@@ -1664,8 +1712,11 @@ pub fn query_full_analytics(
         } else {
             MetricValue::val(tot_tok as f64 / acc.assistant_turns as f64)
         };
-        let cache_hit_ratio =
-            cache_ratio_from_totals(acc.has_cache_signal, acc.prompt_denom, acc.cache_read_tokens);
+        let cache_hit_ratio = cache_ratio_from_totals(
+            acc.has_cache_signal,
+            acc.prompt_denom,
+            acc.cache_read_tokens,
+        );
         let tool_error_rate = if acc.tool_calls == 0 {
             MetricValue::na("no tool calls captured for agent")
         } else {
@@ -1702,9 +1753,21 @@ pub fn query_full_analytics(
     }
 
     // 7. Skill & MCP usage by agent
-    let skill_limit = if query.skill_limit == 0 { 25 } else { query.skill_limit };
-    let mcp_limit = if query.mcp_limit == 0 { 25 } else { query.mcp_limit };
-    let incident_limit = if query.incident_limit == 0 { 20 } else { query.incident_limit };
+    let skill_limit = if query.skill_limit == 0 {
+        25
+    } else {
+        query.skill_limit
+    };
+    let mcp_limit = if query.mcp_limit == 0 {
+        25
+    } else {
+        query.mcp_limit
+    };
+    let incident_limit = if query.incident_limit == 0 {
+        20
+    } else {
+        query.incident_limit
+    };
 
     let scoped_vec: Vec<String> = scoped_sessions.iter().cloned().collect();
     let top_skills = query_top_skill_counts_filtered(
@@ -1765,32 +1828,40 @@ pub fn query_full_analytics(
             estimated_cost_usd: d.cost,
         })
         .collect();
-    daily_timeline.sort_by(|a, b| b.day_utc.cmp(&a.day_utc).then_with(|| a.agent.cmp(&b.agent)));
+    daily_timeline.sort_by(|a, b| {
+        b.day_utc
+            .cmp(&a.day_utc)
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
 
     let hourly_heatmap: Vec<HeatmapCell> = heat_map
         .into_iter()
-        .map(|((weekday_mon0, hour_utc, agent, source_id), h)| HeatmapCell {
-            weekday_mon0,
-            hour_utc,
-            agent,
-            source_id,
-            sessions: h.sessions.len() as i64,
-            steps: h.steps,
-        })
+        .map(
+            |((weekday_mon0, hour_utc, agent, source_id), h)| HeatmapCell {
+                weekday_mon0,
+                hour_utc,
+                agent,
+                source_id,
+                sessions: h.sessions.len() as i64,
+                steps: h.steps,
+            },
+        )
         .collect();
 
     // 9. Bounded incidents (zero raw text)
     let mut incidents: Vec<IncidentCategoryRow> = incident_accum
         .into_iter()
-        .map(|((category, raw_tool, tool_class), inc)| IncidentCategoryRow {
-            category: category.to_string(),
-            raw_tool,
-            tool_class,
-            occurrences: inc.occurrences,
-            affected_sessions: inc.sessions.len(),
-            agents: inc.agents.into_iter().collect(),
-            last_seen: inc.last_seen,
-        })
+        .map(
+            |((category, raw_tool, tool_class), inc)| IncidentCategoryRow {
+                category: category.to_string(),
+                raw_tool,
+                tool_class,
+                occurrences: inc.occurrences,
+                affected_sessions: inc.sessions.len(),
+                agents: inc.agents.into_iter().collect(),
+                last_seen: inc.last_seen,
+            },
+        )
         .collect();
     incidents.sort_by(|a, b| {
         b.occurrences
@@ -1837,7 +1908,9 @@ pub fn render_weekly_digest_markdown(report: &AnalyticsReport, window_days: u32)
     ));
     out.push_str("---\n\n");
 
-    out.push_str(&format!("# Agent-Graph Analytics Digest ({window_days}d)\n\n"));
+    out.push_str(&format!(
+        "# Agent-Graph Analytics Digest ({window_days}d)\n\n"
+    ));
     out.push_str(&format!("> **Pricing Note:** {}\n\n", report.pricing_note));
 
     out.push_str("## Summary\n\n");
@@ -1869,7 +1942,10 @@ pub fn render_weekly_digest_markdown(report: &AnalyticsReport, window_days: u32)
         out.push_str("### Unpriced Models (kept visibly unpriced)\n\n");
         out.push_str("| Model | Steps | Tokens |\n|---|---:|---:|\n");
         for um in report.cost_summary.unpriced_models.iter().take(10) {
-            out.push_str(&format!("| `{}` | {} | {} |\n", um.model, um.steps, um.tokens));
+            out.push_str(&format!(
+                "| `{}` | {} | {} |\n",
+                um.model, um.steps, um.tokens
+            ));
         }
         out.push('\n');
     }
@@ -1900,7 +1976,9 @@ pub fn render_weekly_digest_markdown(report: &AnalyticsReport, window_days: u32)
     }
 
     if !report.top_skills.is_empty() {
-        out.push_str("## Top Skills\n\n| Skill | Calls | Sessions | Agents |\n|---|---:|---:|---|\n");
+        out.push_str(
+            "## Top Skills\n\n| Skill | Calls | Sessions | Agents |\n|---|---:|---:|---|\n",
+        );
         for sk in report.top_skills.iter().take(15) {
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} |\n",
@@ -1929,7 +2007,13 @@ pub fn render_weekly_digest_markdown(report: &AnalyticsReport, window_days: u32)
         for d in report.daily_timeline.iter().take(21) {
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} | ${:.4} |\n",
-                d.day_utc, d.agent, d.source_id, d.sessions, d.steps, d.tokens, d.estimated_cost_usd
+                d.day_utc,
+                d.agent,
+                d.source_id,
+                d.sessions,
+                d.steps,
+                d.tokens,
+                d.estimated_cost_usd
             ));
         }
         out.push('\n');

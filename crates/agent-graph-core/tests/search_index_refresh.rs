@@ -2,9 +2,9 @@
 
 use agent_graph_core::host::Embedder;
 use agent_graph_core::search::{
-    build_or_refresh_search_index, default_search_index_path, search_index, SearchQuery,
+    SearchQuery, build_or_refresh_search_index, default_search_index_path, search_index,
 };
-use agent_graph_core::store::{load_full, load_incremental, DbWriterLockGuard};
+use agent_graph_core::store::{DbWriterLockGuard, load_full, load_incremental};
 use agent_graph_core::{Emit, SessionRow, StepRow};
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;

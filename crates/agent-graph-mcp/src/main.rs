@@ -3,15 +3,14 @@
 use agent_graph_core::adapters::home_dir;
 use agent_graph_core::host::{
     ConfigRootRegistry, Ed25519Signer, HostContext, LocalHttpEmbedder, LocalWriterIdentity,
-    StaticKeyIdentity,
-    StaticKeySpec,
+    StaticKeyIdentity, StaticKeySpec,
 };
 use agent_graph_core::mcp_service::{
     AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, CardSessionsRequest,
-    CardTouchesRequest, DescribeSurfaceRequest,
-    DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
-    HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
-    McpService, SearchRequest, ToolResponse, VerifyPrRequest,
+    CardTouchesRequest, DescribeSurfaceRequest, DiscoverRequest, FileHistoryRequest,
+    GetMemoryRequest, GetSessionRequest, GraphStatusRequest, HandoffRequest, LessonsRequest,
+    ListProjectsRequest, ListSessionsRequest, McpPackRequest, McpService, SearchRequest,
+    ToolResponse, VerifyPrRequest,
 };
 use anyhow::Context as _;
 use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router, transport::stdio};
@@ -51,7 +50,10 @@ fn decode_hex_32(raw: &str) -> anyhow::Result<[u8; 32]> {
 /// Whether an environment variable is set to a true value (`1`, `true`, `yes` or `on`).
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     })
 }
 
@@ -83,8 +85,7 @@ fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> 
         && !static_json.trim().is_empty()
     {
         let specs: Vec<StaticKeySpec> = if static_json.trim_start().starts_with('[') {
-            serde_json::from_str(&static_json)
-                .context("parsing AGENT_GRAPH_STATIC_KEYS array")?
+            serde_json::from_str(&static_json).context("parsing AGENT_GRAPH_STATIC_KEYS array")?
         } else {
             let map: BTreeMap<String, StaticKeyMapEntry> = serde_json::from_str(&static_json)
                 .context("parsing AGENT_GRAPH_STATIC_KEYS object map")?;
@@ -367,7 +368,9 @@ impl AgentGraphMcp {
         Self { service }
     }
 
-    #[tool(description = "Self-describe the agent-graph MCP surface, tools, token budget contract, trust tiers, and error kinds.")]
+    #[tool(
+        description = "Self-describe the agent-graph MCP surface, tools, token budget contract, trust tiers, and error kinds."
+    )]
     fn describe_surface(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
         serialize_response(&self.service.describe_surface(&DescribeSurfaceRequest {
             credential: p.credential,
@@ -378,7 +381,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Return agent-graph store health, table counts, freshness manifest, schema version, and caller-authorized roots.")]
+    #[tool(
+        description = "Return agent-graph store health, table counts, freshness manifest, schema version, and caller-authorized roots."
+    )]
     fn graph_status(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
         serialize_response(&self.service.graph_status(&GraphStatusRequest {
             credential: p.credential,
@@ -389,7 +394,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "List indexed projects strictly contained in the caller's authorized registered roots.")]
+    #[tool(
+        description = "List indexed projects strictly contained in the caller's authorized registered roots."
+    )]
     fn list_projects(&self, Parameters(p): Parameters<ListProjectsParams>) -> String {
         serialize_response(&self.service.list_projects(&ListProjectsRequest {
             credential: p.credential,
@@ -402,7 +409,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "List sessions strictly scoped to the caller's authorized registered roots with advisory trust tiers.")]
+    #[tool(
+        description = "List sessions strictly scoped to the caller's authorized registered roots with advisory trust tiers."
+    )]
     fn list_sessions(&self, Parameters(p): Parameters<ListSessionsParams>) -> String {
         serialize_response(&self.service.list_sessions(&ListSessionsRequest {
             credential: p.credential,
@@ -420,7 +429,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Return a windowed, redacted Markdown/JSON slice of a session (supports tail, around_step, start_seq, pagination, and tool payload truncation).")]
+    #[tool(
+        description = "Return a windowed, redacted Markdown/JSON slice of a session (supports tail, around_step, start_seq, pagination, and tool payload truncation)."
+    )]
     fn get_session(&self, Parameters(p): Parameters<GetSessionParams>) -> String {
         serialize_response(&self.service.get_session(&GetSessionRequest {
             credential: p.credential,
@@ -439,7 +450,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log.")]
+    #[tool(
+        description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log."
+    )]
     fn card_sessions(&self, Parameters(p): Parameters<CardSessionsParams>) -> String {
         serialize_response(&self.service.card_sessions(&CardSessionsRequest {
             credential: p.credential,
@@ -454,7 +467,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "List the repository files that sessions linked to a caravanserai board card touched (observed only), as repo keys that match across a worktree and its main checkout. meta.truncated is set when the list was cut.")]
+    #[tool(
+        description = "List the repository files that sessions linked to a caravanserai board card touched (observed only), as repo keys that match across a worktree and its main checkout. meta.truncated is set when the list was cut."
+    )]
     fn card_touches(&self, Parameters(p): Parameters<CardTouchesParams>) -> String {
         serialize_response(&self.service.card_touches(&CardTouchesRequest {
             credential: p.credential,
@@ -469,7 +484,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Return everything any agent did to a file path inside an authorized root (observed touches by default).")]
+    #[tool(
+        description = "Return everything any agent did to a file path inside an authorized root (observed touches by default)."
+    )]
     fn file_history(&self, Parameters(p): Parameters<FileHistoryParams>) -> String {
         serialize_response(&self.service.file_history(&FileHistoryRequest {
             credential: p.credential,
@@ -486,7 +503,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Build a cited, redacted, token-budgeted, optionally Ed25519-signed EvidencePack for handing work to another agent.")]
+    #[tool(
+        description = "Build a cited, redacted, token-budgeted, optionally Ed25519-signed EvidencePack for handing work to another agent."
+    )]
     fn pack(&self, Parameters(p): Parameters<PackParams>) -> String {
         serialize_response(&self.service.pack(&McpPackRequest {
             credential: p.credential,
@@ -503,7 +522,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Ranked search strictly inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions).")]
+    #[tool(
+        description = "Ranked search strictly inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."
+    )]
     fn search(&self, Parameters(p): Parameters<SearchParams>) -> String {
         serialize_response(&self.service.search(&SearchRequest {
             credential: p.credential,
@@ -533,7 +554,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Aggregate session, step, token, and tool call analytics scoped strictly to authorized roots.")]
+    #[tool(
+        description = "Aggregate session, step, token, and tool call analytics scoped strictly to authorized roots."
+    )]
     fn get_analytics(&self, Parameters(p): Parameters<AnalyticsParams>) -> String {
         serialize_response(&self.service.get_analytics(&AnalyticsRequest {
             credential: p.credential,
@@ -550,7 +573,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Read instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots.")]
+    #[tool(
+        description = "Read instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."
+    )]
     fn get_memory(&self, Parameters(p): Parameters<GetMemoryParams>) -> String {
         serialize_response(&self.service.get_memory(&GetMemoryRequest {
             credential: p.credential,
@@ -564,7 +589,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root.")]
+    #[tool(
+        description = "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root."
+    )]
     fn brief(&self, Parameters(p): Parameters<BriefParams>) -> String {
         serialize_response(&self.service.brief(&BriefRequest {
             credential: p.credential,
@@ -580,7 +607,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Mine and list redacted experiential lessons inside authorized roots, or deprecate a lesson or reset it to candidate with write scope. Lessons are verified from the agent-graph CLI only.")]
+    #[tool(
+        description = "Mine and list redacted experiential lessons inside authorized roots, or deprecate a lesson or reset it to candidate with write scope. Lessons are verified from the agent-graph CLI only."
+    )]
     fn lessons(&self, Parameters(p): Parameters<LessonsParams>) -> String {
         serialize_response(&self.service.lessons(&LessonsRequest {
             credential: p.credential,
@@ -598,7 +627,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root.")]
+    #[tool(
+        description = "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root."
+    )]
     fn blame(&self, Parameters(p): Parameters<BlameParams>) -> String {
         serialize_response(&self.service.blame(&BlameRequest {
             credential: p.credential,
@@ -615,7 +646,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root.")]
+    #[tool(
+        description = "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root."
+    )]
     fn verify_pr(&self, Parameters(p): Parameters<VerifyPrParams>) -> String {
         serialize_response(&self.service.verify_pr(&VerifyPrRequest {
             credential: p.credential,
@@ -632,7 +665,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session.")]
+    #[tool(
+        description = "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session."
+    )]
     fn handoff(&self, Parameters(p): Parameters<HandoffParams>) -> String {
         serialize_response(&self.service.handoff(&HandoffRequest {
             credential: p.credential,
@@ -650,7 +685,9 @@ impl AgentGraphMcp {
         }))
     }
 
-    #[tool(description = "Auto-detect installed vendor agent session directories and file counts on the host (requires local caller or host:discover/admin scope).")]
+    #[tool(
+        description = "Auto-detect installed vendor agent session directories and file counts on the host (requires local caller or host:discover/admin scope)."
+    )]
     fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> String {
         serialize_response(&self.service.discover(&DiscoverRequest {
             credential: p.credential,

@@ -35,10 +35,7 @@ fn detects_windows_pc_vendor_stores_and_msix_packages_without_noise() {
     vars.insert("LOCALAPPDATA".to_string(), local.display().to_string());
 
     // 1. Standard ~/.claude session + Roaming Claude Desktop + noisy Cache file ignored
-    touch_file(
-        &home.join(".claude/projects/demo/s1.jsonl"),
-        "{}\n",
-    );
+    touch_file(&home.join(".claude/projects/demo/s1.jsonl"), "{}\n");
     touch_file(
         &roaming.join("Claude/claude-code-sessions/local_win1.json"),
         r#"{"sessionId":"win1"}"#,
@@ -64,28 +61,36 @@ fn detects_windows_pc_vendor_stores_and_msix_packages_without_noise() {
         &roaming.join("Cursor/projects/app/GPUCache/agent-transcripts/bad.jsonl"),
         "{}\n",
     );
-    touch_file(
-        &roaming.join("JetBrains/Junie/sessions/j1.jsonl"),
-        "{}\n",
-    );
+    touch_file(&roaming.join("JetBrains/Junie/sessions/j1.jsonl"), "{}\n");
 
     let env = HostEnv::synthetic(HostPlatform::Windows, &home, vars);
 
     let cd_files = iter_agent_files_with_env(AGENT_CLAUDE_DESKTOP, &env, None);
-    assert_eq!(cd_files.len(), 2, "expected roaming + MSIX sessions: {cd_files:?}");
+    assert_eq!(
+        cd_files.len(),
+        2,
+        "expected roaming + MSIX sessions: {cd_files:?}"
+    );
     let cd_disc = discover_vendor(AGENT_CLAUDE_DESKTOP, &env, None);
     assert!(cd_disc.detected);
-    assert!(cd_disc
-        .probed
-        .iter()
-        .any(|r| r.source == RootSource::WindowsRoamingAppData && r.file_count == 1));
-    assert!(cd_disc
-        .probed
-        .iter()
-        .any(|r| r.source == RootSource::WindowsMsixPackage && r.file_count == 1));
+    assert!(
+        cd_disc
+            .probed
+            .iter()
+            .any(|r| r.source == RootSource::WindowsRoamingAppData && r.file_count == 1)
+    );
+    assert!(
+        cd_disc
+            .probed
+            .iter()
+            .any(|r| r.source == RootSource::WindowsMsixPackage && r.file_count == 1)
+    );
 
     assert_eq!(iter_agent_files_with_env(AGENT_CLAUDE, &env, None).len(), 1);
-    assert_eq!(iter_agent_files_with_env(AGENT_OPENCODE, &env, None).len(), 1);
+    assert_eq!(
+        iter_agent_files_with_env(AGENT_OPENCODE, &env, None).len(),
+        1
+    );
     assert_eq!(iter_agent_files_with_env(AGENT_CURSOR, &env, None).len(), 1);
     assert_eq!(iter_agent_files_with_env(AGENT_JUNIE, &env, None).len(), 1);
 }
@@ -146,7 +151,10 @@ fn detects_linux_xdg_flatpak_and_home_stores() {
     let mut vars = BTreeMap::new();
     vars.insert("XDG_CONFIG_HOME".to_string(), xdg_cfg.display().to_string());
     vars.insert("XDG_DATA_HOME".to_string(), xdg_data.display().to_string());
-    vars.insert("XDG_STATE_HOME".to_string(), xdg_state.display().to_string());
+    vars.insert(
+        "XDG_STATE_HOME".to_string(),
+        xdg_state.display().to_string(),
+    );
 
     touch_file(&xdg_cfg.join("claude/projects/p1/s1.jsonl"), "{}\n");
     touch_file(
@@ -154,7 +162,9 @@ fn detects_linux_xdg_flatpak_and_home_stores() {
         r#"{"sessionId":"xdg"}"#,
     );
     touch_file(
-        &home.join(".var/app/com.anthropic.Claude/config/Claude/claude-code-sessions/local_flatpak.json"),
+        &home.join(
+            ".var/app/com.anthropic.Claude/config/Claude/claude-code-sessions/local_flatpak.json",
+        ),
         r#"{"sessionId":"fp"}"#,
     );
     touch_file(&xdg_data.join("opencode/opencode.db"), "sqlite-placeholder");
@@ -174,8 +184,14 @@ fn detects_linux_xdg_flatpak_and_home_stores() {
         iter_agent_files_with_env(AGENT_CLAUDE_DESKTOP, &env, None).len(),
         2
     );
-    assert_eq!(iter_agent_files_with_env(AGENT_OPENCODE, &env, None).len(), 1);
-    assert_eq!(iter_agent_files_with_env(AGENT_COPILOT, &env, None).len(), 1);
+    assert_eq!(
+        iter_agent_files_with_env(AGENT_OPENCODE, &env, None).len(),
+        1
+    );
+    assert_eq!(
+        iter_agent_files_with_env(AGENT_COPILOT, &env, None).len(),
+        1
+    );
     assert_eq!(iter_agent_files_with_env(AGENT_MUSE, &env, None).len(), 1);
 
     let claude_root = resolve_default_root(AGENT_CLAUDE, &env);
@@ -193,7 +209,10 @@ fn honors_env_overrides_deduplicates_overlapping_roots_and_isolates_explicit_roo
 
     touch_file(&home.join(".claude/projects/default/s_home.jsonl"), "{}\n");
     touch_file(&custom_claude.join("projects/custom/s_env.jsonl"), "{}\n");
-    touch_file(&explicit_claude.join("projects/explicit/s_only.jsonl"), "{}\n");
+    touch_file(
+        &explicit_claude.join("projects/explicit/s_only.jsonl"),
+        "{}\n",
+    );
     touch_file(
         &custom_codex.join("sessions/2026/12/11/rollout-cx.jsonl"),
         "{}\n",
@@ -202,10 +221,7 @@ fn honors_env_overrides_deduplicates_overlapping_roots_and_isolates_explicit_roo
         &custom_gemini.join("antigravity/brain/b1/.system_generated/logs/transcript.jsonl"),
         "{}\n",
     );
-    touch_file(
-        &custom_gemini.join("tmp/proj/chats/session-1.json"),
-        "{}\n",
-    );
+    touch_file(&custom_gemini.join("tmp/proj/chats/session-1.json"), "{}\n");
 
     // Point CLAUDE_CONFIG_DIR to both custom_claude and ~/.claude (overlapping) using OS separator
     let sep = if HostPlatform::current() == HostPlatform::Windows {
@@ -222,7 +238,10 @@ fn honors_env_overrides_deduplicates_overlapping_roots_and_isolates_explicit_roo
     let mut vars = BTreeMap::new();
     vars.insert("CLAUDE_CONFIG_DIR".to_string(), multi_claude);
     vars.insert("CODEX_HOME".to_string(), custom_codex.display().to_string());
-    vars.insert("GEMINI_HOME".to_string(), custom_gemini.display().to_string());
+    vars.insert(
+        "GEMINI_HOME".to_string(),
+        custom_gemini.display().to_string(),
+    );
 
     let env = HostEnv::synthetic(HostPlatform::current(), &home, vars);
 
@@ -287,12 +306,17 @@ fn handles_unicode_msix_packages_case_insensitive_antigravity_and_deep_cursor_de
     vars.insert("LOCALAPPDATA".to_string(), local.display().to_string());
     let win_env = HostEnv::synthetic(HostPlatform::Windows, &home, vars);
     let cd_files = iter_agent_files_with_env(AGENT_CLAUDE_DESKTOP, &win_env, None);
-    assert_eq!(cd_files.len(), 1, "expected deep Claude Desktop sidecar: {cd_files:?}");
+    assert_eq!(
+        cd_files.len(),
+        1,
+        "expected deep Claude Desktop sidecar: {cd_files:?}"
+    );
 
     // 2. Deep Cursor transcript (>8 levels below root) still found while Cache/node_modules excluded
     let cursor_root = roaming.join("Cursor");
     touch_file(
-        &cursor_root.join("projects/org/repo/sub1/sub2/sub3/sub4/sub5/sub6/agent-transcripts/deep.jsonl"),
+        &cursor_root
+            .join("projects/org/repo/sub1/sub2/sub3/sub4/sub5/sub6/agent-transcripts/deep.jsonl"),
         "{\"role\":\"user\",\"content\":\"deep\"}\n",
     );
     touch_file(
@@ -300,20 +324,33 @@ fn handles_unicode_msix_packages_case_insensitive_antigravity_and_deep_cursor_de
         "{\"role\":\"user\",\"content\":\"skip\"}\n",
     );
     let cur_files = iter_agent_files(AGENT_CURSOR, &cursor_root);
-    assert_eq!(cur_files.len(), 1, "expected deep Cursor file: {cur_files:?}");
+    assert_eq!(
+        cur_files.len(),
+        1,
+        "expected deep Cursor file: {cur_files:?}"
+    );
 
     // 3. Antigravity handles capitalized `Antigravity` variant AND direct `<root>/brain` without
     // polluting cli_version with an arbitrary custom folder name.
     let cap_root = tmp.path().join("gemini_home");
-    let cap_tx = cap_root.join("Antigravity/brain/sess-cap/.system_generated/logs/transcript.jsonl");
+    let cap_tx =
+        cap_root.join("Antigravity/brain/sess-cap/.system_generated/logs/transcript.jsonl");
     touch_file(
         &cap_tx,
         "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
     );
     let cap_found = iter_agent_files(AGENT_ANTIGRAVITY, &cap_root);
-    assert_eq!(cap_found.len(), 1, "expected capitalized Antigravity dir match");
-    let cap_emit = parse_agent_file(AGENT_ANTIGRAVITY, &cap_found[0], TextMode::TieredRedacted).unwrap();
-    assert_eq!(cap_emit.sessions[0].cli_version.as_deref(), Some("Antigravity"));
+    assert_eq!(
+        cap_found.len(),
+        1,
+        "expected capitalized Antigravity dir match"
+    );
+    let cap_emit =
+        parse_agent_file(AGENT_ANTIGRAVITY, &cap_found[0], TextMode::TieredRedacted).unwrap();
+    assert_eq!(
+        cap_emit.sessions[0].cli_version.as_deref(),
+        Some("Antigravity")
+    );
 
     let custom_root = tmp.path().join("custom_agy_store");
     let direct_tx = custom_root.join("brain/sess-direct/.system_generated/logs/transcript.jsonl");
@@ -323,7 +360,12 @@ fn handles_unicode_msix_packages_case_insensitive_antigravity_and_deep_cursor_de
     );
     let direct_found = iter_agent_files(AGENT_ANTIGRAVITY, &custom_root);
     assert_eq!(direct_found.len(), 1, "expected direct <root>/brain match");
-    let direct_emit = parse_agent_file(AGENT_ANTIGRAVITY, &direct_found[0], TextMode::TieredRedacted).unwrap();
+    let direct_emit = parse_agent_file(
+        AGENT_ANTIGRAVITY,
+        &direct_found[0],
+        TextMode::TieredRedacted,
+    )
+    .unwrap();
     assert_eq!(
         direct_emit.sessions[0].cli_version.as_deref(),
         Some("antigravity"),
@@ -435,7 +477,12 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
     std::fs::create_dir_all(&claude_root).unwrap();
 
     // 1. Non-existent intermediate dir followed by `..` must still match `claude_root`.
-    let dotdot_child = base.join("missing_sub").join("..").join(".claude").join("projects").join("a.jsonl");
+    let dotdot_child = base
+        .join("missing_sub")
+        .join("..")
+        .join(".claude")
+        .join("projects")
+        .join("a.jsonl");
     assert!(
         path_is_within(&dotdot_child, &claude_root, HostPlatform::Linux),
         "expected {} to be within {}",
@@ -458,8 +505,16 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         std::fs::create_dir_all(&store_sub).unwrap();
         std::fs::create_dir_all(&link_base).unwrap();
         std::os::unix::fs::symlink(&store_sub, link_base.join("link")).unwrap();
-        let sym_cand = link_base.join("link").join("..").join("offline").join("a.jsonl");
-        assert!(path_is_within(&sym_cand, &tmp.path().join("store"), HostPlatform::Linux));
+        let sym_cand = link_base
+            .join("link")
+            .join("..")
+            .join("offline")
+            .join("a.jsonl");
+        assert!(path_is_within(
+            &sym_cand,
+            &tmp.path().join("store"),
+            HostPlatform::Linux
+        ));
         assert!(!path_is_within(&sym_cand, &link_base, HostPlatform::Linux));
     }
     let cwd_abs_child = std::env::current_dir()
@@ -527,7 +582,9 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         &env,
     );
     assert!(
-        !cfg_plan.pruned_paths.contains(&manifest_key(&missing_cfg_sess)),
+        !cfg_plan
+            .pruned_paths
+            .contains(&manifest_key(&missing_cfg_sess)),
         "missing configured root must retain its entries instead of pruning them"
     );
 
@@ -558,14 +615,16 @@ fn detects_five_new_ide_and_cli_harnesses_across_platforms_and_env_overrides() {
         "{}",
     );
     touch_file(
-        &xdg_cfg.join("Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t1/api_conversation_history.json"),
+        &xdg_cfg.join(
+            "Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t1/api_conversation_history.json",
+        ),
         "[]",
     );
+    touch_file(&linux_home.join(".codeium/windsurf/cascade/c1.json"), "{}");
     touch_file(
-        &linux_home.join(".codeium/windsurf/cascade/c1.json"),
-        "{}",
+        &linux_home.join(".aider/.aider.chat.history.md"),
+        "# aider chat started at 2026-12-08 09:00:00\n#### hi\n",
     );
-    touch_file(&linux_home.join(".aider/.aider.chat.history.md"), "# aider chat started at 2026-12-08 09:00:00\n#### hi\n");
     touch_file(&xdg_data.join("zed/threads/threads.db"), "sqlite");
     let mut linux_vars = BTreeMap::new();
     linux_vars.insert("XDG_CONFIG_HOME".to_string(), xdg_cfg.display().to_string());
@@ -615,12 +674,17 @@ fn detects_five_new_ide_and_cli_harnesses_across_platforms_and_env_overrides() {
         "{}",
     );
     touch_file(
-        &roaming.join("Code/User/globalStorage/kilocode.kilo-code/tasks/t3/api_conversation_history.json"),
+        &roaming.join(
+            "Code/User/globalStorage/kilocode.kilo-code/tasks/t3/api_conversation_history.json",
+        ),
         "[]",
     );
     touch_file(&roaming.join("Windsurf/cascade/c3.json"), "{}");
     touch_file(&local.join("Zed/threads/threads.db"), "sqlite");
-    touch_file(&aider_custom, "# aider chat started at 2026-12-08 09:00:00\n#### ping\n");
+    touch_file(
+        &aider_custom,
+        "# aider chat started at 2026-12-08 09:00:00\n#### ping\n",
+    );
     let mut win_vars = BTreeMap::new();
     win_vars.insert("APPDATA".to_string(), roaming.display().to_string());
     win_vars.insert("LOCALAPPDATA".to_string(), local.display().to_string());

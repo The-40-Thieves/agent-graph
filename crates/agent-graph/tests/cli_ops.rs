@@ -14,7 +14,11 @@ fn redaction_mode_rebuild_preserves_excluded_agent_archived_rows_without_history
     let claude_root = tmp.path().join("claude_root");
     let claude_proj = claude_root.join("projects").join("demo");
     let codex_root = tmp.path().join("codex_root");
-    let codex_sessions_dir = codex_root.join("sessions").join("2026").join("12").join("08");
+    let codex_sessions_dir = codex_root
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("08");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&claude_proj).unwrap();
     std::fs::create_dir_all(&codex_sessions_dir).unwrap();
@@ -122,7 +126,10 @@ fn redaction_mode_rebuild_preserves_excluded_agent_archived_rows_without_history
         ])
         .status()
         .unwrap();
-    assert!(st3.success(), "redaction rebuild with excluded agent failed");
+    assert!(
+        st3.success(),
+        "redaction rebuild with excluded agent failed"
+    );
     assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
 
     // Confirm raw secret was redacted in DuckDB steps while codex session remains intact.
@@ -171,11 +178,24 @@ fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
         vec!["config", "user.email", "dev@example.com"],
         vec!["config", "user.name", "Dev"],
     ] {
-        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "lib.rs"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "lib.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(
         Command::new("git")
             .arg("-C")
@@ -198,7 +218,11 @@ fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
         ])
         .output()
         .unwrap();
-    assert!(mined.status.success(), "lessons failed: {}", String::from_utf8_lossy(&mined.stderr));
+    assert!(
+        mined.status.success(),
+        "lessons failed: {}",
+        String::from_utf8_lossy(&mined.stderr)
+    );
     let mined_json: serde_json::Value = serde_json::from_slice(&mined.stdout).unwrap();
     let cand_id = mined_json["report"]["candidates"][0]["candidate_id"]
         .as_str()
@@ -262,8 +286,7 @@ fn lessons_lifecycle_and_budgeted_brief_cli_roundtrip() {
         "git-only verify failed: {}",
         String::from_utf8_lossy(&verify_git_only.stderr)
     );
-    let git_only_json: serde_json::Value =
-        serde_json::from_slice(&verify_git_only.stdout).unwrap();
+    let git_only_json: serde_json::Value = serde_json::from_slice(&verify_git_only.stdout).unwrap();
     assert!(
         git_only_json["title"]
             .as_str()
@@ -298,21 +321,64 @@ fn verify_pr_writes_report_file_when_out_given() {
         vec!["config", "user.email", "dev@example.com"],
         vec!["config", "user.name", "Dev"],
     ] {
-        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "base"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "a.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "base"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let base_sha = String::from_utf8_lossy(
-        &Command::new("git").arg("-C").arg(&repo_dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        &Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
     )
     .trim()
     .to_string();
 
     std::fs::write(repo_dir.join("a.txt"), "base\nnext\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.txt"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "next"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "a.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "next"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let bin = env!("CARGO_BIN_EXE_agent-graph");
     let out = Command::new(bin)
@@ -330,7 +396,11 @@ fn verify_pr_writes_report_file_when_out_given() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "verify-pr failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "verify-pr failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(written["passed"], serde_json::json!(true));
@@ -400,7 +470,10 @@ fn hooks_cli_install_status_uninstall_roundtrip() {
         String::from_utf8_lossy(&inst.stderr)
     );
     let inst_json: serde_json::Value = serde_json::from_slice(&inst.stdout).unwrap();
-    assert_eq!(inst_json["claude_settings_updated"], serde_json::json!(true));
+    assert_eq!(
+        inst_json["claude_settings_updated"],
+        serde_json::json!(true)
+    );
     assert_eq!(inst_json["scripts_written"].as_array().unwrap().len(), 3);
 
     let st = Command::new(bin)
@@ -423,11 +496,13 @@ fn hooks_cli_install_status_uninstall_roundtrip() {
     let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_json["claude_settings_exists"], serde_json::json!(true));
     assert_eq!(st_json["claude_hooks"].as_array().unwrap().len(), 3);
-    assert!(st_json["claude_hooks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|h| h["installed"] == serde_json::json!(true)));
+    assert!(
+        st_json["claude_hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["installed"] == serde_json::json!(true))
+    );
 
     let un = Command::new(bin)
         .args([
@@ -542,7 +617,10 @@ fn resume_cli_dry_run_json_and_non_resumable_exit_code() {
     let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
     assert_eq!(ok_json["resumable"], serde_json::json!(true));
     assert_eq!(ok_json["program"], serde_json::json!("gemini"));
-    assert_eq!(ok_json["args"], serde_json::json!(["--resume", "gem-uuid-1"]));
+    assert_eq!(
+        ok_json["args"],
+        serde_json::json!(["--resume", "gem-uuid-1"])
+    );
 
     let non_res = Command::new(bin)
         .args([
@@ -665,7 +743,10 @@ fn sync_pull_local_copy_and_ducklake_sync_dry_run_cli() {
         .output()
         .unwrap();
     assert!(!bad_from_db.status.success());
-    assert!(String::from_utf8_lossy(&bad_from_db.stderr).contains("--transport applies only to --remote"));
+    assert!(
+        String::from_utf8_lossy(&bad_from_db.stderr)
+            .contains("--transport applies only to --remote")
+    );
 
     let dl_out = Command::new(bin)
         .args([
@@ -942,7 +1023,9 @@ fn extract_indexes_a_subagent_file_left_under_two_sessions() {
         .unwrap();
         // The same subagent file, as Claude Code leaves it after a fork or resume.
         std::fs::write(
-            proj.join(parent).join("subagents").join("agent-a0000000000000001.jsonl"),
+            proj.join(parent)
+                .join("subagents")
+                .join("agent-a0000000000000001.jsonl"),
             format!("{}\n", line("A", "s1")),
         )
         .unwrap();
@@ -956,14 +1039,27 @@ fn extract_indexes_a_subagent_file_left_under_two_sessions() {
         if incremental {
             cmd.arg("--incremental");
         }
-        cmd.args(["--text", "none", "--no-mirror", "--quiet", "--agents", "claude_code", "--root", &root_arg])
-            .env("HOME", tmp.path())
-            .env("USERPROFILE", tmp.path())
-            .output()
-            .unwrap()
+        cmd.args([
+            "--text",
+            "none",
+            "--no-mirror",
+            "--quiet",
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+        ])
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .output()
+        .unwrap()
     };
     let first = run(false);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     let db_path = out_dir.join("agentgraph.duckdb");
     let first_counts = read_counts(&db_path).unwrap();
     // Two parent sessions with two steps each, and each subagent copy with one.
@@ -971,12 +1067,18 @@ fn extract_indexes_a_subagent_file_left_under_two_sessions() {
 
     // The copy grows; an incremental run replaces only its own rows.
     std::fs::write(
-        proj.join("B").join("subagents").join("agent-a0000000000000001.jsonl"),
+        proj.join("B")
+            .join("subagents")
+            .join("agent-a0000000000000001.jsonl"),
         format!("{}\n{}\n", line("A", "s1"), line("A", "s2")),
     )
     .unwrap();
     let second = run(true);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     let counts = read_counts(&db_path).unwrap();
     assert_eq!((counts.sessions, counts.steps), (4, 7));
 }
@@ -997,7 +1099,10 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
         })
         .to_string()
     };
-    let sub = proj.join("B").join("subagents").join("agent-a0000000000000001.jsonl");
+    let sub = proj
+        .join("B")
+        .join("subagents")
+        .join("agent-a0000000000000001.jsonl");
     std::fs::create_dir_all(sub.parent().unwrap()).unwrap();
     std::fs::write(proj.join("B.jsonl"), format!("{}\n", line("B", "u1"))).unwrap();
     // Recorded under its own folder, the subagent keeps the bare id a store built
@@ -1012,14 +1117,27 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
         if incremental {
             cmd.arg("--incremental");
         }
-        cmd.args(["--text", "none", "--no-mirror", "--quiet", "--agents", "claude_code", "--root", &root_arg])
-            .env("HOME", tmp.path())
-            .env("USERPROFILE", tmp.path())
-            .output()
-            .unwrap()
+        cmd.args([
+            "--text",
+            "none",
+            "--no-mirror",
+            "--quiet",
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+        ])
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .output()
+        .unwrap()
     };
     let first = run(false);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
 
     let bare = "agent-a0000000000000001";
     let annotations = serde_json::json!({
@@ -1050,7 +1168,11 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
     // scoped to its folder; its annotations follow it.
     std::fs::write(&sub, format!("{}\n{}\n", line("A", "s1"), line("A", "s2"))).unwrap();
     let second = run(true);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
 
     let scoped = format!("B/{bare}");
     let store: serde_json::Value =
@@ -1060,7 +1182,10 @@ fn extract_moves_annotations_when_a_subagent_id_is_rescoped() {
     assert_eq!(store["sessions"][&scoped]["session_id"], scoped.as_str());
     assert_eq!(store["sessions"][&scoped]["note"], "keep");
     assert_eq!(store["bookmarks"][0]["session_id"], scoped.as_str());
-    assert_eq!(store["bookmarks"][0]["step_id"], format!("{scoped}:0").as_str());
+    assert_eq!(
+        store["bookmarks"][0]["step_id"],
+        format!("{scoped}:0").as_str()
+    );
 }
 
 fn write_claude_session(dir: &std::path::Path, name: &str, session_id: &str) -> std::path::PathBuf {
@@ -1083,14 +1208,31 @@ fn write_claude_session(dir: &std::path::Path, name: &str, session_id: &str) -> 
     path
 }
 
-fn extract_claude(out_dir: &std::path::Path, root: &std::path::Path, incremental: bool) -> std::process::Output {
+fn extract_claude(
+    out_dir: &std::path::Path,
+    root: &std::path::Path,
+    incremental: bool,
+) -> std::process::Output {
     let out = out_dir.display().to_string();
     let root_arg = format!("claude_code={}", root.display());
-    let mut args = vec!["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--no-mirror", "--quiet"];
+    let mut args = vec![
+        "extract",
+        "--out",
+        &out,
+        "--agents",
+        "claude_code",
+        "--root",
+        &root_arg,
+        "--no-mirror",
+        "--quiet",
+    ];
     if incremental {
         args.push("--incremental");
     }
-    Command::new(env!("CARGO_BIN_EXE_agent-graph")).args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_agent-graph"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -1117,7 +1259,11 @@ fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_res
     let backup = out_dir.join(".agentgraph.bak-4242-1.duckdb");
     std::fs::rename(&db_path, &backup).unwrap();
     let restored = extract_claude(&out_dir, &root, true);
-    assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
     assert!(
         !String::from_utf8_lossy(&restored.stderr).contains("Restored"),
         "--quiet silences the restore notice"
@@ -1129,7 +1275,12 @@ fn missing_db_with_gone_transcripts_refuses_a_rebuild_and_a_legacy_backup_is_res
     std::fs::remove_file(&db_path).unwrap();
     std::fs::remove_file(&gone).unwrap();
     let refused = extract_claude(&out_dir, &root, true);
-    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("REFUSING full rebuild"), "{stderr}");
     assert!(stderr.contains("b.jsonl"), "{stderr}");
@@ -1143,7 +1294,11 @@ fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
     let claude_root = tmp.path().join("claude_root");
     let claude_proj = claude_root.join("projects").join("demo");
     let codex_root = tmp.path().join("codex_root");
-    let codex_dir = codex_root.join("sessions").join("2026").join("12").join("08");
+    let codex_dir = codex_root
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("08");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&claude_proj).unwrap();
     std::fs::create_dir_all(&codex_dir).unwrap();
@@ -1176,8 +1331,17 @@ fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
     let root_cx = format!("codex={}", codex_root.display());
     let extract = |incremental: bool| {
         let mut args = vec![
-            "extract", "--out", &out, "--agents", "claude_code,codex", "--root", &root_cl,
-            "--root", &root_cx, "--no-mirror", "--quiet",
+            "extract",
+            "--out",
+            &out,
+            "--agents",
+            "claude_code,codex",
+            "--root",
+            &root_cl,
+            "--root",
+            &root_cx,
+            "--no-mirror",
+            "--quiet",
         ];
         if incremental {
             args.push("--incremental");
@@ -1198,7 +1362,12 @@ fn missing_db_refuses_a_rebuild_that_would_drop_an_excluded_agents_sessions() {
     // With the database gone there are no archived rows to keep the excluded agent's sessions.
     std::fs::remove_file(&db_path).unwrap();
     let refused = extract(true);
-    assert_eq!(refused.status.code(), Some(3), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     assert!(String::from_utf8_lossy(&refused.stderr).contains("codex"));
 }
 
@@ -1240,15 +1409,36 @@ fn missing_db_refuses_an_archive_rebuild_that_leaves_snapshots_out() {
     let out = out_dir.display().to_string();
     let root_arg = format!("claude_code={}", root.display());
     let mirrored = Command::new(bin)
-        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .args([
+            "extract",
+            "--out",
+            &out,
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+            "--quiet",
+        ])
         .output()
         .unwrap();
-    assert!(mirrored.status.success(), "{}", String::from_utf8_lossy(&mirrored.stderr));
+    assert!(
+        mirrored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mirrored.stderr)
+    );
 
     let db_path = out_dir.join("agentgraph.duckdb");
     std::fs::remove_file(&db_path).unwrap();
     let refused = Command::new(bin)
-        .args(["extract", "--out", &out, "--from-archive", "--limit", "1", "--quiet"])
+        .args([
+            "extract",
+            "--out",
+            &out,
+            "--from-archive",
+            "--limit",
+            "1",
+            "--quiet",
+        ])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1270,10 +1460,23 @@ fn missing_db_with_an_unreadable_manifest_refuses_a_rebuild() {
     let out = out_dir.display().to_string();
     let root_arg = format!("claude_code={}", root.display());
     let mirrored = Command::new(bin)
-        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .args([
+            "extract",
+            "--out",
+            &out,
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+            "--quiet",
+        ])
         .output()
         .unwrap();
-    assert!(mirrored.status.success(), "{}", String::from_utf8_lossy(&mirrored.stderr));
+    assert!(
+        mirrored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mirrored.stderr)
+    );
 
     let db_path = out_dir.join("agentgraph.duckdb");
     std::fs::remove_file(&db_path).unwrap();
@@ -1284,12 +1487,21 @@ fn missing_db_with_an_unreadable_manifest_refuses_a_rebuild() {
         if archive {
             args.push("--from-archive");
         } else {
-            args.extend(["--agents", "claude_code", "--root", &root_arg, "--incremental"]);
+            args.extend([
+                "--agents",
+                "claude_code",
+                "--root",
+                &root_arg,
+                "--incremental",
+            ]);
         }
         let refused = Command::new(bin).args(&args).output().unwrap();
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(!refused.status.success(), "archive={archive}: {stderr}");
-        assert!(stderr.contains("manifest.json"), "archive={archive}: {stderr}");
+        assert!(
+            stderr.contains("manifest.json"),
+            "archive={archive}: {stderr}"
+        );
         assert!(!db_path.exists(), "archive={archive}: nothing was rebuilt");
     }
 }
@@ -1306,25 +1518,45 @@ fn extract_waits_for_another_writer_and_then_refuses() {
     let db_path = out_dir.join("agentgraph.duckdb");
 
     // This test process stands in for another writer holding the lock.
-    let holder = std::fs::File::create(agent_graph_core::store::writer_lock_path(&db_path)).unwrap();
+    let holder =
+        std::fs::File::create(agent_graph_core::store::writer_lock_path(&db_path)).unwrap();
     holder.lock().unwrap();
     let blocked = extract_claude(&out_dir, &root, false);
     let stderr = String::from_utf8_lossy(&blocked.stderr);
     assert!(!blocked.status.success(), "{stderr}");
     assert!(stderr.contains("another agent-graph process"), "{stderr}");
-    assert!(!db_path.exists() && !out_dir.join("manifest.json").exists(), "nothing was written");
+    assert!(
+        !db_path.exists() && !out_dir.join("manifest.json").exists(),
+        "nothing was written"
+    );
 
     drop(holder);
     let ran = extract_claude(&out_dir, &root, false);
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
     assert_eq!(read_counts(&db_path).unwrap().sessions, 1);
 }
 
-fn extract_claude_mirrored(out_dir: &std::path::Path, root: &std::path::Path) -> std::process::Output {
+fn extract_claude_mirrored(
+    out_dir: &std::path::Path,
+    root: &std::path::Path,
+) -> std::process::Output {
     let out = out_dir.display().to_string();
     let root_arg = format!("claude_code={}", root.display());
     Command::new(env!("CARGO_BIN_EXE_agent-graph"))
-        .args(["extract", "--out", &out, "--agents", "claude_code", "--root", &root_arg, "--quiet"])
+        .args([
+            "extract",
+            "--out",
+            &out,
+            "--agents",
+            "claude_code",
+            "--root",
+            &root_arg,
+            "--quiet",
+        ])
         .output()
         .unwrap()
 }
@@ -1354,29 +1586,48 @@ fn a_full_rebuild_reads_deleted_transcripts_from_the_mirror_and_keeps_the_old_da
     let gone = write_claude_session(&proj, "b.jsonl", "fill-b");
     let db_path = out_dir.join("agentgraph.duckdb");
     let first = extract_claude_mirrored(&out_dir, &root);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
 
     // A full rebuild over the database, with one transcript deleted: it used to exit 3.
     std::fs::remove_file(&gone).unwrap();
     let rebuilt = extract_claude_mirrored(&out_dir, &root);
-    assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));
+    assert!(
+        rebuilt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
     assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
     let entry = manifest_entry(&out_dir, &gone);
     assert_eq!(entry["pruned"], serde_json::Value::Bool(true), "{entry}");
     let kept = out_dir.join("agentgraph.duckdb.pre-rebuild");
-    assert!(kept.is_file(), "the database a full rebuild replaced is kept");
+    assert!(
+        kept.is_file(),
+        "the database a full rebuild replaced is kept"
+    );
     assert_eq!(read_counts(&kept).unwrap().sessions, 2);
 
     // An incremental refresh swaps the database again but leaves the pre-rebuild copy.
     let inc = extract_claude(&out_dir, &root, true);
-    assert!(inc.status.success(), "{}", String::from_utf8_lossy(&inc.stderr));
+    assert!(
+        inc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
     assert!(kept.is_file());
 
     // With the database gone too, the rebuild still comes back whole from the mirror.
     std::fs::remove_file(&db_path).unwrap();
     let from_nothing = extract_claude_mirrored(&out_dir, &root);
-    assert!(from_nothing.status.success(), "{}", String::from_utf8_lossy(&from_nothing.stderr));
+    assert!(
+        from_nothing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_nothing.stderr)
+    );
     assert_eq!(read_counts(&db_path).unwrap().sessions, 2);
 }
 
@@ -1398,8 +1649,16 @@ fn a_full_rebuild_refuses_when_a_deleted_transcripts_snapshot_is_damaged() {
     let refused = extract_claude_mirrored(&out_dir, &root);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains("could not be read from the mirror"), "{stderr}");
-    assert_eq!(read_counts(&out_dir.join("agentgraph.duckdb")).unwrap().sessions, 2);
+    assert!(
+        stderr.contains("could not be read from the mirror"),
+        "{stderr}"
+    );
+    assert_eq!(
+        read_counts(&out_dir.join("agentgraph.duckdb"))
+            .unwrap()
+            .sessions,
+        2
+    );
 }
 
 fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

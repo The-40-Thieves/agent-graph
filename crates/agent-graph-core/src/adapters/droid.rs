@@ -39,7 +39,8 @@ pub fn iter_droid(root: &Path) -> Vec<PathBuf> {
 
 fn load_droid_settings(jsonl_path: &Path) -> (Option<String>, Option<TokenUsage>) {
     let settings_path = jsonl_path.with_extension("settings.json");
-    let Ok(text) = super::read_capped_to_string(&settings_path, super::MAX_SIDECAR_FILE_BYTES) else {
+    let Ok(text) = super::read_capped_to_string(&settings_path, super::MAX_SIDECAR_FILE_BYTES)
+    else {
         return (None, None);
     };
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
@@ -121,10 +122,7 @@ pub fn parse_droid(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         let native_id = value_to_opt_str(rec.get("id"));
 
         if kind == "compaction_state" {
-            let txt = rec
-                .get("summaryText")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let txt = rec.get("summaryText").and_then(Value::as_str).unwrap_or("");
             let (stored, len) = apply_text_policy(
                 if txt.is_empty() { None } else { Some(txt) },
                 text_mode,

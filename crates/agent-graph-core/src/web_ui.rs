@@ -11,9 +11,9 @@ use crate::git_hooks::{
 };
 use crate::host::path_within_root;
 use crate::inventory::{
-    InstalledSkill, LessonLifecycleState, LessonsMineConfig, MissingSkill,
-    ModelPinnedSkill, PlurCandidate, SkillsScanConfig, SkillsSummary, apply_lesson_lifecycle,
-    build_skills_inventory, default_skills_scan_config, mine_lessons,
+    InstalledSkill, LessonLifecycleState, LessonsMineConfig, MissingSkill, ModelPinnedSkill,
+    PlurCandidate, SkillsScanConfig, SkillsSummary, apply_lesson_lifecycle, build_skills_inventory,
+    default_skills_scan_config, mine_lessons,
 };
 use crate::paths::path_key;
 use crate::redact::{RedactionMode, redact_lines_for_mode, redact_text_for_mode};
@@ -98,9 +98,9 @@ pub fn parse_and_validate_bind_ip(raw: &str) -> anyhow::Result<IpAddr> {
     } else {
         trimmed
     };
-    let ip: IpAddr = candidate
-        .parse()
-        .with_context(|| format!("invalid bind IP '{raw}' (expected 127.0.0.1, ::1, or tailnet IP)"))?;
+    let ip: IpAddr = candidate.parse().with_context(|| {
+        format!("invalid bind IP '{raw}' (expected 127.0.0.1, ::1, or tailnet IP)")
+    })?;
     if !is_allowed_local_or_tailnet_ip(ip) {
         bail!(
             "refusing non-local bind address '{ip}': UI may bind only to loopback (127.0.0.1, ::1) or Tailscale tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48)"
@@ -245,9 +245,7 @@ fn is_loopback_authority(authority: &str) -> bool {
         None => trimmed,
     };
     host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -480,7 +478,9 @@ pub struct OverviewPayload {
     pub tags: Vec<String>,
 }
 
-async fn handle_overview(State(st): State<Arc<UiState>>) -> Result<Json<OverviewPayload>, ApiError> {
+async fn handle_overview(
+    State(st): State<Arc<UiState>>,
+) -> Result<Json<OverviewPayload>, ApiError> {
     let payload = tokio::task::spawn_blocking(move || compute_overview(&st))
         .await
         .map_err(|e| ApiError(anyhow::anyhow!(e), StatusCode::INTERNAL_SERVER_ERROR))?
@@ -495,7 +495,9 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     let ann = load_annotations(&st.out_dir)?;
     let mut bookmark_tags_by_sid: HashMap<String, BTreeSet<String>> = HashMap::new();
     for bm in &ann.bookmarks {
-        let entry = bookmark_tags_by_sid.entry(bm.session_id.clone()).or_default();
+        let entry = bookmark_tags_by_sid
+            .entry(bm.session_id.clone())
+            .or_default();
         for t in &bm.tags {
             entry.insert(t.clone());
         }
@@ -504,8 +506,7 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     let sessions: i64 = con.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let steps: i64 = con.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))?;
     let tool_calls: i64 = con.query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))?;
-    let file_touches: i64 =
-        con.query_row("SELECT COUNT(*) FROM file_touches", [], |r| r.get(0))?;
+    let file_touches: i64 = con.query_row("SELECT COUNT(*) FROM file_touches", [], |r| r.get(0))?;
     let commit_links: i64 = if table_exists(&con, "commit_links") {
         con.query_row("SELECT COUNT(*) FROM commit_links", [], |r| r.get(0))
             .unwrap_or(0)
@@ -537,8 +538,9 @@ pub fn compute_overview(st: &UiState) -> anyhow::Result<OverviewPayload> {
     }
 
     let mut projects = BTreeSet::new();
-    let mut p_stmt =
-        con.prepare("SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND project != ''")?;
+    let mut p_stmt = con.prepare(
+        "SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND project != ''",
+    )?;
     let mut p_rows = p_stmt.query([])?;
     while let Some(r) = p_rows.next()? {
         if let Ok(p) = r.get::<_, String>(0) {
@@ -633,7 +635,9 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
     let ann = load_annotations(&st.out_dir)?;
     let mut bookmark_tags_by_sid: HashMap<String, BTreeSet<String>> = HashMap::new();
     for bm in &ann.bookmarks {
-        let entry = bookmark_tags_by_sid.entry(bm.session_id.clone()).or_default();
+        let entry = bookmark_tags_by_sid
+            .entry(bm.session_id.clone())
+            .or_default();
         for t in &bm.tags {
             entry.insert(t.clone());
         }
@@ -641,11 +645,10 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
 
     let limit = q.limit.unwrap_or(60).clamp(1, MAX_LIST_LIMIT);
     let offset = q.offset.unwrap_or(0);
-    let q_low = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let q_low =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
     let proj_low = q
         .project
         .as_deref()
@@ -713,9 +716,7 @@ pub fn query_sessions_ui(st: &UiState, q: SessionsParams) -> anyhow::Result<Sess
         let source_kind: String = r.get(14)?;
 
         let s_ann = ann.sessions.get(&sid);
-        let eff_proj = s_ann
-            .and_then(|a| a.manual_project.clone())
-            .or(project);
+        let eff_proj = s_ann.and_then(|a| a.manual_project.clone()).or(project);
         let mut combined_tags = BTreeSet::new();
         if let Some(a) = s_ann {
             for t in &a.tags {
@@ -927,20 +928,33 @@ pub struct SessionDetailPayload {
     pub steps: Vec<UiStep>,
 }
 
-fn extract_tool_diff_lines(preview: Option<&str>, redact_fn: &dyn Fn(&str) -> String) -> Vec<String> {
+fn extract_tool_diff_lines(
+    preview: Option<&str>,
+    redact_fn: &dyn Fn(&str) -> String,
+) -> Vec<String> {
     let Some(raw) = preview else {
         return Vec::new();
     };
     let mut lines = Vec::new();
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
-        if let Some(patch) = val.get("patch").or_else(|| val.get("diff")).and_then(Value::as_str) {
+        if let Some(patch) = val
+            .get("patch")
+            .or_else(|| val.get("diff"))
+            .and_then(Value::as_str)
+        {
             for l in patch.lines().take(MAX_DIFF_LINES) {
                 lines.push(redact_fn(l));
             }
             return lines;
         }
-        let old_s = val.get("old_string").or_else(|| val.get("TargetContent")).and_then(Value::as_str);
-        let new_s = val.get("new_string").or_else(|| val.get("ReplacementContent")).and_then(Value::as_str);
+        let old_s = val
+            .get("old_string")
+            .or_else(|| val.get("TargetContent"))
+            .and_then(Value::as_str);
+        let new_s = val
+            .get("new_string")
+            .or_else(|| val.get("ReplacementContent"))
+            .and_then(Value::as_str);
         if old_s.is_some() || new_s.is_some() {
             lines.push("@@ edit @@".to_string());
             if let Some(o) = old_s {
@@ -961,12 +975,20 @@ fn extract_tool_diff_lines(preview: Option<&str>, redact_fn: &dyn Fn(&str) -> St
                     break;
                 }
                 lines.push(format!("@@ edit {} @@", idx + 1));
-                if let Some(o) = ed.get("Target").or_else(|| ed.get("old_string")).and_then(Value::as_str) {
+                if let Some(o) = ed
+                    .get("Target")
+                    .or_else(|| ed.get("old_string"))
+                    .and_then(Value::as_str)
+                {
                     for l in o.lines().take(40) {
                         lines.push(format!("-{}", redact_fn(l)));
                     }
                 }
-                if let Some(n) = ed.get("Replacement").or_else(|| ed.get("new_string")).and_then(Value::as_str) {
+                if let Some(n) = ed
+                    .get("Replacement")
+                    .or_else(|| ed.get("new_string"))
+                    .and_then(Value::as_str)
+                {
                     for l in n.lines().take(40) {
                         lines.push(format!("+{}", redact_fn(l)));
                     }
@@ -974,7 +996,11 @@ fn extract_tool_diff_lines(preview: Option<&str>, redact_fn: &dyn Fn(&str) -> St
             }
             return lines;
         }
-        if let Some(content) = val.get("content").or_else(|| val.get("file_text")).and_then(Value::as_str) {
+        if let Some(content) = val
+            .get("content")
+            .or_else(|| val.get("file_text"))
+            .and_then(Value::as_str)
+        {
             lines.push("@@ write @@".to_string());
             for l in content.lines().take(MAX_DIFF_LINES - 1) {
                 lines.push(format!("+{}", redact_fn(l)));
@@ -1047,14 +1073,25 @@ pub fn query_session_detail(
             r.get::<_, String>(10)?,
         ))
     });
-    let Ok((sid, agent, title, project, model, git_branch, started_at, ended_at, parent_session_id, source_id, source_kind)) = meta else {
+    let Ok((
+        sid,
+        agent,
+        title,
+        project,
+        model,
+        git_branch,
+        started_at,
+        ended_at,
+        parent_session_id,
+        source_id,
+        source_kind,
+    )) = meta
+    else {
         return Ok(None);
     };
 
     let s_ann = ann.sessions.get(&sid);
-    let eff_proj = s_ann
-        .and_then(|a| a.manual_project.clone())
-        .or(project);
+    let eff_proj = s_ann.and_then(|a| a.manual_project.clone()).or(project);
     let tags: Vec<String> = s_ann
         .map(|a| a.tags.iter().map(|t| st.redact(t)).collect())
         .unwrap_or_default();
@@ -1328,11 +1365,10 @@ pub fn query_files_ui(st: &UiState, q: FilesParams) -> anyhow::Result<FilesPaylo
     let con = open_ro(&st.db_path)?;
     let has_cfl = table_exists(&con, "commit_file_links");
     let limit = q.limit.unwrap_or(25).clamp(1, MAX_LIST_LIMIT) as i64;
-    let q_low = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let q_low =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
     let mut commit_counts: HashMap<String, i64> = HashMap::new();
     if has_cfl {
@@ -1353,7 +1389,11 @@ pub fn query_files_ui(st: &UiState, q: FilesParams) -> anyhow::Result<FilesPaylo
                GROUP BY lower(path_key) \
                ORDER BY cnt DESC LIMIT ?";
     let mut stmt = con.prepare(sql)?;
-    let mut rows = stmt.query(params![opt_duck(q_low.as_deref()), opt_duck(q_low.as_deref()), limit])?;
+    let mut rows = stmt.query(params![
+        opt_duck(q_low.as_deref()),
+        opt_duck(q_low.as_deref()),
+        limit
+    ])?;
     let mut files = Vec::new();
     while let Some(r) = rows.next()? {
         let p: String = r.get(0)?;
@@ -1431,7 +1471,10 @@ struct FileCommitMatch {
     repo_path: String,
 }
 
-pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Result<FileHistoryPayload> {
+pub fn query_file_history_ui(
+    st: &UiState,
+    q: FileHistoryParams,
+) -> anyhow::Result<FileHistoryPayload> {
     let con = open_ro(&st.db_path)?;
     let v1 = is_schema_v1(&st.db_path)?;
     let has_prov = con_has_provenance(&con)?;
@@ -1452,7 +1495,17 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
         )?;
         let mut crows = cstmt.query([])?;
         while let Some(r) = crows.next()? {
-            if let (Ok(sid), Ok(pk), Ok(sha), Ok(status), Ok(subj), Ok(al), Ok(hl), Ok(dp), Ok(repo_path)) = (
+            if let (
+                Ok(sid),
+                Ok(pk),
+                Ok(sha),
+                Ok(status),
+                Ok(subj),
+                Ok(al),
+                Ok(hl),
+                Ok(dp),
+                Ok(repo_path),
+            ) = (
                 r.get::<_, String>(0),
                 r.get::<_, String>(1),
                 r.get::<_, String>(2),
@@ -1477,7 +1530,11 @@ pub fn query_file_history_ui(st: &UiState, q: FileHistoryParams) -> anyhow::Resu
     }
 
     let fid_col = "coalesce(ft.fidelity, '')";
-    let src_col = if !v1 && has_prov { "coalesce(s.source_id, 'local')" } else { "'local'" };
+    let src_col = if !v1 && has_prov {
+        "coalesce(s.source_id, 'local')"
+    } else {
+        "'local'"
+    };
     let sql = format!(
         "SELECT ft.session_id, s.title, ft.agent, {src_col}, ft.path, lower(ft.path_key), \
                 coalesce(ft.op, ''), {fid_col}, ft.ts::VARCHAR, tc.raw_tool, \
@@ -1629,9 +1686,9 @@ fn collect_indexed_repo_roots(con: &Connection, ann: &AnnotationsStore) -> Vec<P
             roots.push(PathBuf::from(trimmed));
         }
     };
-    if let Ok(mut stmt) =
-        con.prepare("SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> ''")
-        && let Ok(mut rows) = stmt.query([])
+    if let Ok(mut stmt) = con.prepare(
+        "SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL AND trim(project) <> ''",
+    ) && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(r)) = rows.next() {
             if let Ok(p) = r.get::<_, String>(0) {
@@ -1704,9 +1761,9 @@ pub fn query_lessons_ui(
     q: LessonsApiParams,
 ) -> Result<LessonsApiPayload, (StatusCode, anyhow::Error)> {
     let state_filter = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(
-            LessonLifecycleState::parse(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-        ),
+        Some(raw) => {
+            Some(LessonLifecycleState::parse(raw).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
+        }
         None => None,
     };
     let limit = q.limit.unwrap_or(80).clamp(1, MAX_LIST_LIMIT);
@@ -1718,11 +1775,10 @@ pub fn query_lessons_ui(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let q_low = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let q_low =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
     let con = open_ro(&st.db_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let ann = load_annotations(&st.out_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1750,7 +1806,8 @@ pub fn query_lessons_ui(
         limit: MAX_LIST_LIMIT,
         project_filter: project_filter.clone(),
     };
-    let mined = mine_lessons(&st.db_path, &cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mined =
+        mine_lessons(&st.db_path, &cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut list = apply_lesson_lifecycle(
         &st.out_dir,
         mined.candidates,
@@ -1886,11 +1943,10 @@ pub fn query_skills_ui_with_config(
     }
 
     let limit = q.limit.unwrap_or(MAX_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
-    let q_low = q
-        .q
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let q_low =
+        q.q.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
     let agent_filter = q
         .agent
         .as_deref()
@@ -2066,7 +2122,9 @@ fn resolve_indexed_file_for_blame(
         else {
             return Err((
                 StatusCode::FORBIDDEN,
-                anyhow::anyhow!("forbidden: repository '{repo_str}' is outside indexed repositories"),
+                anyhow::anyhow!(
+                    "forbidden: repository '{repo_str}' is outside indexed repositories"
+                ),
             ));
         };
         let matched_repo =
@@ -2199,7 +2257,10 @@ pub fn query_blame_ui(
     let top = PathBuf::from(top_raw.trim());
     // Only a repository a session worked in is readable. An indexed folder that merely holds
     // other work trees (a projects folder, the home directory) does not open them.
-    if !indexed_repos.iter().any(|r| path_within_canon(&top, r).is_some()) {
+    if !indexed_repos
+        .iter()
+        .any(|r| path_within_canon(&top, r).is_some())
+    {
         return Err((
             StatusCode::FORBIDDEN,
             anyhow::anyhow!("forbidden: no indexed session worked in this file's repository"),
@@ -2748,7 +2809,9 @@ async fn handle_live_sse(
             }
             Err(err) => {
                 let data = json!({ "error": format!("{err:#}") }).to_string();
-                let _ = tx.send(Ok(Event::default().event("error").data(data))).await;
+                let _ = tx
+                    .send(Ok(Event::default().event("error").data(data)))
+                    .await;
                 if once {
                     return;
                 }
