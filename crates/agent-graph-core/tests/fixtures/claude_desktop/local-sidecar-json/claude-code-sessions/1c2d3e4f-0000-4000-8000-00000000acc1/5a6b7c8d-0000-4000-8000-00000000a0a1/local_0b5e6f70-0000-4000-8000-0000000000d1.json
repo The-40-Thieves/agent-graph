@@ -1,0 +1,17 @@
+{
+  "sessionId": "local_0b5e6f70-0000-4000-8000-0000000000d1",
+  "cliSessionId": "5f3c2a10-0000-4000-8000-000000000001",
+  "cwd": "/work/demo-repo",
+  "originCwd": "/work/demo-repo",
+  "title": "Fix parser dropping last token",
+  "model": "claude-opus-4-8",
+  "createdAt": 1796115600000,
+  "lastActivityAt": 1796115670000,
+  "lastFocusedAt": 1796115680000,
+  "isArchived": false,
+  "permissionMode": "default",
+  "writtenBranches": [
+    "fix/parser-last-token"
+  ],
+  "prUrl": "https://github.com/example-org/demo-repo/pull/7"
+}

@@ -1,0 +1,29 @@
+{
+  "cwd": "/work/demo-repo",
+  "files_in_context": [
+    {
+      "path": "src/lib.rs",
+      "record_state": "active",
+      "record_source": "read_tool",
+      "cline_read_date": 1793697260000,
+      "cline_edit_date": null,
+      "user_edit_date": null
+    },
+    {
+      "path": "Cargo.toml",
+      "record_state": "active",
+      "record_source": "file_mentioned",
+      "cline_read_date": 1793697245000,
+      "cline_edit_date": null,
+      "user_edit_date": null
+    }
+  ],
+  "model_usage": [
+    {
+      "ts": 1793697246000,
+      "model_id": "claude-sonnet-4-5-20250929",
+      "model_provider_id": "anthropic",
+      "mode": "act"
+    }
+  ]
+}

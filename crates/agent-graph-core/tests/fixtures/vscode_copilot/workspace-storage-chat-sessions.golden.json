@@ -1,0 +1,259 @@
+[
+  {
+    "file": "<ROOT>/User/workspaceStorage/5f0c2a9e8d7b6a4c3e2f1a0b9c8d7e6f/chatSessions/0b6e3c1a-7d42-4f19-9a8e-2c5d1f0e7a31.json",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "vscode_copilot",
+        "source_path": "<ROOT>/User/workspaceStorage/5f0c2a9e8d7b6a4c3e2f1a0b9c8d7e6f/chatSessions/0b6e3c1a-7d42-4f19-9a8e-2c5d1f0e7a31.json",
+        "title": "Add checked_div helper",
+        "started_at": "2026-11-03T09:14:00",
+        "ended_at": "2026-11-03T09:16:40",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": null,
+        "model": "copilot/claude-sonnet-4.5",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 4,
+        "n_tool_calls": 2,
+        "cli_version": "vscode-copilot",
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": null,
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": "2026-11-03T09:14:05",
+        "text_len": 76,
+        "text": "Add a checked_div helper to src/lib.rs that returns None on division by zero",
+        "usage": null
+      },
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "seq": 1,
+        "prev_step_id": "<step-3>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-03T09:14:05",
+        "text_len": 105,
+        "text": "I'll add `checked_div` next to `div` in src/lib.rs.\nAdded `checked_div`; it returns `None` when `b == 0`.",
+        "usage": {
+          "input_tokens": 4210,
+          "output_tokens": 186,
+          "cache_write_tokens": null,
+          "cache_read_tokens": null
+        }
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "seq": 2,
+        "prev_step_id": "<step-4>",
+        "native_id": null,
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": "2026-11-03T09:16:30",
+        "text_len": 13,
+        "text": "Run the tests",
+        "usage": null
+      },
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "seq": 3,
+        "prev_step_id": "<step-5>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-03T09:16:30",
+        "text_len": 17,
+        "text": "All 6 tests pass.",
+        "usage": {
+          "input_tokens": 4630,
+          "output_tokens": 41,
+          "cache_write_tokens": null,
+          "cache_read_tokens": null
+        }
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "<call-7>",
+        "native_call_id": "call_rf_01",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "tool_class": "other",
+        "raw_tool": "copilot_readFile",
+        "ts": "2026-11-03T09:14:05",
+        "ok": null,
+        "nested": false,
+        "arg_digest": "1384df289cac76ea",
+        "arg_preview": "{\"value\": \"Reading /work/demo-repo/src/lib.rs, lines 1 to 40\"}"
+      },
+      {
+        "call_id": "<call-8>",
+        "native_call_id": "call_rt_02",
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "tool_class": "other",
+        "raw_tool": "run_in_terminal",
+        "ts": "2026-11-03T09:16:30",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "2509c8ffe65e71a3",
+        "arg_preview": "{\"value\": \"Running `cargo test --lib`\"}"
+      }
+    ],
+    "file_touches": [
+      {
+        "call_id": null,
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "path": "/work/demo-repo/src/lib.rs",
+        "path_key": "/work/demo-repo/src/lib.rs",
+        "op": "read",
+        "collection_method": "tool_arg",
+        "fidelity": "observed",
+        "ts": "2026-11-03T09:14:05",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      },
+      {
+        "call_id": null,
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "vscode_copilot",
+        "path": "/work/demo-repo/src/lib.rs",
+        "path_key": "/work/demo-repo/src/lib.rs",
+        "op": "edit",
+        "collection_method": "tool_arg",
+        "fidelity": "observed",
+        "ts": "2026-11-03T09:14:05",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  },
+  {
+    "file": "<ROOT>/User/workspaceStorage/5f0c2a9e8d7b6a4c3e2f1a0b9c8d7e6f/chatSessions/c4a1e9d2-58b3-4e7f-8a06-91d2b3c4e5f6.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-9>",
+        "thread_id": "<session-10>",
+        "agent": "vscode_copilot",
+        "source_path": "<ROOT>/User/workspaceStorage/5f0c2a9e8d7b6a4c3e2f1a0b9c8d7e6f/chatSessions/c4a1e9d2-58b3-4e7f-8a06-91d2b3c4e5f6.jsonl",
+        "title": "parse_config on missing file",
+        "started_at": "2026-11-04T15:02:00",
+        "ended_at": "2026-11-04T15:02:10",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": null,
+        "model": "copilot/gpt-5-mini",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 2,
+        "n_tool_calls": 0,
+        "cli_version": "vscode-copilot",
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-11>",
+        "session_id": "<session-9>",
+        "agent": "vscode_copilot",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": null,
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": "2026-11-04T15:02:10",
+        "text_len": 65,
+        "text": "What does parse_config in src/config.rs return on a missing file?",
+        "usage": null
+      },
+      {
+        "step_id": "<step-12>",
+        "session_id": "<session-9>",
+        "agent": "vscode_copilot",
+        "seq": 1,
+        "prev_step_id": "<step-11>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-04T15:02:10",
+        "text_len": 69,
+        "text": "It returns `Config::default()` and logs a warning; see src/config.rs.",
+        "usage": {
+          "input_tokens": 1980,
+          "output_tokens": 35,
+          "cache_write_tokens": null,
+          "cache_read_tokens": null
+        }
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [
+      {
+        "call_id": null,
+        "step_id": "<step-12>",
+        "session_id": "<session-9>",
+        "agent": "vscode_copilot",
+        "path": "/work/demo-repo/src/config.rs",
+        "path_key": "/work/demo-repo/src/config.rs",
+        "op": "read",
+        "collection_method": "prose",
+        "fidelity": "inferred",
+        "ts": "2026-11-04T15:02:10",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]

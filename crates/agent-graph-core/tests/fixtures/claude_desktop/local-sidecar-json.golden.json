@@ -1,0 +1,102 @@
+[
+  {
+    "file": "<ROOT>/claude-code-sessions/1c2d3e4f-0000-4000-8000-00000000acc1/5a6b7c8d-0000-4000-8000-00000000a0a1/local_0b5e6f70-0000-4000-8000-0000000000d1.json",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "claude_desktop",
+        "source_path": "<ROOT>/claude-code-sessions/1c2d3e4f-0000-4000-8000-00000000acc1/5a6b7c8d-0000-4000-8000-00000000a0a1/local_0b5e6f70-0000-4000-8000-0000000000d1.json",
+        "title": "Fix parser dropping last token",
+        "started_at": "2026-12-01T09:00:00",
+        "ended_at": "2026-12-01T09:01:10",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": "fix/parser-last-token",
+        "model": "claude-opus-4-8",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 1,
+        "n_tool_calls": 0,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "claude_desktop",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "local_0b5e6f70-0000-4000-8000-0000000000d1",
+        "replay": false,
+        "role": "system",
+        "kind": "sidecar_metadata",
+        "ts": "2026-12-01T09:00:00",
+        "text_len": 199,
+        "text": "title: Fix parser dropping last token\nworkspace: /work/demo-repo\ncliSessionId: 5f3c2a10-0000-4000-8000-000000000001\npr: https://github.com/example-org/demo-repo/pull/7\nbranches: fix/parser-last-token",
+        "usage": null
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  },
+  {
+    "file": "<ROOT>/claude-code-sessions/1c2d3e4f-0000-4000-8000-00000000acc1/5a6b7c8d-0000-4000-8000-00000000a0a1/local_0b5e6f70-0000-4000-8000-0000000000d2.json",
+    "sessions": [
+      {
+        "session_id": "<session-4>",
+        "thread_id": "<session-5>",
+        "agent": "claude_desktop",
+        "source_path": "<ROOT>/claude-code-sessions/1c2d3e4f-0000-4000-8000-00000000acc1/5a6b7c8d-0000-4000-8000-00000000a0a1/local_0b5e6f70-0000-4000-8000-0000000000d2.json",
+        "title": "Draft release notes",
+        "started_at": "2026-11-29T09:03:20",
+        "ended_at": "2026-11-29T09:18:20",
+        "project": "/work/other-repo",
+        "project_key": "/work/other-repo",
+        "git_branch": null,
+        "model": "claude-sonnet-4-7",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 1,
+        "n_tool_calls": 0,
+        "cli_version": null,
+        "source_pruned": true,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/other-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-4>",
+        "agent": "claude_desktop",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "local_0b5e6f70-0000-4000-8000-0000000000d2",
+        "replay": false,
+        "role": "system",
+        "kind": "sidecar_metadata",
+        "ts": "2026-11-29T09:03:20",
+        "text_len": 105,
+        "text": "title: Draft release notes\nworkspace: /work/other-repo\ncliSessionId: 9a8b7c6d-0000-4000-8000-000000000002",
+        "usage": null
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]

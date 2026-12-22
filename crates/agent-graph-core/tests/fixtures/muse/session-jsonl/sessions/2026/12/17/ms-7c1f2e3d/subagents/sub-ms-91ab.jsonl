@@ -1,0 +1,2 @@
+{"recorded_at":1797508801200000,"stream":{"id":"sub-ms-91ab"},"sequence":1,"payload_type":"runtime.user_intent.accepted","payload":{"source_session_id":"ms-7c1f2e3d","model_messages":[{"role":"user","content":[{"type":"text","text":"Summarise the Token enum in src/lexer.rs"}]}]}}
+{"recorded_at":1797508801500000,"stream":{"id":"sub-ms-91ab"},"sequence":2,"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"assistant_message_committed","text":"Token has two variants: Ident and Num."}}}

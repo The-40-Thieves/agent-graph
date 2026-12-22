@@ -1,0 +1,36 @@
+[
+  {
+    "header": "Gemini Apps",
+    "title": "Prompted How do I read docs/ARCHITECTURE.md quickly?",
+    "time": "2026-11-22T10:00:00.000Z",
+    "products": [
+      "Gemini Apps"
+    ],
+    "activityControls": [
+      "Gemini Apps Activity"
+    ],
+    "safeHtmlItem": [
+      {
+        "html": "<p>Start with the overview section, then skim the diagrams.</p>"
+      }
+    ]
+  },
+  {
+    "header": "Gemini Apps",
+    "title": "Prompted Summarize the release plan",
+    "time": "2026-11-22T10:05:00.000Z",
+    "subtitles": [
+      {
+        "name": "Shared from a conversation"
+      }
+    ],
+    "products": [
+      "Gemini Apps"
+    ],
+    "safeHtmlItem": [
+      {
+        "html": "<p>Ship the parser fix first, then the config change.</p>"
+      }
+    ]
+  }
+]

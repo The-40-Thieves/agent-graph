@@ -1,0 +1,14 @@
+{
+  "assistantActiveTimeMs": 21605,
+  "model": "claude-sonnet-4-5-20250929",
+  "reasoningEffort": "medium",
+  "autonomyMode": "auto-low",
+  "providerLock": "anthropic",
+  "tokenUsage": {
+    "inputTokens": 1840,
+    "outputTokens": 412,
+    "cacheCreationTokens": 6120,
+    "cacheReadTokens": 18350,
+    "thinkingTokens": 96
+  }
+}

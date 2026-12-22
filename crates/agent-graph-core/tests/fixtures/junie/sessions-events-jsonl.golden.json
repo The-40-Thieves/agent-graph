@@ -1,0 +1,130 @@
+[
+  {
+    "file": "<ROOT>/sessions/f1e2d3c4-b5a6-4789-8a9b-0c1d2e3f4a5b/events.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "junie",
+        "source_path": "<ROOT>/sessions/f1e2d3c4-b5a6-4789-8a9b-0c1d2e3f4a5b/events.jsonl",
+        "title": null,
+        "started_at": "2026-11-15T08:00:00",
+        "ended_at": "2026-11-15T08:00:40",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": null,
+        "model": "junie-default",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 4,
+        "n_tool_calls": 1,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "ev-0001",
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": "2026-11-15T08:00:00",
+        "text_len": 53,
+        "text": "Add a unit test for split_lines with an empty string.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "seq": 1,
+        "prev_step_id": "<step-3>",
+        "native_id": "ev-0002",
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-15T08:00:20",
+        "text_len": 30,
+        "text": "Creating tests/split_lines.rs.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "seq": 2,
+        "prev_step_id": "<step-4>",
+        "native_id": "ev-0003",
+        "replay": false,
+        "role": "tool",
+        "kind": "tool",
+        "ts": "2026-11-15T08:00:25",
+        "text_len": 44,
+        "text": "Created /work/demo-repo/tests/split_lines.rs",
+        "usage": null
+      },
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "seq": 3,
+        "prev_step_id": "<step-5>",
+        "native_id": "ev-0004",
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-15T08:00:40",
+        "text_len": 15,
+        "text": "Added the test.",
+        "usage": null
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "<call-7>",
+        "native_call_id": "call_junie_01",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "tool_class": "other",
+        "raw_tool": "create_file",
+        "ts": "2026-11-15T08:00:20",
+        "ok": null,
+        "nested": false,
+        "arg_digest": "ba2082874ff540f6",
+        "arg_preview": "{\"path\": \"/work/demo-repo/tests/split_lines.rs\", \"content\": \"#[test]\\nfn empty() { assert!(demo::split_lines(\\\"\\\").is_empty()); }\\n\"}"
+      }
+    ],
+    "file_touches": [
+      {
+        "call_id": "<call-7>",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "junie",
+        "path": "/work/demo-repo/tests/split_lines.rs",
+        "path_key": "/work/demo-repo/tests/split_lines.rs",
+        "op": "unknown",
+        "collection_method": "tool_arg",
+        "fidelity": "observed",
+        "ts": "2026-11-15T08:00:20",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]

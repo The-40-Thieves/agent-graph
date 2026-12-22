@@ -1,0 +1,73 @@
+[
+  {
+    "uuid": "c1a1b2c3-0000-4000-8000-0000000000c1",
+    "name": "Parser off-by-one",
+    "summary": "",
+    "created_at": "2026-11-20T14:00:00.000000Z",
+    "updated_at": "2026-11-20T14:03:00.000000Z",
+    "account": {
+      "uuid": "00000000-0000-4000-8000-00000000ac01"
+    },
+    "chat_messages": [
+      {
+        "uuid": "m1000000-0000-4000-8000-000000000001",
+        "text": "Why does tokens() in src/lib.rs drop the last item?",
+        "content": [
+          {
+            "type": "text",
+            "text": "Why does tokens() in src/lib.rs drop the last item?"
+          }
+        ],
+        "sender": "human",
+        "created_at": "2026-11-20T14:00:00.000000Z",
+        "updated_at": "2026-11-20T14:00:00.000000Z",
+        "attachments": [],
+        "files": []
+      },
+      {
+        "uuid": "m1000000-0000-4000-8000-000000000002",
+        "text": "The loop uses 0..n - 1. Change it to 0..n and add a case to tests/parser.rs.",
+        "content": [
+          {
+            "type": "text",
+            "text": "The loop uses 0..n - 1. Change it to 0..n and add a case to tests/parser.rs."
+          }
+        ],
+        "sender": "assistant",
+        "created_at": "2026-11-20T14:00:20.000000Z",
+        "updated_at": "2026-11-20T14:00:20.000000Z",
+        "attachments": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "uuid": "c1a1b2c3-0000-4000-8000-0000000000c2",
+    "name": "Release checklist",
+    "created_at": "2026-11-21T08:00:00.000000Z",
+    "updated_at": "2026-11-21T08:01:00.000000Z",
+    "account": {
+      "uuid": "00000000-0000-4000-8000-00000000ac01"
+    },
+    "chat_messages": [
+      {
+        "uuid": "m2000000-0000-4000-8000-000000000001",
+        "text": "",
+        "content": [
+          {
+            "type": "text",
+            "text": "What goes in CHANGELOG.md for a patch release?"
+          }
+        ],
+        "sender": "human",
+        "created_at": "2026-11-21T08:00:00.000000Z"
+      },
+      {
+        "uuid": "m2000000-0000-4000-8000-000000000002",
+        "text": "List each fix under a Fixed heading with its PR number.",
+        "sender": "assistant",
+        "created_at": "2026-11-21T08:00:30.000000Z"
+      }
+    ]
+  }
+]

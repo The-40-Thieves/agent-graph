@@ -1,0 +1,6 @@
+{"kind":0,"v":{"version":3,"sessionId":"c4a1e9d2-58b3-4e7f-8a06-91d2b3c4e5f6","creationDate":1793804520000,"initialLocation":"panel","requests":[]}}
+{"kind":2,"k":["requests"],"v":[{"requestId":"request_2a7c-0001","timestamp":1793804530000,"modelId":"copilot/gpt-5-mini","message":{"text":"What does parse_config in src/config.rs return on a missing file?","parts":[]},"response":[]}]}
+{"kind":2,"k":["requests",0,"response"],"v":[{"kind":"markdownContent","value":"It returns `Config::default()`"}]}
+{"kind":1,"k":["requests",0,"response"],"v":[{"kind":"markdownContent","value":"It returns `Config::default()` and logs a warning; see src/config.rs."}]}
+{"kind":1,"k":["requests",0,"result"],"v":{"metadata":{"promptTokens":1980,"outputTokens":35}}}
+{"kind":1,"k":["customTitle"],"v":"parse_config on missing file"}
