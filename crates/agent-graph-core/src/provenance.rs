@@ -100,7 +100,7 @@ impl ProvenanceConfig {
         });
         let s = crate::model::py_json_dumps(&payload);
         hasher.update(s.as_bytes());
-        format!("{:x}", hasher.finalize())
+        crate::hex_lower(&hasher.finalize())
             .chars()
             .take(16)
             .collect()

@@ -316,7 +316,7 @@ fn truncate_str_chars(s: &str, max_chars: usize) -> String {
 fn sha256_str(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
-    format!("{:x}", h.finalize())
+    crate::hex_lower(&h.finalize())
 }
 
 fn encode_f32_le(vec: &[f32]) -> Vec<u8> {

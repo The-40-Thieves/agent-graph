@@ -486,7 +486,7 @@ fn repair_plan_fingerprint(out_dir: &str, actions: &[RepairAction]) -> anyhow::R
     let payload = serde_json::to_vec(&(out_dir, actions))?;
     let mut hasher = Sha256::new();
     hasher.update(payload);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::hex_lower(&hasher.finalize()))
 }
 
 /// Strictly read-only diagnostic pass across DuckDB, manifest, search sidecar, and mirror.

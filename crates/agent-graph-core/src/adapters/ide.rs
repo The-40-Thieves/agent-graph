@@ -42,7 +42,7 @@ fn is_skip_entry(entry: &walkdir::DirEntry) -> bool {
 fn short_path_hash(path: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
         .chars()
         .take(12)
         .collect()

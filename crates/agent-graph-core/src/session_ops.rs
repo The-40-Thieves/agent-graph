@@ -2222,8 +2222,9 @@ pub fn encrypt_export_payload(
     pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| anyhow::anyhow!("initializing AES-256-GCM cipher: {e}"))?;
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|_| anyhow::anyhow!("AES-256-GCM encryption failed"))?;
 
     Ok(EncryptedExportEnvelope {
@@ -2286,8 +2287,10 @@ pub fn decrypt_export_envelope(raw_or_html: &str, password: &str) -> anyhow::Res
     pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, env.iterations, &mut key);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| anyhow::anyhow!("initializing AES-256-GCM key: {e}"))?;
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| anyhow::anyhow!("invalid nonce length {}", nonce_bytes.len()))?;
     let pt = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ct.as_slice())
+        .decrypt(&nonce, ct.as_slice())
         .map_err(|_| anyhow::anyhow!("decryption failed (wrong password or corrupted data)"))?;
     String::from_utf8(pt).context("decrypted payload is not valid UTF-8")
 }

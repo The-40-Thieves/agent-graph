@@ -14,7 +14,7 @@ license = "Apache-2.0"
 repository = "https://github.com/The-40-Thieves/agent-graph"
 
 [workspace.dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.23"
@@ -26,7 +26,7 @@ fancy-regex = "0.14"
 futures-core = "0.3"
 getrandom = "0.4"
 globset = "0.4"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 percent-encoding = "2"
 regex = "1"
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
@@ -34,7 +34,7 @@ rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

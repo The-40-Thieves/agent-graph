@@ -119,7 +119,7 @@ pub fn schema_fingerprint(
     let blob = py_json_dumps(&Value::Object(root_map));
     let mut hasher = Sha256::new();
     hasher.update(blob.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
         .chars()
         .take(16)
         .collect()

@@ -128,7 +128,10 @@ fn utc_now_rfc3339() -> String {
 fn sha256_prefix(input: &str, chars: usize) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
-    format!("{:x}", h.finalize()).chars().take(chars).collect()
+    crate::hex_lower(&h.finalize())
+        .chars()
+        .take(chars)
+        .collect()
 }
 
 fn strip_win_verbatim(raw: &str) -> String {
@@ -1489,7 +1492,7 @@ pub fn memory_docs_fingerprint(docs: &[IndexableMemoryDoc]) -> String {
         hasher.update(h.as_bytes());
         hasher.update(b"\n");
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex_lower(&hasher.finalize())
 }
 
 /// Compute the live memory & instruction-file fingerprint for index freshness checks.
