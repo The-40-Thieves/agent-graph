@@ -150,7 +150,8 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     let mut branch: Option<String> = None;
     let mut version: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary_title: Option<String> = None;
     let mut first_ts = None;
     let mut last_ts = None;
     let mut seq: i64 = 0;
@@ -188,16 +189,30 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             thread_id = Some(sid);
         }
 
-        if kind == "ai-title" && title.is_none() {
-            for key in ["title", "aiTitle", "content"] {
-                if let Some(s) = rec.get(key).and_then(Value::as_str) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        title = Some(clamp_chars(trimmed, 300));
-                        break;
-                    }
+        // `ai-title` and `summary` records name the session; they are not turns, so they
+        // become no step. The first ai-title wins, and a summary only stands in for a
+        // session that has none.
+        if kind == "ai-title" || kind == "summary" {
+            let keys: &[&str] = if kind == "ai-title" {
+                &["title", "aiTitle", "content"]
+            } else {
+                &["summary"]
+            };
+            let found = keys.iter().find_map(|key| {
+                rec.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|t| clamp_chars(t, 300))
+            });
+            if kind == "ai-title" {
+                if ai_title.is_none() {
+                    ai_title = found;
                 }
+            } else if summary_title.is_none() {
+                summary_title = found;
             }
+            return;
         }
 
         let message = rec.get("message").and_then(Value::as_object);
@@ -429,6 +444,7 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     resolve_relative(&mut emit, project.as_deref());
     let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
+    let title = ai_title.or(summary_title);
 
     emit.sessions.push(SessionRow {
         session_id,
@@ -590,5 +606,43 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let e = parse_claude_code(&path, TextMode::None).unwrap();
         assert_eq!(e.sessions[0].session_id, "agent-a3");
+    }
+
+    #[test]
+    fn title_records_name_the_session_and_are_not_steps() {
+        let user = r#"{"type":"user","uuid":"u1","timestamp":"2026-12-08T10:00:00Z","sessionId":"s1","message":{"role":"user","content":"hi"}}"#;
+        let summary = r#"{"type":"summary","summary":"Fix off-by-one in parser","leafUuid":"u1"}"#;
+        let ai_title =
+            r#"{"type":"ai-title","sessionId":"s1","aiTitle":"Fix parser dropping last token"}"#;
+
+        let parse = |lines: &[&str]| {
+            let mut f = NamedTempFile::new().unwrap();
+            for line in lines {
+                writeln!(f, "{line}").unwrap();
+            }
+            parse_claude_code(f.path(), TextMode::TieredRedacted).unwrap()
+        };
+
+        // A summary alone titles the session.
+        let emit = parse(&[summary, user]);
+        assert_eq!(emit.steps.len(), 1);
+        assert_eq!(emit.steps[0].kind, "user");
+        assert_eq!(emit.sessions[0].n_steps, 1);
+        assert_eq!(
+            emit.sessions[0].title.as_deref(),
+            Some("Fix off-by-one in parser")
+        );
+        assert_eq!(emit.steps[0].seq, 0);
+
+        // An ai-title wins over a summary whichever comes first.
+        for lines in [[summary, user, ai_title], [ai_title, user, summary]] {
+            let emit = parse(&lines);
+            assert_eq!(emit.steps.len(), 1);
+            assert_eq!(emit.sessions[0].n_steps, 1);
+            assert_eq!(
+                emit.sessions[0].title.as_deref(),
+                Some("Fix parser dropping last token")
+            );
+        }
     }
 }

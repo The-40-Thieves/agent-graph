@@ -155,6 +155,7 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     let mut model: Option<String> = None;
     let mut version: Option<String> = None;
     let mut originator: Option<String> = None;
+    let mut git_branch: Option<String> = None;
     let mut first_ts = None;
     let mut last_ts = None;
     let mut seq: i64 = 0;
@@ -203,6 +204,14 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             }
             if let Some(v) = value_to_opt_str(payload.get("originator")) {
                 originator = Some(v);
+            }
+            if let Some(v) = payload
+                .get("git")
+                .and_then(Value::as_object)
+                .and_then(|g| value_to_opt_str(g.get("branch")))
+                .filter(|b| !b.trim().is_empty())
+            {
+                git_branch = Some(v);
             }
         } else if kind == "turn_context" {
             if let Some(m) = value_to_opt_str(payload.get("model")) {
@@ -445,18 +454,29 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         format!("{orig} {v}")
     });
 
+    // The state DB indexes this thread by the id the rollout header reports, which is also
+    // the uuid that ends a standard rollout file name. Its title is joined on here, and its
+    // branch fills in when the rollout header carries none.
+    let state_thread = thread_id
+        .clone()
+        .or_else(|| rollout_stem_uuid(&session_id))
+        .map(|tid| lookup_codex_state_thread(codex_root_of_rollout(path), &tid))
+        .unwrap_or_default();
+    let title = policy_title(state_thread.title.as_deref(), text_mode, &mut emit);
+    let git_branch = git_branch.or(state_thread.git_branch);
+
     let workspace_original = project.clone();
     emit.sessions.push(SessionRow {
         session_id,
         thread_id,
         agent: agent.to_string(),
         source_path: path.to_string_lossy().into_owned(),
-        title: None,
+        title,
         started_at: first_ts,
         ended_at: last_ts,
         project,
         project_key,
-        git_branch: None,
+        git_branch,
         model,
         parent_session_id: None,
         is_subagent: false,
@@ -485,6 +505,73 @@ struct CodexThreadMeta {
     updated_at: Option<chrono::NaiveDateTime>,
     archived: bool,
     parent_thread_id: Option<String>,
+}
+
+/// The uuid that ends a standard `rollout-YYYY-MM-DDTHH-MM-SS-<uuid>` file stem.
+fn rollout_stem_uuid(stem: &str) -> Option<String> {
+    let tail = stem.get(stem.len().checked_sub(36)?..)?;
+    (tail.chars().filter(|c| *c == '-').count() == 4).then(|| tail.to_string())
+}
+
+/// The Codex home a rollout file sits under: the parent of its `sessions` or
+/// `archived_sessions` directory.
+fn codex_root_of_rollout(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .skip(1)
+        .find(|a| {
+            matches!(
+                a.file_name().and_then(|n| n.to_str()),
+                Some("sessions" | "archived_sessions")
+            )
+        })
+        .and_then(Path::parent)
+}
+
+/// What the state DBs record for one thread that a rollout also carries.
+#[derive(Default)]
+struct CodexStateThread {
+    title: Option<String>,
+    git_branch: Option<String>,
+}
+
+/// Look one thread up in every `state_*.sqlite` under `codex_root`; a newer DB's non-empty
+/// value overrides an older one's, as [`load_codex_state_meta`] does for whole DBs.
+fn lookup_codex_state_thread(codex_root: Option<&Path>, thread_id: &str) -> CodexStateThread {
+    let mut found = CodexStateThread::default();
+    for db_path in list_codex_state_dbs(codex_root) {
+        let Ok(db) = ReadOnlySqlite::open(&db_path) else {
+            continue;
+        };
+        let cols = sqlite_table_columns(&db.conn, "threads");
+        if !cols.contains("id") {
+            continue;
+        }
+        let title_col = if cols.contains("title") {
+            "title"
+        } else {
+            "NULL"
+        };
+        let branch_col = if cols.contains("git_branch") {
+            "git_branch"
+        } else {
+            "NULL"
+        };
+        let sql = format!("SELECT {title_col}, {branch_col} FROM threads WHERE id = ?1");
+        if let Ok(mut stmt) = db.conn.prepare(&sql)
+            && let Ok(mut rows) = stmt.query([thread_id])
+            && let Ok(Some(r)) = rows.next()
+        {
+            if let Some(t) = sql_value_str(&r.get::<_, SqlValue>(0).unwrap_or(SqlValue::Null)) {
+                found.title = Some(t);
+            }
+            if let Some(b) = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
+                .filter(|b| !b.trim().is_empty())
+            {
+                found.git_branch = Some(b);
+            }
+        }
+    }
+    found
 }
 
 fn collect_rollout_thread_ids(codex_root: Option<&Path>) -> HashSet<String> {
@@ -1439,5 +1526,78 @@ mod tests {
         assert_eq!(compat.tool_calls[0].ok, Some(false));
         assert!(compat.steps[1].text.is_none());
         assert_eq!(compat.steps[1].text_len, 0);
+    }
+
+    fn write_rollout(root: &Path, uuid: &str, git: Option<&str>) -> PathBuf {
+        let dir = root.join("sessions").join("2026").join("11").join("03");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-2026-11-03T09-15-02-{uuid}.jsonl"));
+        let mut payload =
+            serde_json::json!({"id": uuid, "cwd": "/work/demo", "cli_version": "0.58.0"});
+        if let Some(branch) = git {
+            payload["git"] = serde_json::json!({"commit_hash": "abc", "branch": branch});
+        }
+        let meta = serde_json::json!({
+            "timestamp": "2026-11-03T09:15:02Z", "type": "session_meta", "payload": payload
+        });
+        let msg = serde_json::json!({
+            "timestamp": "2026-11-03T09:15:03Z", "type": "response_item",
+            "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "fix it"}]}
+        });
+        std::fs::write(&path, format!("{meta}\n{msg}\n")).unwrap();
+        path
+    }
+
+    fn write_state_db(root: &Path, uuid: &str, title: &str, branch: &str) {
+        let conn = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, git_branch TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1, '', ?2, ?3)",
+            [uuid, title, branch],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rollout_header_git_branch_becomes_session_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let path = write_rollout(tmp.path(), uuid, Some("fix/port-parse"));
+        let emit = parse_codex(&path, TextMode::TieredRedacted).unwrap();
+        assert_eq!(
+            emit.sessions[0].git_branch.as_deref(),
+            Some("fix/port-parse")
+        );
+        assert_eq!(emit.sessions[0].title, None);
+    }
+
+    #[test]
+    fn rollout_session_joins_state_db_title_and_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        write_state_db(tmp.path(), uuid, "parse_port panics", "state/branch");
+
+        // No branch in the header: both title and branch come from the state DB.
+        let path = write_rollout(tmp.path(), uuid, None);
+        let emit = parse_codex(&path, TextMode::TieredRedacted).unwrap();
+        assert_eq!(emit.sessions[0].title.as_deref(), Some("parse_port panics"));
+        assert_eq!(emit.sessions[0].git_branch.as_deref(), Some("state/branch"));
+
+        // The header's branch wins over the state DB's; the title still joins on.
+        let path = write_rollout(tmp.path(), uuid, Some("header/branch"));
+        let emit = parse_codex(&path, TextMode::TieredRedacted).unwrap();
+        assert_eq!(emit.sessions[0].title.as_deref(), Some("parse_port panics"));
+        assert_eq!(
+            emit.sessions[0].git_branch.as_deref(),
+            Some("header/branch")
+        );
+
+        // Under --text none the title, which is user text, is not stored.
+        let emit = parse_codex(&path, TextMode::None).unwrap();
+        assert_eq!(emit.sessions[0].title, None);
     }
 }

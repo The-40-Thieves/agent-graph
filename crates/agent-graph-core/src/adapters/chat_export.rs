@@ -351,69 +351,88 @@ fn parse_takeout_activities(
                 last_ts = Some(t);
             }
         }
-        let mut parts = Vec::new();
+        // The activity title (`Prompted ...`) and its subtitles are what the user sent;
+        // `safeHtmlItem` is the model's reply.
+        let mut prompt_parts = Vec::new();
         if let Some(t) = obj.get("title").and_then(Value::as_str)
             && !t.is_empty()
         {
-            parts.push(t.to_string());
+            prompt_parts.push(t.to_string());
         }
         if let Some(subs) = obj.get("subtitles").and_then(Value::as_array) {
             for s in subs {
                 if let Some(name) = s.get("name").and_then(Value::as_str)
                     && !name.is_empty()
                 {
-                    parts.push(name.to_string());
+                    prompt_parts.push(name.to_string());
                 }
             }
         }
+        let mut reply_parts = Vec::new();
         if let Some(htmls) = obj.get("safeHtmlItem").and_then(Value::as_array) {
             for h in htmls {
                 if let Some(html) = h.get("html").and_then(Value::as_str)
                     && !html.is_empty()
                 {
-                    parts.push(html.to_string());
+                    reply_parts.push(html.to_string());
                 }
             }
         }
-        let body = parts.join("\n");
-        let step_id = format!("{session_id}:{seq}");
-        let (stored, len) = apply_text_policy(
-            if body.is_empty() { None } else { Some(&body) },
-            text_mode,
+
+        let mut turns = vec![(
             "user",
-            false,
-            &mut emit,
-        );
-        emit.steps.push(StepRow {
-            step_id: step_id.clone(),
-            session_id: session_id.clone(),
-            agent: AGENT_CHAT_EXPORT.to_string(),
-            seq,
-            prev_step_id: prev_step.clone(),
-            native_id: Some(idx.to_string()),
-            replay: false,
-            role: "user".to_string(),
-            kind: "takeout/activity".to_string(),
-            ts,
-            text_len: len,
-            text: stored,
-            usage: None,
-        });
-        prev_step = Some(step_id.clone());
-        seq += 1;
-        for (found, op, m) in mine_paths(Some(&body), "unknown", 20, "prose") {
-            add_touch(
+            "takeout/activity",
+            idx.to_string(),
+            prompt_parts.join("\n"),
+        )];
+        if !reply_parts.is_empty() {
+            turns.push((
+                "assistant",
+                "takeout/response",
+                format!("{idx}:response"),
+                reply_parts.join("\n"),
+            ));
+        }
+        for (role, kind, native_id, body) in turns {
+            let step_id = format!("{session_id}:{seq}");
+            let (stored, len) = apply_text_policy(
+                if body.is_empty() { None } else { Some(&body) },
+                text_mode,
+                role,
+                false,
                 &mut emit,
-                Some(&found),
-                &op,
-                &m,
-                None,
-                Some(&step_id),
-                &session_id,
-                AGENT_CHAT_EXPORT,
-                ts,
-                &mut touch_seen,
             );
+            emit.steps.push(StepRow {
+                step_id: step_id.clone(),
+                session_id: session_id.clone(),
+                agent: AGENT_CHAT_EXPORT.to_string(),
+                seq,
+                prev_step_id: prev_step.clone(),
+                native_id: Some(native_id),
+                replay: false,
+                role: role.to_string(),
+                kind: kind.to_string(),
+                ts,
+                text_len: len,
+                text: stored,
+                usage: None,
+            });
+            prev_step = Some(step_id.clone());
+            seq += 1;
+            for (found, op, m) in mine_paths(Some(&body), "unknown", 20, "prose") {
+                add_touch(
+                    &mut emit,
+                    Some(&found),
+                    &op,
+                    &m,
+                    None,
+                    Some(&step_id),
+                    &session_id,
+                    AGENT_CHAT_EXPORT,
+                    ts,
+                    &mut touch_seen,
+                );
+            }
         }
     }
 
@@ -440,4 +459,49 @@ fn parse_takeout_activities(
         workspace_original: None,
     });
     Ok(emit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takeout_activity_splits_into_user_prompt_and_assistant_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("MyActivity.json");
+        let items = serde_json::json!([
+            {
+                "header": "Gemini Apps",
+                "title": "Prompted Summarize the release plan",
+                "time": "2026-11-22T10:05:00.000Z",
+                "subtitles": [{"name": "Shared from a conversation"}],
+                "safeHtmlItem": [{"html": "<p>Ship the parser fix first.</p>"}]
+            },
+            {
+                "header": "Gemini Apps",
+                "title": "Prompted Anything else?",
+                "time": "2026-11-22T10:06:00.000Z"
+            }
+        ]);
+        std::fs::write(&path, items.to_string()).unwrap();
+
+        let emit = parse_chat_export(&path, TextMode::TieredRedacted).unwrap();
+        let roles: Vec<&str> = emit.steps.iter().map(|s| s.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(
+            emit.steps[0].text.as_deref(),
+            Some("Prompted Summarize the release plan\nShared from a conversation")
+        );
+        assert_eq!(
+            emit.steps[1].text.as_deref(),
+            Some("<p>Ship the parser fix first.</p>")
+        );
+        assert_eq!(emit.steps[1].kind, "takeout/response");
+        assert_eq!(
+            emit.steps[1].prev_step_id.as_deref(),
+            Some(emit.steps[0].step_id.as_str())
+        );
+        assert_eq!(emit.steps[1].ts, emit.steps[0].ts);
+        assert_eq!(emit.sessions[0].n_steps, 3);
+    }
 }
