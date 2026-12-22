@@ -938,6 +938,11 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 "{agent}: {bad_c} line(s) failed to parse beside {steps_c} steps; its transcript format may have changed (the files are in quarantine)"
             );
         }
+        if bad_line_spike(skipped_c, steps_c) {
+            tracing::warn!(
+                "{agent}: {skipped_c} line(s) were skipped beside {steps_c} steps because they were too long to read; those records are missing from the graph"
+            );
+        }
     }
 
     if !mirror_fill.is_empty() {

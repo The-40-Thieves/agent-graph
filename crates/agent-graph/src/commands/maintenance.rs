@@ -292,7 +292,7 @@ pub(crate) fn run_doctor_cmd(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         if let Some(p) = written_plan {
-            eprintln!("wrote repair plan: {}", p.display());
+            tracing::info!("wrote repair plan: {}", p.display());
         }
     } else {
         println!(
