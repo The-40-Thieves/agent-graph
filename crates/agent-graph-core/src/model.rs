@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 ///    touch outranks a guessed one, and directories and HTML tags no longer become touches.
 /// 5: per-format gaps in codex, claude_code, chat_export, grok, hermes, muse, cursor, opencode,
 ///    antigravity, zed, aider and cline (THE-2090).
-pub const DERIVATION_VERSION: i64 = 5;
+/// 6: Gemini CLI output tokens include the `thoughts` tokens it records separately.
+pub const DERIVATION_VERSION: i64 = 6;
 
 /// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
 pub const SCHEMA_VERSION_PARITY: u32 = 1;

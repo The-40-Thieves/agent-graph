@@ -56,7 +56,7 @@
         "text": "I will read the source, then add a Usage section.",
         "usage": {
           "input_tokens": 4210,
-          "output_tokens": 180,
+          "output_tokens": 275,
           "cache_write_tokens": null,
           "cache_read_tokens": 2048
         }
