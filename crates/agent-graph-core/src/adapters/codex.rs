@@ -354,7 +354,9 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             .or_else(|| value_to_opt_str(payload.get("id")));
         let call_id = format!("{step_id}:{n_tools}");
 
-        let raw_input = match payload.get("input") {
+        // `custom_tool_call` items carry `input`; `function_call` items carry `arguments`,
+        // a JSON-encoded string.
+        let raw_input = match payload.get("input").or_else(|| payload.get("arguments")) {
             Some(Value::String(s)) => s.clone(),
             Some(other) => py_json_dumps(other),
             None => "null".to_string(),

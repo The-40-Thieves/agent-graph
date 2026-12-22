@@ -229,7 +229,12 @@ pub fn blocks_text(content: Option<&Value>) -> String {
             continue;
         };
         let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if btype == "text" || btype == "thinking" {
+        // `text`/`thinking` are Anthropic-style blocks; `input_text`, `output_text` and
+        // `summary_text` are the OpenAI Responses blocks Codex writes to its rollouts.
+        if matches!(
+            btype,
+            "text" | "thinking" | "input_text" | "output_text" | "summary_text"
+        ) {
             let text_val = obj
                 .get("text")
                 .and_then(Value::as_str)

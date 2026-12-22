@@ -6,7 +6,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Derivation version covering what adapters and path miners extract from transcripts.
-pub const DERIVATION_VERSION: i64 = 1;
+/// Raise it whenever an adapter extracts something different from the same file: a store
+/// built at an older version is then rebuilt in full instead of updated incrementally.
+/// 2: Codex message, reasoning and `function_call` text was dropped before.
+pub const DERIVATION_VERSION: i64 = 2;
 
 /// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
 pub const SCHEMA_VERSION_PARITY: u32 = 1;
