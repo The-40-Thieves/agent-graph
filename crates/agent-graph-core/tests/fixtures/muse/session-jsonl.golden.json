@@ -1,0 +1,262 @@
+[
+  {
+    "file": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/session.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "muse",
+        "source_path": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/session.jsonl",
+        "title": null,
+        "started_at": "2026-12-17T12:00:00",
+        "ended_at": "2026-12-17T12:00:02.600",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": "feat/tokens",
+        "model": "muse-coder-2",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 6,
+        "n_tool_calls": 2,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "3",
+        "replay": false,
+        "role": "user",
+        "kind": "run/started",
+        "ts": "2026-12-17T12:00:00.100",
+        "text_len": 49,
+        "text": "Count tokens in src/lexer.rs and report the total",
+        "usage": null
+      },
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 1,
+        "prev_step_id": "<step-3>",
+        "native_id": "4",
+        "replay": false,
+        "role": "assistant",
+        "kind": "run/reasoning_summary_committed",
+        "ts": "2026-12-17T12:00:00.900",
+        "text_len": 43,
+        "text": "Open the lexer, then run the token counter.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 2,
+        "prev_step_id": "<step-4>",
+        "native_id": "5",
+        "replay": false,
+        "role": "assistant",
+        "kind": "run/tool_calls",
+        "ts": "2026-12-17T12:00:01",
+        "text_len": 0,
+        "text": null,
+        "usage": null
+      },
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 3,
+        "prev_step_id": "<step-5>",
+        "native_id": "7",
+        "replay": false,
+        "role": "tool",
+        "kind": "run/tool_results",
+        "ts": "2026-12-17T12:00:01.700",
+        "text_len": 62,
+        "text": "pub enum Token { Ident, Num }\n128 /work/demo-repo/src/lexer.rs",
+        "usage": null
+      },
+      {
+        "step_id": "<step-7>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 4,
+        "prev_step_id": "<step-6>",
+        "native_id": "8",
+        "replay": false,
+        "role": "assistant",
+        "kind": "run/assistant_message_committed",
+        "ts": "2026-12-17T12:00:02.500",
+        "text_len": 48,
+        "text": "src/lexer.rs has 128 words across 2 token kinds.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-8>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "seq": 5,
+        "prev_step_id": "<step-7>",
+        "native_id": "9",
+        "replay": false,
+        "role": "event",
+        "kind": "run/model_completed",
+        "ts": "2026-12-17T12:00:02.600",
+        "text_len": 0,
+        "text": null,
+        "usage": {
+          "input_tokens": 3120,
+          "output_tokens": 210,
+          "cache_write_tokens": null,
+          "cache_read_tokens": 2048
+        }
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "<call-9>",
+        "native_call_id": "mc-1",
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "tool_class": "read",
+        "raw_tool": "Read",
+        "ts": "2026-12-17T12:00:01",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "0c342cc14618e37d",
+        "arg_preview": "{\"file_path\": \"src/lexer.rs\"}"
+      },
+      {
+        "call_id": "<call-10>",
+        "native_call_id": "mc-2",
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "tool_class": "shell",
+        "raw_tool": "Bash",
+        "ts": "2026-12-17T12:00:01",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "d182ef99ed735c60",
+        "arg_preview": "{\"command\": \"wc -w /work/demo-repo/src/lexer.rs\"}"
+      }
+    ],
+    "file_touches": [
+      {
+        "call_id": "<call-9>",
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "muse",
+        "path": "/work/demo-repo/src/lexer.rs",
+        "path_key": "/work/demo-repo/src/lexer.rs",
+        "op": "unknown",
+        "collection_method": "tool_arg",
+        "fidelity": "inferred",
+        "ts": "2026-12-17T12:00:01",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  },
+  {
+    "file": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/subagents/sub-ms-91ab.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-11>",
+        "thread_id": "<session-12>",
+        "agent": "muse",
+        "source_path": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/subagents/sub-ms-91ab.jsonl",
+        "title": null,
+        "started_at": "2026-12-17T12:00:01.200",
+        "ended_at": "2026-12-17T12:00:01.500",
+        "project": null,
+        "project_key": null,
+        "git_branch": null,
+        "model": null,
+        "parent_session_id": "<session-1>",
+        "is_subagent": true,
+        "n_steps": 2,
+        "n_tool_calls": 0,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": null
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-13>",
+        "session_id": "<session-11>",
+        "agent": "muse",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "1",
+        "replay": false,
+        "role": "user",
+        "kind": "runtime.user_intent.accepted",
+        "ts": "2026-12-17T12:00:01.200",
+        "text_len": 40,
+        "text": "Summarise the Token enum in src/lexer.rs",
+        "usage": null
+      },
+      {
+        "step_id": "<step-14>",
+        "session_id": "<session-11>",
+        "agent": "muse",
+        "seq": 1,
+        "prev_step_id": "<step-13>",
+        "native_id": "2",
+        "replay": false,
+        "role": "assistant",
+        "kind": "run/assistant_message_committed",
+        "ts": "2026-12-17T12:00:01.500",
+        "text_len": 38,
+        "text": "Token has two variants: Ident and Num.",
+        "usage": null
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [
+      {
+        "call_id": null,
+        "step_id": "<step-13>",
+        "session_id": "<session-11>",
+        "agent": "muse",
+        "path": "src/lexer.rs",
+        "path_key": "src/lexer.rs",
+        "op": "unknown",
+        "collection_method": "prose",
+        "fidelity": "inferred",
+        "ts": "2026-12-17T12:00:01.200",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]

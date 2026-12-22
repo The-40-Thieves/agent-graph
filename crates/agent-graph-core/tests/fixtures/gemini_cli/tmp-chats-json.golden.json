@@ -1,0 +1,139 @@
+[
+  {
+    "file": "<ROOT>/tmp/5e1f0c9a7b3d2e4f6a8c0b1d3e5f7a9c1b3d5e7f9a0c2e4f6b8d0a1c3e5f7b9d/chats/session-2026-11-14T11-00-b7e3c1d2.json",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "gemini_cli",
+        "source_path": "<ROOT>/tmp/5e1f0c9a7b3d2e4f6a8c0b1d3e5f7a9c1b3d5e7f9a0c2e4f6b8d0a1c3e5f7b9d/chats/session-2026-11-14T11-00-b7e3c1d2.json",
+        "title": null,
+        "started_at": "2026-11-14T11:00:00",
+        "ended_at": "2026-11-14T11:03:30",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": null,
+        "model": "gemini-2.5-pro",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 3,
+        "n_tool_calls": 2,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "0f1e2d3c-0001",
+        "replay": false,
+        "role": "user",
+        "kind": "gemini_cli/user",
+        "ts": "2026-11-14T11:00:05",
+        "text_len": 46,
+        "text": "Write a README section describing parse_lines.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "seq": 1,
+        "prev_step_id": "<step-3>",
+        "native_id": "0f1e2d3c-0002",
+        "replay": false,
+        "role": "assistant",
+        "kind": "gemini_cli/assistant",
+        "ts": "2026-11-14T11:00:40",
+        "text_len": 49,
+        "text": "I will read the source, then add a Usage section.",
+        "usage": {
+          "input_tokens": 4210,
+          "output_tokens": 180,
+          "cache_write_tokens": null,
+          "cache_read_tokens": 2048
+        }
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "seq": 2,
+        "prev_step_id": "<step-4>",
+        "native_id": "0f1e2d3c-0003",
+        "replay": false,
+        "role": "assistant",
+        "kind": "gemini_cli/assistant",
+        "ts": "2026-11-14T11:03:30",
+        "text_len": 34,
+        "text": "README.md now has a Usage section.",
+        "usage": {
+          "input_tokens": 4600,
+          "output_tokens": 22,
+          "cache_write_tokens": null,
+          "cache_read_tokens": 4096
+        }
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "<call-6>",
+        "native_call_id": "read_file-1763118040000-a1b2c3",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "tool_class": "other",
+        "raw_tool": "read_file",
+        "ts": "2026-11-14T11:00:40",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "6325bf1100af9683",
+        "arg_preview": "{\"absolute_path\": \"/work/demo-repo/src/lib.rs\"}"
+      },
+      {
+        "call_id": "<call-7>",
+        "native_call_id": "write_file-1763118100000-d4e5f6",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "tool_class": "other",
+        "raw_tool": "write_file",
+        "ts": "2026-11-14T11:00:40",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "0c7462cbc26c709a",
+        "arg_preview": "{\"file_path\": \"/work/demo-repo/README.md\", \"content\": \"## Usage\\n\\nCall `parse_lines` on the input text.\\n\"}"
+      }
+    ],
+    "file_touches": [
+      {
+        "call_id": "<call-7>",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "gemini_cli",
+        "path": "/work/demo-repo/README.md",
+        "path_key": "/work/demo-repo/readme.md",
+        "op": "unknown",
+        "collection_method": "tool_arg",
+        "fidelity": "observed",
+        "ts": "2026-11-14T11:00:40",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]

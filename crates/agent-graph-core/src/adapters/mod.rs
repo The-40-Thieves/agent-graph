@@ -153,60 +153,254 @@ pub fn default_root(agent: &str) -> PathBuf {
     crate::discovery::resolve_default_root(agent, &env)
 }
 
+/// One harness adapter: where its transcripts live and how to read them.
+///
+/// Every adapter is listed once in [`ADAPTERS`]; the free functions below
+/// ([`iter_agent_files`], [`parse_agent_file`], [`dependency_paths`]) look it up by name.
+pub trait Adapter: Sync {
+    /// Agent name stored in every row it emits (one of the `AGENT_*` constants).
+    fn name(&self) -> &'static str;
+    /// The upstream on-disk format(s) it reads, as a short description.
+    fn format(&self) -> &'static str;
+    /// Transcript files under `root`.
+    fn discover(&self, root: &Path) -> Vec<PathBuf>;
+    /// Parse one transcript file.
+    fn parse(&self, path: &Path, text_mode: TextMode) -> std::io::Result<Emit>;
+    /// Files next to `path` that feed its parse (settings, metadata), whether or not they
+    /// exist. A change to one means `path` must be read again. SQLite `-wal`/`-shm` files
+    /// are handled for every adapter and need not be listed.
+    fn sidecars(&self, path: &Path) -> Vec<PathBuf> {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+/// An [`Adapter`] made of the plain functions in each harness module.
+pub struct FnAdapter {
+    name: &'static str,
+    format: &'static str,
+    discover: fn(&Path) -> Vec<PathBuf>,
+    parse: fn(&Path, TextMode) -> std::io::Result<Emit>,
+    sidecars: fn(&Path) -> Vec<PathBuf>,
+}
+
+impl Adapter for FnAdapter {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn format(&self) -> &'static str {
+        self.format
+    }
+    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+        (self.discover)(root)
+    }
+    fn parse(&self, path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
+        (self.parse)(path, text_mode)
+    }
+    fn sidecars(&self, path: &Path) -> Vec<PathBuf> {
+        (self.sidecars)(path)
+    }
+}
+
+fn no_sidecars(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn droid_sidecars(path: &Path) -> Vec<PathBuf> {
+    vec![path.with_extension("settings.json")]
+}
+
+fn grok_sidecars(path: &Path) -> Vec<PathBuf> {
+    path.parent()
+        .map(|dir| vec![dir.join("summary.json"), dir.join("prompt_context.json")])
+        .unwrap_or_default()
+}
+
+fn copilot_sidecars(path: &Path) -> Vec<PathBuf> {
+    path.parent()
+        .map(|dir| vec![dir.join("workspace.yaml")])
+        .unwrap_or_default()
+}
+
+fn vscode_copilot_sidecars(path: &Path) -> Vec<PathBuf> {
+    path.parent()
+        .and_then(Path::parent)
+        .map(|ws| vec![ws.join("workspace.json")])
+        .unwrap_or_default()
+}
+
+fn cline_sidecars(path: &Path) -> Vec<PathBuf> {
+    path.parent()
+        .map(|dir| vec![dir.join("task_metadata.json"), dir.join("ui_messages.json")])
+        .unwrap_or_default()
+}
+
+macro_rules! fn_adapter {
+    ($name:expr, $format:expr, $discover:path, $parse:path) => {
+        fn_adapter!($name, $format, $discover, $parse, no_sidecars)
+    };
+    ($name:expr, $format:expr, $discover:path, $parse:path, $sidecars:path) => {
+        FnAdapter {
+            name: $name,
+            format: $format,
+            discover: $discover,
+            parse: $parse,
+            sidecars: $sidecars,
+        }
+    };
+}
+
+/// Every adapter, in [`ALL_AGENTS`] order.
+pub static ADAPTERS: &[FnAdapter] = &[
+    fn_adapter!(
+        AGENT_CLAUDE,
+        "projects/*/<session>.jsonl, with subagents/",
+        claude_code::iter_claude_code,
+        claude_code::parse_claude_code
+    ),
+    fn_adapter!(
+        AGENT_CODEX,
+        "sessions/**/rollout-*.jsonl[.zst], plus state_*.sqlite",
+        codex::iter_codex,
+        codex::parse_codex
+    ),
+    fn_adapter!(
+        AGENT_ANTIGRAVITY,
+        "brain/<id>/ transcript.jsonl and metadata.json",
+        antigravity::iter_antigravity,
+        antigravity::parse_antigravity
+    ),
+    fn_adapter!(
+        AGENT_HERMES,
+        "state.db SQLite (sessions, messages)",
+        hermes::iter_hermes,
+        hermes::parse_hermes
+    ),
+    fn_adapter!(
+        AGENT_GROK,
+        "sessions/<cwd>/<id>/updates.jsonl",
+        grok::iter_grok,
+        grok::parse_grok,
+        grok_sidecars
+    ),
+    fn_adapter!(
+        AGENT_MUSE,
+        "sessions/YYYY/MM/DD/<id>/session.jsonl",
+        muse::iter_muse,
+        muse::parse_muse
+    ),
+    fn_adapter!(
+        AGENT_DROID,
+        "sessions/<cwd>/<id>.jsonl and .settings.json",
+        droid::iter_droid,
+        droid::parse_droid,
+        droid_sidecars
+    ),
+    fn_adapter!(
+        AGENT_CLAUDE_DESKTOP,
+        "claude-code-sessions/**/local_*.json",
+        claude_desktop::iter_claude_desktop,
+        claude_desktop::parse_claude_desktop
+    ),
+    fn_adapter!(
+        AGENT_OPENCODE,
+        "opencode.db SQLite",
+        extra::iter_opencode,
+        extra::parse_opencode
+    ),
+    fn_adapter!(
+        AGENT_COPILOT,
+        "session-state/<id>/events.jsonl and workspace.yaml",
+        extra::iter_copilot,
+        extra::parse_copilot,
+        copilot_sidecars
+    ),
+    fn_adapter!(
+        AGENT_GEMINI_CLI,
+        "tmp/<hash>/chats/session-*.json",
+        extra::iter_gemini_cli,
+        extra::parse_gemini_cli
+    ),
+    fn_adapter!(
+        AGENT_CURSOR,
+        "projects/*/agent-transcripts/*.jsonl|.txt",
+        extra::iter_cursor,
+        extra::parse_cursor
+    ),
+    fn_adapter!(
+        AGENT_QWEN,
+        "projects/<cwd>/chats/*.jsonl",
+        extra::iter_qwen,
+        extra::parse_qwen
+    ),
+    fn_adapter!(
+        AGENT_JUNIE,
+        "sessions/<id>/events.jsonl",
+        extra::iter_junie,
+        extra::parse_junie
+    ),
+    fn_adapter!(
+        AGENT_CHAT_EXPORT,
+        "claude.ai and ChatGPT conversations.json, Gemini Takeout",
+        chat_export::iter_chat_exports,
+        chat_export::parse_chat_export
+    ),
+    fn_adapter!(
+        AGENT_VSCODE_COPILOT,
+        "workspaceStorage/<hash>/chatSessions/*.json|.jsonl",
+        ide::iter_vscode_copilot,
+        ide::parse_vscode_copilot,
+        vscode_copilot_sidecars
+    ),
+    fn_adapter!(
+        AGENT_CLINE,
+        "tasks/<id>/api_conversation_history.json",
+        ide::iter_cline,
+        ide::parse_cline,
+        cline_sidecars
+    ),
+    fn_adapter!(
+        AGENT_WINDSURF,
+        "cascade/<id>.json",
+        ide::iter_windsurf,
+        ide::parse_windsurf
+    ),
+    fn_adapter!(
+        AGENT_AIDER,
+        ".aider.chat.history.md",
+        ide::iter_aider,
+        ide::parse_aider
+    ),
+    fn_adapter!(
+        AGENT_ZED,
+        "threads/threads.db SQLite (JSON or zstd rows)",
+        ide::iter_zed,
+        ide::parse_zed
+    ),
+];
+
+/// The adapter for `agent`, if there is one.
+#[must_use]
+pub fn adapter(agent: &str) -> Option<&'static dyn Adapter> {
+    ADAPTERS
+        .iter()
+        .find(|a| a.name == agent)
+        .map(|a| a as &dyn Adapter)
+}
+
 /// List transcript files for `agent` under `root`.
 #[must_use]
 pub fn iter_agent_files(agent: &str, root: &Path) -> Vec<PathBuf> {
-    match agent {
-        AGENT_CLAUDE => claude_code::iter_claude_code(root),
-        AGENT_CODEX => codex::iter_codex(root),
-        AGENT_ANTIGRAVITY => antigravity::iter_antigravity(root),
-        AGENT_HERMES => hermes::iter_hermes(root),
-        AGENT_GROK => grok::iter_grok(root),
-        AGENT_MUSE => muse::iter_muse(root),
-        AGENT_DROID => droid::iter_droid(root),
-        AGENT_CLAUDE_DESKTOP => claude_desktop::iter_claude_desktop(root),
-        AGENT_OPENCODE => extra::iter_opencode(root),
-        AGENT_COPILOT => extra::iter_copilot(root),
-        AGENT_GEMINI_CLI => extra::iter_gemini_cli(root),
-        AGENT_CURSOR => extra::iter_cursor(root),
-        AGENT_QWEN => extra::iter_qwen(root),
-        AGENT_JUNIE => extra::iter_junie(root),
-        AGENT_CHAT_EXPORT => chat_export::iter_chat_exports(root),
-        AGENT_VSCODE_COPILOT => ide::iter_vscode_copilot(root),
-        AGENT_CLINE => ide::iter_cline(root),
-        AGENT_WINDSURF => ide::iter_windsurf(root),
-        AGENT_AIDER => ide::iter_aider(root),
-        AGENT_ZED => ide::iter_zed(root),
-        _ => Vec::new(),
-    }
+    adapter(agent).map_or_else(Vec::new, |a| a.discover(root))
 }
 
 /// Parse a single transcript file for `agent`.
 pub fn parse_agent_file(agent: &str, path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
-    match agent {
-        AGENT_CLAUDE => claude_code::parse_claude_code(path, text_mode),
-        AGENT_CODEX => codex::parse_codex(path, text_mode),
-        AGENT_ANTIGRAVITY => antigravity::parse_antigravity(path, text_mode),
-        AGENT_HERMES => hermes::parse_hermes(path, text_mode),
-        AGENT_GROK => grok::parse_grok(path, text_mode),
-        AGENT_MUSE => muse::parse_muse(path, text_mode),
-        AGENT_DROID => droid::parse_droid(path, text_mode),
-        AGENT_CLAUDE_DESKTOP => claude_desktop::parse_claude_desktop(path, text_mode),
-        AGENT_OPENCODE => extra::parse_opencode(path, text_mode),
-        AGENT_COPILOT => extra::parse_copilot(path, text_mode),
-        AGENT_GEMINI_CLI => extra::parse_gemini_cli(path, text_mode),
-        AGENT_CURSOR => extra::parse_cursor(path, text_mode),
-        AGENT_QWEN => extra::parse_qwen(path, text_mode),
-        AGENT_JUNIE => extra::parse_junie(path, text_mode),
-        AGENT_CHAT_EXPORT => chat_export::parse_chat_export(path, text_mode),
-        AGENT_VSCODE_COPILOT => ide::parse_vscode_copilot(path, text_mode),
-        AGENT_CLINE => ide::parse_cline(path, text_mode),
-        AGENT_WINDSURF => ide::parse_windsurf(path, text_mode),
-        AGENT_AIDER => ide::parse_aider(path, text_mode),
-        AGENT_ZED => ide::parse_zed(path, text_mode),
-        other => Err(std::io::Error::new(
+    match adapter(agent) {
+        Some(a) => a.parse(path, text_mode),
+        None => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("unknown agent '{other}'"),
+            format!("unknown agent '{agent}'"),
         )),
     }
 }
@@ -229,7 +423,12 @@ pub fn blocks_text(content: Option<&Value>) -> String {
             continue;
         };
         let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if btype == "text" || btype == "thinking" {
+        // `text`/`thinking` are Anthropic-style blocks; `input_text`, `output_text` and
+        // `summary_text` are the OpenAI Responses blocks Codex writes to its rollouts.
+        if matches!(
+            btype,
+            "text" | "thinking" | "input_text" | "output_text" | "summary_text"
+        ) {
             let text_val = obj
                 .get("text")
                 .and_then(Value::as_str)
@@ -514,33 +713,10 @@ pub fn dependency_paths(agent: &str, path: &Path) -> Vec<PathBuf> {
         }
     };
 
-    match agent {
-        AGENT_DROID => {
-            push_if_other(&mut deps, path.with_extension("settings.json"));
+    if let Some(a) = adapter(agent) {
+        for candidate in a.sidecars(path) {
+            push_if_other(&mut deps, candidate);
         }
-        AGENT_GROK => {
-            if let Some(parent) = path.parent() {
-                push_if_other(&mut deps, parent.join("summary.json"));
-                push_if_other(&mut deps, parent.join("prompt_context.json"));
-            }
-        }
-        AGENT_COPILOT => {
-            if let Some(parent) = path.parent() {
-                push_if_other(&mut deps, parent.join("workspace.yaml"));
-            }
-        }
-        AGENT_VSCODE_COPILOT => {
-            if let Some(ws_dir) = path.parent().and_then(Path::parent) {
-                push_if_other(&mut deps, ws_dir.join("workspace.json"));
-            }
-        }
-        AGENT_CLINE => {
-            if let Some(parent) = path.parent() {
-                push_if_other(&mut deps, parent.join("task_metadata.json"));
-                push_if_other(&mut deps, parent.join("ui_messages.json"));
-            }
-        }
-        _ => {}
     }
     sort_paths(&mut deps);
     deps
@@ -667,6 +843,30 @@ pub fn sqlite_table_columns(conn: &Connection, table: &str) -> HashSet<String> {
         }
     }
     cols
+}
+
+/// A SQLite value as text: TEXT unless empty, INTEGER and REAL in decimal; NULL and BLOB give
+/// `None`. Shared by the SQLite-backed adapters.
+pub(crate) fn sql_value_str(val: &rusqlite::types::Value) -> Option<String> {
+    use rusqlite::types::Value as SqlValue;
+    match val {
+        SqlValue::Text(s) if !s.is_empty() => Some(s.clone()),
+        SqlValue::Integer(i) => Some(i.to_string()),
+        SqlValue::Real(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+/// A SQLite value as a timestamp: INTEGER or REAL epoch (seconds or milliseconds, as
+/// [`epoch_num_to_naive`] decides) or TEXT in any form [`crate::timestamp::parse_ts`] reads.
+pub(crate) fn sql_value_ts(val: &rusqlite::types::Value) -> Option<NaiveDateTime> {
+    use rusqlite::types::Value as SqlValue;
+    match val {
+        SqlValue::Integer(i) => epoch_num_to_naive(*i as f64),
+        SqlValue::Real(f) => epoch_num_to_naive(*f),
+        SqlValue::Text(s) => crate::timestamp::parse_ts(Some(&Value::String(s.clone()))),
+        _ => None,
+    }
 }
 
 /// Convert float/integer epoch seconds (or milliseconds when `>= 1e12`) into UTC `NaiveDateTime`.

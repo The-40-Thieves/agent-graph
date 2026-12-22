@@ -9,6 +9,18 @@ use std::io::Write;
 use std::path::Path;
 use tempfile::TempDir;
 
+/// Move `path`'s mtime a few seconds ahead, so a rewrite registers as a change without
+/// waiting for the clock to tick past the filesystem's mtime resolution.
+fn bump_mtime(path: &Path) {
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+}
+
 fn extract_all(agent: &str, root: &Path) -> Vec<Emit> {
     let files = iter_agent_files(agent, root);
     files
@@ -522,7 +534,6 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
     let roots = BTreeMap::from([(AGENT_HERMES.to_string(), live_root.clone())]);
 
     // Write a WAL-only commit while keeping the writer open (main state.db unchanged, state.db-wal updated).
-    std::thread::sleep(std::time::Duration::from_millis(25));
     conn.execute_batch(
         "INSERT INTO sessions VALUES ('h2', 'cli', 'gpt-5', 'WAL only session', 1765000020.0, 1765000030.0, 1);
          INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h2', 'user', 'WAL frame text', 1765000021.0);",
@@ -721,12 +732,12 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
     let root_base = tmp.path().join("droid_live");
     let roots = BTreeMap::from([(AGENT_DROID.to_string(), root_base.clone())]);
 
-    std::thread::sleep(std::time::Duration::from_millis(25));
     std::fs::write(
         &settings,
         r#"{"model":"claude-opus-4-6","tokenUsage":{"inputTokens":100,"outputTokens":999}}"#,
     )
     .unwrap();
+    bump_mtime(&settings);
 
     let after_stat = stat_entry_for_agent(AGENT_DROID, &jsonl).unwrap();
     assert_ne!(after_stat, before_stat);

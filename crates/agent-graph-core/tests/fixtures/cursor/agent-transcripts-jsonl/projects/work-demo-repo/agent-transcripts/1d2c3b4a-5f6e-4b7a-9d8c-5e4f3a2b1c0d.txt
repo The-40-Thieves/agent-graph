@@ -1,0 +1,13 @@
+user:
+<user_query>
+What does split_lines return?
+</user_query>
+
+assistant:
+[Tool call] read_file
+  target_file: /work/demo-repo/src/lib.rs
+
+[Tool result] read_file
+
+assistant:
+It returns a Vec<&str> with one entry per input line.

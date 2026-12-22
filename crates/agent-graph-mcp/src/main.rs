@@ -720,3 +720,25 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod project_facts;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_32_accepts_64_hex_characters_in_either_case() {
+        let lower = "00ff".repeat(16);
+        let upper = lower.to_uppercase();
+        let expected: [u8; 32] = std::array::from_fn(|i| if i % 2 == 0 { 0x00 } else { 0xff });
+        assert_eq!(decode_hex_32(&lower).unwrap(), expected);
+        assert_eq!(decode_hex_32(&format!("  {upper}\n")).unwrap(), expected);
+    }
+
+    #[test]
+    fn decode_hex_32_rejects_the_wrong_length_and_non_hex() {
+        assert!(decode_hex_32(&"ab".repeat(31)).is_err());
+        assert!(decode_hex_32(&"ab".repeat(33)).is_err());
+        assert!(decode_hex_32(&format!("{}zz", "ab".repeat(31))).is_err());
+        assert!(decode_hex_32("").is_err());
+    }
+}

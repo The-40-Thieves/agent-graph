@@ -1,0 +1,78 @@
+{
+  "sessionId": "b7e3c1d2-4a5f-4e6b-8c7d-9e0f1a2b3c4d",
+  "projectHash": "5e1f0c9a7b3d2e4f6a8c0b1d3e5f7a9c1b3d5e7f9a0c2e4f6b8d0a1c3e5f7b9d",
+  "startTime": "2026-11-14T11:00:00.000Z",
+  "lastUpdated": "2026-11-14T11:03:30.000Z",
+  "messages": [
+    {
+      "id": "0f1e2d3c-0001",
+      "timestamp": "2026-11-14T11:00:05.000Z",
+      "type": "user",
+      "content": "Write a README section describing parse_lines."
+    },
+    {
+      "id": "0f1e2d3c-0002",
+      "timestamp": "2026-11-14T11:00:40.000Z",
+      "type": "gemini",
+      "content": "I will read the source, then add a Usage section.",
+      "thoughts": [
+        {
+          "subject": "Plan",
+          "description": "Read lib.rs, then update README.md.",
+          "timestamp": "2026-11-14T11:00:30.000Z"
+        }
+      ],
+      "tokens": {
+        "input": 4210,
+        "output": 180,
+        "cached": 2048,
+        "thoughts": 95,
+        "tool": 0,
+        "total": 4485
+      },
+      "model": "gemini-2.5-pro",
+      "toolCalls": [
+        {
+          "id": "read_file-1763118040000-a1b2c3",
+          "name": "read_file",
+          "args": {
+            "absolute_path": "/work/demo-repo/src/lib.rs"
+          },
+          "status": "success",
+          "timestamp": "2026-11-14T11:00:41.000Z",
+          "displayName": "ReadFile",
+          "description": "Reads a file",
+          "resultDisplay": ""
+        },
+        {
+          "id": "write_file-1763118100000-d4e5f6",
+          "name": "write_file",
+          "args": {
+            "file_path": "/work/demo-repo/README.md",
+            "content": "## Usage\n\nCall `parse_lines` on the input text.\n"
+          },
+          "status": "success",
+          "timestamp": "2026-11-14T11:01:40.000Z",
+          "displayName": "WriteFile",
+          "description": "Writes a file",
+          "resultDisplay": "Successfully wrote README.md"
+        }
+      ]
+    },
+    {
+      "id": "0f1e2d3c-0003",
+      "timestamp": "2026-11-14T11:03:30.000Z",
+      "type": "gemini",
+      "content": "README.md now has a Usage section.",
+      "tokens": {
+        "input": 4600,
+        "output": 22,
+        "cached": 4096,
+        "thoughts": 0,
+        "tool": 0,
+        "total": 4622
+      },
+      "model": "gemini-2.5-pro"
+    }
+  ]
+}

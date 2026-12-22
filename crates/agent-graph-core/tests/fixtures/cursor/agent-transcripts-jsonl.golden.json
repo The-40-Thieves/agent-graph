@@ -1,0 +1,147 @@
+[
+  {
+    "file": "<ROOT>/projects/work-demo-repo/agent-transcripts/1d2c3b4a-5f6e-4b7a-9d8c-5e4f3a2b1c0d.txt",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": null,
+        "agent": "cursor",
+        "source_path": "<ROOT>/projects/work-demo-repo/agent-transcripts/1d2c3b4a-5f6e-4b7a-9d8c-5e4f3a2b1c0d.txt",
+        "title": null,
+        "started_at": null,
+        "ended_at": null,
+        "project": null,
+        "project_key": null,
+        "git_branch": null,
+        "model": null,
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 1,
+        "n_tool_calls": 0,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": null
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-2>",
+        "session_id": "<session-1>",
+        "agent": "cursor",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "transcript_text",
+        "ts": null,
+        "text_len": 230,
+        "text": "user:\n<user_query>\nWhat does split_lines return?\n</user_query>\n\nassistant:\n[Tool call] read_file\n  target_file: /work/demo-repo/src/lib.rs\n\n[Tool result] read_file\n\nassistant:\nIt returns a Vec<&str> with one entry per input line.\n",
+        "usage": null
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  },
+  {
+    "file": "<ROOT>/projects/work-demo-repo/agent-transcripts/6a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-3>",
+        "thread_id": null,
+        "agent": "cursor",
+        "source_path": "<ROOT>/projects/work-demo-repo/agent-transcripts/6a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d.jsonl",
+        "title": null,
+        "started_at": null,
+        "ended_at": null,
+        "project": null,
+        "project_key": null,
+        "git_branch": null,
+        "model": null,
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 4,
+        "n_tool_calls": 0,
+        "cli_version": null,
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": null
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-3>",
+        "agent": "cursor",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": null,
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": null,
+        "text_len": 74,
+        "text": "<user_query>\nRename parse_lines to split_lines in src/lib.rs\n</user_query>",
+        "usage": null
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-3>",
+        "agent": "cursor",
+        "seq": 1,
+        "prev_step_id": "<step-4>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": null,
+        "text_len": 33,
+        "text": "Reading the file before renaming.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-3>",
+        "agent": "cursor",
+        "seq": 2,
+        "prev_step_id": "<step-5>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": null,
+        "text_len": 0,
+        "text": null,
+        "usage": null
+      },
+      {
+        "step_id": "<step-7>",
+        "session_id": "<session-3>",
+        "agent": "cursor",
+        "seq": 3,
+        "prev_step_id": "<step-6>",
+        "native_id": null,
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": null,
+        "text_len": 35,
+        "text": "Renamed parse_lines to split_lines.",
+        "usage": null
+      }
+    ],
+    "tool_calls": [],
+    "file_touches": [],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]
