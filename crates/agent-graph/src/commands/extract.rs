@@ -22,7 +22,8 @@ pub(crate) struct ExtractArgs {
     pub(crate) limit: Option<usize>,
     #[arg(long = "root")]
     pub(crate) roots: Vec<String>,
-    #[arg(long)]
+    /// Set from the global `-q/--quiet`.
+    #[arg(skip)]
     pub(crate) quiet: bool,
     #[arg(long)]
     pub(crate) report: bool,
@@ -44,7 +45,8 @@ pub(crate) struct ExtractArgs {
 pub(crate) struct RefreshArgs {
     #[arg(long)]
     pub(crate) out: Option<PathBuf>,
-    #[arg(long)]
+    /// Set from the global `-q/--quiet`.
+    #[arg(skip)]
     pub(crate) quiet: bool,
     #[arg(long)]
     pub(crate) no_mirror: bool,
@@ -71,6 +73,22 @@ pub(crate) struct AgentStageStats {
     pub(crate) files: usize,
     pub(crate) seconds: f64,
     pub(crate) root: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) bad_lines: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) skipped_lines: usize,
+}
+
+/// Share of an adapter's lines that failed to parse at which a run warns. A
+/// transcript format the adapter no longer understands shows up here first.
+const BAD_LINE_WARN_RATIO: f64 = 0.05;
+/// Fewest failed lines that warn, so one torn line in a small run stays quiet.
+const BAD_LINE_WARN_MIN: usize = 10;
+
+/// Whether `bad` failed lines beside `steps` parsed ones are enough to warn of
+/// format drift.
+pub(crate) fn bad_line_spike(bad: usize, steps: usize) -> bool {
+    bad >= BAD_LINE_WARN_MIN && (bad as f64) >= BAD_LINE_WARN_RATIO * ((bad + steps) as f64)
 }
 
 #[derive(Debug, Serialize)]
@@ -145,7 +163,7 @@ pub(crate) fn backfill_unchanged_mirror(
         match capture_file_into_index(mirror_idx, out_dir, &entry.agent, &path, &entry.sessions) {
             Ok(_) => dirty = true,
             Err(err) if !quiet => {
-                eprintln!("  warning: mirror backfill failed for {key}: {err}");
+                tracing::warn!("mirror backfill failed for {key}: {err}");
             }
             Err(_) => {}
         }
@@ -211,26 +229,27 @@ pub(crate) fn save_mirror_and_release(
 ) -> anyhow::Result<()> {
     let st = save_mirror_index_and_release(out_dir, m_idx)?;
     if st.chunks_deleted > 0 && !quiet {
-        eprintln!(
+        tracing::info!(
             "mirror: released {} replaced chunks ({} bytes)",
-            st.chunks_deleted, st.bytes_deleted
+            st.chunks_deleted,
+            st.bytes_deleted
         );
     }
     if st.snapshots_recaptured > 0 && !quiet {
-        eprintln!(
+        tracing::info!(
             "mirror: captured {} snapshots again after another process released a chunk they reused",
             st.snapshots_recaptured
         );
     }
     if st.chunks_kept_for_retry > 0 {
-        eprintln!(
-            "warning: mirror: could not delete {} replaced chunks; `agent-graph mirror prune` removes them",
+        tracing::warn!(
+            "mirror: could not delete {} replaced chunks; `agent-graph mirror prune` removes them",
             st.chunks_kept_for_retry
         );
     }
     if st.snapshots_dropped > 0 {
-        eprintln!(
-            "warning: mirror: {} snapshots lost a chunk to another process and could not be captured again; they stay as before",
+        tracing::warn!(
+            "mirror: {} snapshots lost a chunk to another process and could not be captured again; they stay as before",
             st.snapshots_dropped
         );
     }
@@ -277,7 +296,7 @@ pub(crate) fn resolve_text_and_redaction(
         bail!("conflicting flags: --redaction full cannot be combined with --text raw");
     }
     if (text_mode == TextMode::Raw || redaction_mode == RedactionMode::Off) && !args.quiet {
-        eprintln!("WARNING: redaction=off / text=raw keeps unredacted credentials in DuckDB.");
+        tracing::warn!("redaction=off / text=raw keeps unredacted credentials in DuckDB.");
     }
     Ok((redaction_mode, text_mode))
 }
@@ -560,12 +579,12 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     // the mirror are written as one unit that no other writer may interleave with.
     let _db_write_lock = DbWriterLockGuard::acquire(&db_path)?;
     if recover_interrupted_swap(&db_path)? && !args.quiet {
-        eprintln!("Finished a database swap that an earlier run left interrupted.");
+        tracing::info!("Finished a database swap that an earlier run left interrupted.");
     }
     if let Some(backup) = recover_missing_db(&db_path)?
         && !args.quiet
     {
-        eprintln!(
+        tracing::info!(
             "Restored {} from {}, left by an interrupted database swap.",
             db_path.display(),
             backup.display()
@@ -619,7 +638,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     let started = Instant::now();
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-    eprintln!(
+    tracing::info!(
         "{} -> {} (text={}, redaction={})",
         plan.summary(),
         out_dir.display(),
@@ -805,6 +824,8 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let mut calls_c = 0usize;
         let mut touches_c = 0usize;
         let mut files_c = 0usize;
+        let mut bad_c = 0usize;
+        let mut skipped_c = 0usize;
 
         for (idx, path) in files.iter().enumerate() {
             let fresh = stat_entry_for_agent(agent, path);
@@ -822,7 +843,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                         )
                         && !args.quiet
                     {
-                        eprintln!("warning: could not quarantine {}: {qerr}", path.display());
+                        tracing::warn!("could not quarantine {}: {qerr}", path.display());
                     }
                     sessions_c += emit.sessions.len();
                     steps_c += emit.steps.len();
@@ -831,6 +852,8 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     files_c += 1;
                     tally.bad_lines += emit.bad_lines;
                     tally.skipped_lines += emit.skipped_lines;
+                    bad_c += emit.bad_lines;
+                    skipped_c += emit.skipped_lines;
                     for (k, v) in &emit.redactions {
                         *tally.total_redactions.entry(k.clone()).or_insert(0) += v;
                     }
@@ -847,10 +870,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                             capture_file_into_index(m_idx, &out_dir, agent, path, &sess_ids)
                         && !args.quiet
                     {
-                        eprintln!(
-                            "  warning: mirror capture failed for {}: {err}",
-                            path.display()
-                        );
+                        tracing::warn!("mirror capture failed for {}: {err}", path.display());
                     }
                     if let Some((size, mtime_ns)) = fresh {
                         tally.parsed_files.insert(
@@ -880,7 +900,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     if let Err(qerr) = quarantine_file(&out_dir, path, "input", &msg)
                         && !args.quiet
                     {
-                        eprintln!("warning: could not quarantine {}: {qerr}", path.display());
+                        tracing::warn!("could not quarantine {}: {qerr}", path.display());
                     }
                     tally
                         .failed_files
@@ -888,7 +908,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 }
             }
             if (idx + 1) % 100 == 0 || (idx + 1) == files.len() {
-                eprintln!(
+                tracing::info!(
                     "  {agent}: {}/{} files ({steps_c} steps)",
                     idx + 1,
                     files.len()
@@ -906,8 +926,18 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 files: files_c,
                 seconds: (agent_started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
                 root: root.to_string_lossy().into_owned(),
+                bad_lines: bad_c,
+                skipped_lines: skipped_c,
             },
         );
+        tracing::debug!(
+            "{agent}: {bad_c} bad and {skipped_c} skipped line(s) beside {steps_c} steps"
+        );
+        if bad_line_spike(bad_c, steps_c) {
+            tracing::warn!(
+                "{agent}: {bad_c} line(s) failed to parse beside {steps_c} steps; its transcript format may have changed (the files are in quarantine)"
+            );
+        }
     }
 
     if !mirror_fill.is_empty() {
@@ -927,7 +957,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             inc_loader.as_mut(),
         )?;
         if !args.quiet {
-            eprintln!("  read {filled} transcript(s) missing on disk from the mirror");
+            tracing::info!("  read {filled} transcript(s) missing on disk from the mirror");
         }
         if fill_failed > 0 && !args.allow_history_loss {
             eprintln!(
@@ -969,7 +999,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if plan.full {
         keep_pre_rebuild(&db_path, args.quiet);
     }
-    eprintln!("Loading into DuckDB...");
+    tracing::info!("Loading into DuckDB...");
     if let Some(loader) = inc_loader.as_mut() {
         batcher.load_deferred(loader)?;
     }
@@ -1010,7 +1040,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if !renames.is_empty() {
         let moved = rename_annotation_sessions(&out_dir, &renames)?;
         if moved > 0 && !args.quiet {
-            eprintln!("  moved {moved} annotation(s) to renamed sessions");
+            tracing::info!("  moved {moved} annotation(s) to renamed sessions");
         }
     }
 
@@ -1166,13 +1196,13 @@ pub(crate) fn mirror_fill_candidates(
 /// swap still leaves the usual last good copy.
 pub(crate) fn keep_pre_rebuild(db_path: &Path, quiet: bool) {
     match keep_pre_rebuild_copy(db_path) {
-        Ok(Some(kept)) if !quiet => eprintln!(
+        Ok(Some(kept)) if !quiet => tracing::info!(
             "  kept the database before this rebuild at {}",
             kept.display()
         ),
         Ok(_) => {}
         Err(err) if !quiet => {
-            eprintln!("  warning: could not keep the database before this rebuild: {err:#}")
+            tracing::warn!("could not keep the database before this rebuild: {err:#}")
         }
         Err(_) => {}
     }
@@ -1299,7 +1329,7 @@ pub(crate) fn run_extract_from_archive(
         }
     }
 
-    eprintln!(
+    tracing::info!(
         "archive rebuild: {} snapshots -> {} (text={}, redaction={})",
         selected.len(),
         out_dir.display(),
@@ -1372,7 +1402,7 @@ pub(crate) fn run_extract_from_archive(
                     if let Err(qerr) = quarantine_file(out_dir, &staged, "input", &msg)
                         && !args.quiet
                     {
-                        eprintln!("warning: could not quarantine {key}: {qerr}");
+                        tracing::warn!("could not quarantine {key}: {qerr}");
                     }
                     failed_files.push(format!("{key}: {msg}"));
                 }
@@ -1495,4 +1525,21 @@ pub(crate) fn run_refresh(args: RefreshArgs) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bad_line_spike;
+
+    #[test]
+    fn a_few_torn_lines_do_not_warn() {
+        assert!(!bad_line_spike(3, 10));
+        assert!(!bad_line_spike(10, 1_000));
+    }
+
+    #[test]
+    fn many_failed_lines_warn() {
+        assert!(bad_line_spike(10, 100));
+        assert!(bad_line_spike(500, 0));
+    }
 }

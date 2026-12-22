@@ -10,6 +10,8 @@ publish = false
 description = "Core transcript extraction, provenance, and DuckDB store for agent-graph"
 
 [dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
 axum.workspace = true

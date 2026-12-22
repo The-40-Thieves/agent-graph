@@ -114,7 +114,11 @@ fn build_host_context(out_dir: &std::path::Path) -> anyhow::Result<HostContext> 
     Ok(ctx)
 }
 
-fn serialize_response(resp: &ToolResponse) -> String {
+fn serialize_response(tool: &str, resp: &ToolResponse) -> String {
+    match &resp.error {
+        Some(err) => tracing::warn!("{tool}: {} ({})", err.message, err.kind),
+        None => tracing::debug!("{tool}: ok"),
+    }
     serde_json::to_string_pretty(resp)
         .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{{\"kind\":\"internal\",\"message\":\"{e}\",\"retryable\":false}}}}"))
 }
@@ -372,332 +376,386 @@ impl AgentGraphMcp {
         description = "Self-describe the agent-graph MCP surface, tools, token budget contract, trust tiers, and error kinds."
     )]
     fn describe_surface(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
-        serialize_response(&self.service.describe_surface(&DescribeSurfaceRequest {
-            credential: p.credential,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "describe_surface",
+            &self.service.describe_surface(&DescribeSurfaceRequest {
+                credential: p.credential,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Return agent-graph store health, table counts, freshness manifest, schema version, and caller-authorized roots."
     )]
     fn graph_status(&self, Parameters(p): Parameters<CommonBudgetParams>) -> String {
-        serialize_response(&self.service.graph_status(&GraphStatusRequest {
-            credential: p.credential,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "graph_status",
+            &self.service.graph_status(&GraphStatusRequest {
+                credential: p.credential,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "List indexed projects strictly contained in the caller's authorized registered roots."
     )]
     fn list_projects(&self, Parameters(p): Parameters<ListProjectsParams>) -> String {
-        serialize_response(&self.service.list_projects(&ListProjectsRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "list_projects",
+            &self.service.list_projects(&ListProjectsRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "List sessions strictly scoped to the caller's authorized registered roots with advisory trust tiers."
     )]
     fn list_sessions(&self, Parameters(p): Parameters<ListSessionsParams>) -> String {
-        serialize_response(&self.service.list_sessions(&ListSessionsRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            agent: p.agent,
-            source_id: p.source_id,
-            include_subagents: p.include_subagents,
-            include_pruned: p.include_pruned,
-            limit: p.limit,
-            offset: p.offset,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "list_sessions",
+            &self.service.list_sessions(&ListSessionsRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                agent: p.agent,
+                source_id: p.source_id,
+                include_subagents: p.include_subagents,
+                include_pruned: p.include_pruned,
+                limit: p.limit,
+                offset: p.offset,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Return a windowed, redacted Markdown/JSON slice of a session (supports tail, around_step, start_seq, pagination, and tool payload truncation)."
     )]
     fn get_session(&self, Parameters(p): Parameters<GetSessionParams>) -> String {
-        serialize_response(&self.service.get_session(&GetSessionRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            session_id: p.session_id,
-            start_seq: p.start_seq,
-            around_step: p.around_step,
-            tail: p.tail,
-            limit: p.limit,
-            max_tool_chars: p.max_tool_chars,
-            include_markdown: p.include_markdown,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "get_session",
+            &self.service.get_session(&GetSessionRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                session_id: p.session_id,
+                start_seq: p.start_seq,
+                around_step: p.around_step,
+                tail: p.tail,
+                limit: p.limit,
+                max_tool_chars: p.max_tool_chars,
+                include_markdown: p.include_markdown,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "List sessions inside the caller's authorized roots that worked on a caravanserai board card, read from wake prompt headers, board tool arguments and the caravanserai daemon's event log."
     )]
     fn card_sessions(&self, Parameters(p): Parameters<CardSessionsParams>) -> String {
-        serialize_response(&self.service.card_sessions(&CardSessionsRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            card: p.card,
-            board: p.board,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "card_sessions",
+            &self.service.card_sessions(&CardSessionsRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                card: p.card,
+                board: p.board,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "List the repository files that sessions linked to a caravanserai board card touched (observed only), as repo keys that match across a worktree and its main checkout. meta.truncated is set when the list was cut."
     )]
     fn card_touches(&self, Parameters(p): Parameters<CardTouchesParams>) -> String {
-        serialize_response(&self.service.card_touches(&CardTouchesRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            card: p.card,
-            board: p.board,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "card_touches",
+            &self.service.card_touches(&CardTouchesRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                card: p.card,
+                board: p.board,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Return everything any agent did to a file path inside an authorized root (observed touches by default)."
     )]
     fn file_history(&self, Parameters(p): Parameters<FileHistoryParams>) -> String {
-        serialize_response(&self.service.file_history(&FileHistoryRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            path: p.path,
-            include_inferred: p.include_inferred,
-            agent: p.agent,
-            source_id: p.source_id,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "file_history",
+            &self.service.file_history(&FileHistoryRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                path: p.path,
+                include_inferred: p.include_inferred,
+                agent: p.agent,
+                source_id: p.source_id,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Build a cited, redacted, token-budgeted, optionally Ed25519-signed EvidencePack for handing work to another agent."
     )]
     fn pack(&self, Parameters(p): Parameters<PackParams>) -> String {
-        serialize_response(&self.service.pack(&McpPackRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            path: p.path,
-            include_inferred: p.include_inferred,
-            source_id: p.source_id,
-            max_touches: p.max_touches,
-            max_steps_per_session: p.max_steps_per_session,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "pack",
+            &self.service.pack(&McpPackRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                path: p.path,
+                include_inferred: p.include_inferred,
+                source_id: p.source_id,
+                max_touches: p.max_touches,
+                max_steps_per_session: p.max_steps_per_session,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Ranked search strictly inside authorized roots (BM25, hybrid RRF with lexical fail-open, exact incl. failed tool output, auto-fuzzy, aggregations, chaining, file-scoped & related sessions)."
     )]
     fn search(&self, Parameters(p): Parameters<SearchParams>) -> String {
-        serialize_response(&self.service.search(&SearchRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            query: p.query,
-            mode: p.mode,
-            content: p.content,
-            rank_by: p.rank_by,
-            agent: p.agent,
-            source_id: p.source_id,
-            role: p.role,
-            session_id: p.session_id,
-            session_ids: p.session_ids,
-            file_path: p.file_path,
-            include_inferred: p.include_inferred,
-            related_to_session: p.related_to_session,
-            failed_tools_only: p.failed_tools_only,
-            case_sensitive: p.case_sensitive,
-            include_aggregations: p.include_aggregations,
-            include_pruned: p.include_pruned,
-            limit: p.limit,
-            offset: p.offset,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "search",
+            &self.service.search(&SearchRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                query: p.query,
+                mode: p.mode,
+                content: p.content,
+                rank_by: p.rank_by,
+                agent: p.agent,
+                source_id: p.source_id,
+                role: p.role,
+                session_id: p.session_id,
+                session_ids: p.session_ids,
+                file_path: p.file_path,
+                include_inferred: p.include_inferred,
+                related_to_session: p.related_to_session,
+                failed_tools_only: p.failed_tools_only,
+                case_sensitive: p.case_sensitive,
+                include_aggregations: p.include_aggregations,
+                include_pruned: p.include_pruned,
+                limit: p.limit,
+                offset: p.offset,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Aggregate session, step, token, and tool call analytics scoped strictly to authorized roots."
     )]
     fn get_analytics(&self, Parameters(p): Parameters<AnalyticsParams>) -> String {
-        serialize_response(&self.service.get_analytics(&AnalyticsRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            agent: p.agent,
-            source_id: p.source_id,
-            include_pruned: p.include_pruned,
-            since: p.since,
-            until: p.until,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "get_analytics",
+            &self.service.get_analytics(&AnalyticsRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                agent: p.agent,
+                source_id: p.source_id,
+                include_pruned: p.include_pruned,
+                since: p.since,
+                until: p.until,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Read instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, MEMORY.md, .claude/{memory,rules}) strictly inside authorized roots."
     )]
     fn get_memory(&self, Parameters(p): Parameters<GetMemoryParams>) -> String {
-        serialize_response(&self.service.get_memory(&GetMemoryRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            include_rules: p.include_rules,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "get_memory",
+            &self.service.get_memory(&GetMemoryRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                include_rules: p.include_rules,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Build a token-budgeted, redacted pre-task context brief (verified lessons, live git state, recent sessions, instructions) scoped to an authorized root."
     )]
     fn brief(&self, Parameters(p): Parameters<BriefParams>) -> String {
-        serialize_response(&self.service.brief(&BriefRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            file: p.file,
-            task: p.task,
-            include_deprecated: p.include_deprecated,
-            include_live_git_context: p.include_live_git_context,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "brief",
+            &self.service.brief(&BriefRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                file: p.file,
+                task: p.task,
+                include_deprecated: p.include_deprecated,
+                include_live_git_context: p.include_live_git_context,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Mine and list redacted experiential lessons inside authorized roots, or deprecate a lesson or reset it to candidate with write scope. Lessons are verified from the agent-graph CLI only."
     )]
     fn lessons(&self, Parameters(p): Parameters<LessonsParams>) -> String {
-        serialize_response(&self.service.lessons(&LessonsRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            action: p.action,
-            candidate_id: p.candidate_id,
-            note: p.note,
-            state: p.state,
-            include_deprecated: p.include_deprecated,
-            limit: p.limit,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "lessons",
+            &self.service.lessons(&LessonsRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                action: p.action,
+                candidate_id: p.candidate_id,
+                note: p.note,
+                state: p.state,
+                include_deprecated: p.include_deprecated,
+                limit: p.limit,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Line-level AI + human git blame with model, session provenance, and Ed25519 note signature verification strictly inside an authorized root."
     )]
     fn blame(&self, Parameters(p): Parameters<BlameParams>) -> String {
-        serialize_response(&self.service.blame(&BlameRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            path: p.path,
-            start_line: p.start_line,
-            end_line: p.end_line,
-            pubkeys: p.pubkeys,
-            require_signed: p.require_signed,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "blame",
+            &self.service.blame(&BlameRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                path: p.path,
+                start_line: p.start_line,
+                end_line: p.end_line,
+                pubkeys: p.pubkeys,
+                require_signed: p.require_signed,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Verify Ed25519 provenance notes and protected-path signing policies across a git commit range (base..head) inside an authorized root."
     )]
     fn verify_pr(&self, Parameters(p): Parameters<VerifyPrParams>) -> String {
-        serialize_response(&self.service.verify_pr(&VerifyPrRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            base: p.base,
-            head: p.head,
-            pubkeys: p.pubkeys,
-            require_signed_paths: p.require_signed_paths,
-            strict: p.strict,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "verify_pr",
+            &self.service.verify_pr(&VerifyPrRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                base: p.base,
+                head: p.head,
+                pubkeys: p.pubkeys,
+                require_signed_paths: p.require_signed_paths,
+                strict: p.strict,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Generate a read-only, redacted cross-agent handoff packet (v2 JSON + Markdown, or compact/strict transcript) for an authorized session."
     )]
     fn handoff(&self, Parameters(p): Parameters<HandoffParams>) -> String {
-        serialize_response(&self.service.handoff(&HandoffRequest {
-            credential: p.credential,
-            root_id: p.root_id,
-            session_id: p.session_id,
-            target_agent: p.target_agent,
-            mode: p.mode,
-            max_steps: p.max_steps,
-            redact_home_paths: p.redact_home_paths,
-            include_markdown: p.include_markdown,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "handoff",
+            &self.service.handoff(&HandoffRequest {
+                credential: p.credential,
+                root_id: p.root_id,
+                session_id: p.session_id,
+                target_agent: p.target_agent,
+                mode: p.mode,
+                max_steps: p.max_steps,
+                redact_home_paths: p.redact_home_paths,
+                include_markdown: p.include_markdown,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 
     #[tool(
         description = "Auto-detect installed vendor agent session directories and file counts on the host (requires local caller or host:discover/admin scope)."
     )]
     fn discover(&self, Parameters(p): Parameters<DiscoverParams>) -> String {
-        serialize_response(&self.service.discover(&DiscoverRequest {
-            credential: p.credential,
-            agents: p.agents,
-            include_missing: p.include_missing,
-            budget: BudgetOptions {
-                max_tokens: p.max_tokens,
-                fields: p.fields,
-            },
-        }))
+        serialize_response(
+            "discover",
+            &self.service.discover(&DiscoverRequest {
+                credential: p.credential,
+                agents: p.agents,
+                include_missing: p.include_missing,
+                budget: BudgetOptions {
+                    max_tokens: p.max_tokens,
+                    fields: p.fields,
+                },
+            }),
+        )
     }
 }
 
@@ -705,16 +763,22 @@ impl AgentGraphMcp {
 async fn main() -> anyhow::Result<()> {
     // `~/.agent-graph` holds the database and the mirror's raw transcripts: keep it to its
     // owner. stdout carries the protocol, so a failure is only reported on stderr.
+    // RUST_LOG sets the level; without it, progress and warnings show.
+    agent_graph_core::logging::init_logging(0, false, "agent-graph-mcp: ");
     if let Err(err) = agent_graph_core::tighten_private_dir(&home_dir().join(".agent-graph")) {
-        eprintln!("agent-graph-mcp: warning: {err:#}");
+        tracing::warn!("{err:#}");
     }
     let out_dir = std::env::var_os("AGENT_GRAPH_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".agent-graph"));
     let ctx = build_host_context(&out_dir)?;
+    tracing::info!("serving {} on stdio", out_dir.display());
     let server = AgentGraphMcp::new(McpService::new(ctx, Some(out_dir)));
-    let running = server.serve(stdio()).await?;
-    running.waiting().await?;
+    let running = server.serve(stdio()).await.inspect_err(|err| {
+        tracing::error!("could not start the MCP session: {err}");
+    })?;
+    let reason = running.waiting().await?;
+    tracing::debug!("session ended: {reason:?}");
     Ok(())
 }
 

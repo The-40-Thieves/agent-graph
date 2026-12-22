@@ -10,6 +10,7 @@ publish = false
 description = "CLI extractor and query tool for agent-graph"
 
 [dependencies]
+tracing.workspace = true
 agent-graph-core = { path = "../agent-graph-core" }
 anyhow.workspace = true
 chrono.workspace = true
