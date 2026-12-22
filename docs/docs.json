@@ -16,6 +16,15 @@
           "getting-started",
           "file-history"
         ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "cli-reference",
+          "environment",
+          "exit-codes",
+          "upgrade-uninstall"
+        ]
       }
     ]
   }

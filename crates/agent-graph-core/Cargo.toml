@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 # Shipped as GitHub release archives; the crates.io names belong to other projects.
 publish = false
-description = "Core transcript extraction, provenance, and DuckDB store for agent-graph"
+description = "Core transcript extraction, provenance, and DuckDB store for agent-graph (internal; no stable API)"
 
 [dependencies]
 tracing.workspace = true

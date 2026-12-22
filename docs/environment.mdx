@@ -1,0 +1,71 @@
+---
+title: "Environment variables"
+description: "Every variable agent-graph and agent-graph-mcp read."
+---
+
+Command-line flags take precedence over these variables. Variables take precedence over `machines.json` and `ops.json` in the data directory, with one exception: a `local_source_id` set in `machines.json` wins over `AGENT_GRAPH_SOURCE_ID`. To override it for one run, pass `--source-id` to `extract`.
+
+## Data and logging
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `AGENT_GRAPH_OUT` | MCP server, hooks, scheduled refresh, discovery | The data directory. Default: `~/.agent-graph`. The CLI takes `--out` instead. |
+| `AGENT_GRAPH_SOURCE_ID` | CLI | This machine's source id in multi-host sync, used only when `machines.json` sets no `local_source_id`. Default: the device name. |
+| `AGENT_GRAPH_EXPORTS_DIR` | CLI (`discover`, `extract`) | A folder of chat-history exports to read, in addition to `<out>/exports`. |
+| `RUST_LOG` | both | Logging filter, such as `agent_graph=debug`. Overrides `-v` and `-q`. |
+
+## Where transcripts are found
+
+`discover` and `extract` look for each agent's transcripts under the usual places for the platform. These variables move or add those places. Where one is set, its path is searched first.
+
+| Variable | Meaning |
+|---|---|
+| `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` | The home and application-data directories the default locations are built from. |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | The XDG base directories, on Linux and anywhere else they're set. |
+| `CLAUDE_CONFIG_DIR` | Claude Code's config directory. Several paths can be given, separated like `PATH`. |
+| `CODEX_HOME` | Codex's home directory. |
+| `CARAVANSERAI_EVENT_LOG` | Event log files or directories for the board events, separated like `PATH`. Default: `caravanserai` under the platform's state directory. |
+| `GEMINI_HOME`, `GEMINI_CLI_HOME`, `ANTIGRAVITY_HOME`, `HERMES_HOME`, `GROK_HOME`, `MUSE_HOME`, `FACTORY_HOME`, `DROID_HOME`, `CLAUDE_DESKTOP_HOME`, `OPENCODE_HOME`, `OPENCODE_DATA_DIR`, `COPILOT_HOME`, `VSCODE_COPILOT_HOME`, `VSCODE_USER_DIR`, `CURSOR_HOME`, `QWEN_HOME`, `JUNIE_HOME`, `AIDER_HOME`, `CLINE_HOME`, `ROO_CODE_HOME`, `CODEIUM_HOME`, `WINDSURF_HOME`, `ZED_HOME`, `ZED_DATA_DIR` | The home or data directory of the agent the name points to. |
+
+`agent-graph discover --all` lists every location it checked, including the ones where nothing was found.
+
+## Search and embeddings
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `AGENT_GRAPH_EMBED_URL` | both | URL of an embedding server on loopback, Ollama (`/api/embed`) or OpenAI-compatible (`/v1/embeddings`). Turns on semantic and hybrid search. |
+| `AGENT_GRAPH_EMBED_MODEL` | MCP server, CLI `refresh` | The embedding model. Default: `embeddinggemma`. The CLI's `index` and `search` take `--embed-model` instead. |
+| `AGENT_GRAPH_STALE_REFRESH_SECS` | MCP server | When the data is older than this many seconds, the `search` tool starts a background `agent-graph refresh` and answers from what it has. Unset or `0` means never. |
+
+## MCP server
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_GRAPH_MCP_ALLOW_WRITES` | `1`, `true`, `yes` or `on` lets the local caller use tools that write. Without it, the local caller is read-only. |
+| `AGENT_GRAPH_ROOTS_CONFIG` | Path to a roots file that sets which project roots each caller may read. |
+| `AGENT_GRAPH_STATIC_KEYS` | JSON that maps API keys to subjects, scopes and personas, for callers other than the local one. Takes an array of `{subject, secret, scopes, persona}` or an object keyed by secret. |
+| `AGENT_GRAPH_ED25519_SEED_HEX` | 64 hex characters: the seed of the key that signs responses. |
+| `AGENT_GRAPH_ED25519_KEY_ID` | The id reported with signatures. Default: `local-ed25519`. |
+
+## Sessions, git and the web UI
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `AGENT_GRAPH_EXPORT_PASSWORD` | encrypted exports | The password for an encrypted export, so a script needn't answer a prompt. Never pass it as an argument. |
+| `AGENT_GRAPH_SIGNING_KEY_FILE` | git hooks | The Ed25519 key that signs commit anchors. Default: `<out>/signing-key.json`, created on first use. |
+| `AGENT_GRAPH_UI_TOKEN` | `ui` | The token required on `/api/*`. On a tailnet bind, one is generated if this is unset. |
+
+## Multi-host sync (DuckLake)
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_GRAPH_DUCKLAKE_CATALOG_URI` | The DuckLake catalog. Use the variable or `machines.json` instead of `--catalog` when the URI holds credentials, so they stay out of shell history. |
+| `AGENT_GRAPH_DUCKLAKE_DATA_PATH` | The shared Parquet data path. |
+| `AGENT_GRAPH_DUCKLAKE_SCHEMA` | The schema in the catalog. |
+
+## Hook scripts
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_GRAPH_DIGEST_PATH` | Where `hooks/windmill-weekly-digest.sh` writes the digest. Default: `<out>/digests/weekly-digest-YYYY-MM-DD.md`, dated in UTC. |
+| `AGENT_GRAPH_DIGEST_DAYS` | How many days the weekly digest covers. Default: `7`. |

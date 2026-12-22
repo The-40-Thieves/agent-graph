@@ -5,11 +5,15 @@ description: "Install the Agent Graph CLI and index session metadata on your mac
 
 ## Install the CLI
 
-With Git and Rust's Cargo available, install the CLI from the project repository. The build compiles DuckDB locally.
+Install a prebuilt release:
 
 ```bash
-cargo install --git https://github.com/The-40-Thieves/agent-graph.git agent-graph --locked
+brew install the-40-thieves/tap/agent-graph          # macOS, Linux
+scoop bucket add the-40-thieves https://github.com/The-40-Thieves/scoop-bucket
+scoop install the-40-thieves/agent-graph              # Windows
 ```
+
+You can also download an archive from [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases) and check it against `SHA256SUMS.txt`. To build from source with Rust 1.89 or later, run `cargo install --git https://github.com/The-40-Thieves/agent-graph agent-graph agent-graph-mcp --locked`; that build compiles DuckDB locally.
 
 ## Find your sessions
 
@@ -31,10 +35,24 @@ agent-graph report
 
 Check the session counts in the report. The default database is `~/.agent-graph/agentgraph.duckdb`. You can now [trace a file](/file-history).
 
-## Refresh after a session
+## Keep it current
 
 ```bash
-agent-graph extract --text none --incremental
+agent-graph hooks install
 ```
 
-The incremental pass processes changes since the last extraction.
+This refreshes the graph when a Claude Code session ends, and every hour through your OS scheduler (systemd on Linux, launchd on macOS, Task Scheduler on Windows). Change the interval with `--interval-minutes`, preview with `--dry-run`, and check it with `agent-graph hooks status`. The shell hooks read Claude Code's event payload with `python3`. Without it they still refresh, but they skip the session context.
+
+To refresh by hand:
+
+```bash
+agent-graph refresh
+```
+
+The refresh processes only what changed since the last run.
+
+<Note>
+`refresh`, and so the hooks, store redacted message text, which is the default. If you built the graph with `--text none`, the first refresh rebuilds it with redacted text. To keep it metadata-only, run `agent-graph extract --text none --incremental` on your own schedule instead of installing the hooks.
+</Note>
+
+Add `-v` to any command for more detail, or `-q` for errors only. See the [CLI reference](/cli-reference) for every command.

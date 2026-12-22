@@ -1,0 +1,29 @@
+---
+title: "Exit codes"
+description: "What each agent-graph exit status means, for scripts and schedulers."
+---
+
+| Code | Meaning |
+|---:|---|
+| `0` | The command succeeded. |
+| `1` | The command failed, with the reason on stderr as `error: ...`. Or a check ran and failed: `doctor` with a failing check or `selftest` with a failing case, which print their results to stdout, or `extract --report` with no database. |
+| `2` | The command line was invalid (an unknown flag or a missing argument), or a check said no: `verify-pr` found a policy violation, or `resume` was given a session it can't resume. |
+| `3` | `extract` or `refresh` refused a full rebuild because it would erase sessions whose transcripts are no longer on disk. The database is untouched. |
+
+## Exit code 3: a refused rebuild
+
+A full rebuild re-parses every transcript. When some transcripts were deleted, and the mirror can't supply them, the rebuild would drop their sessions. agent-graph refuses instead and lists them by agent. You can then:
+
+- Find out why the transcripts are missing (an agent may have rotated its history), and run `agent-graph mirror verify` if the mirror should have them.
+- Build into another directory to compare: `agent-graph extract --out /tmp/compare`.
+- Accept the loss: `agent-graph extract --allow-history-loss`. Before it swaps in the new database, the old one is kept next to it.
+
+A scheduler should treat 3 as "needs a person", not as a transient failure to retry.
+
+## `status` always exits 0
+
+`agent-graph status` reports health but does not fail on it: an unhealthy or stale graph prints `NEEDS_ATTENTION` and still exits 0. A script that needs a pass or fail should read the report, for example `agent-graph status --json` and its `healthy` field, or run `agent-graph doctor`, which exits 1 when a check fails.
+
+## `resume`
+
+`agent-graph resume --session-id <session>` runs the agent's own resume command and exits with that command's status.
