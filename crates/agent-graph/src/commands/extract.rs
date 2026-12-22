@@ -237,25 +237,16 @@ pub(crate) fn save_mirror_and_release(
     Ok(())
 }
 
-pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
-    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
-    let db_path = out_dir.join("agentgraph.duckdb");
-    let manifest_path = out_dir.join("manifest.json");
-
-    if args.report {
-        if !db_path.exists() {
-            eprintln!("No database at {}", db_path.display());
-            return Ok(ExitCode::from(1));
-        }
-        print_report(&db_path)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let ops_cfg = load_ops_config(&out_dir)?;
+/// The redaction and text modes for this run: the flags when given, else the ops config.
+/// Refuses flag combinations that contradict each other.
+pub(crate) fn resolve_text_and_redaction(
+    args: &ExtractArgs,
+    configured: RedactionMode,
+) -> anyhow::Result<(RedactionMode, TextMode)> {
     let redaction_mode = match args.redaction.as_deref() {
         Some(raw) => RedactionMode::parse(raw).map_err(anyhow::Error::msg)?,
         None if args.text.as_deref() == Some("raw") => RedactionMode::Off,
-        None => ops_cfg.redaction_mode,
+        None => configured,
     };
     let text_mode = match args.text.as_deref() {
         Some(raw) => TextMode::parse(raw).map_err(anyhow::Error::msg)?,
@@ -288,6 +279,270 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     if (text_mode == TextMode::Raw || redaction_mode == RedactionMode::Off) && !args.quiet {
         eprintln!("WARNING: redaction=off / text=raw keeps unredacted credentials in DuckDB.");
     }
+    Ok((redaction_mode, text_mode))
+}
+
+/// Record in the database the modes and schema version it was built with.
+pub(crate) fn write_extract_store_meta(
+    db_path: &Path,
+    redaction_mode: RedactionMode,
+    text_mode: TextMode,
+    schema_v1: bool,
+) -> anyhow::Result<()> {
+    let mut store_meta = BTreeMap::new();
+    store_meta.insert(
+        "redaction_mode".to_string(),
+        redaction_mode.as_str().to_string(),
+    );
+    store_meta.insert(
+        "text_mode".to_string(),
+        text_mode.as_manifest_str().to_string(),
+    );
+    store_meta.insert(
+        "schema_version".to_string(),
+        if schema_v1 { "1" } else { "3" }.to_string(),
+    );
+    write_store_meta(db_path, &store_meta)
+}
+
+/// Parsed transcripts waiting to load. A full rebuild streams each full batch
+/// into its loader. An incremental refresh parses everything before it opens the
+/// database, so DuckDB's write lock (which keeps MCP and web UI readers out) is
+/// held only for the load: full batches wait in memory up to `DEFER_MAX_STEPS`
+/// steps, and past that they load as they come.
+pub(crate) struct ExtractBatcher {
+    batch: Vec<Emit>,
+    steps: usize,
+    /// Sessions the current batch replaces.
+    pub(crate) stale: BTreeSet<String>,
+    deferred: Vec<(Vec<Emit>, BTreeSet<String>)>,
+    deferred_steps: usize,
+}
+
+impl ExtractBatcher {
+    const MAX_FILES: usize = 32;
+    const MAX_STEPS: usize = 50_000;
+    const DEFER_MAX_STEPS: usize = 250_000;
+
+    pub(crate) fn new(stale: BTreeSet<String>) -> Self {
+        Self {
+            batch: Vec::with_capacity(Self::MAX_FILES),
+            steps: 0,
+            stale,
+            deferred: Vec::new(),
+            deferred_steps: 0,
+        }
+    }
+
+    /// Add one parsed file, and hand the batch on once it is full.
+    pub(crate) fn push(
+        &mut self,
+        emit: Emit,
+        full: Option<&mut FullStreamLoader>,
+        inc: Option<&mut IncrementalStreamLoader>,
+    ) -> anyhow::Result<()> {
+        self.steps += emit.steps.len();
+        self.batch.push(emit);
+        if self.batch.len() < Self::MAX_FILES && self.steps < Self::MAX_STEPS {
+            return Ok(());
+        }
+        if let Some(loader) = full {
+            loader.append_batch(&self.batch)?;
+            self.batch.clear();
+            self.stale.clear();
+        } else {
+            self.deferred_steps += self.steps;
+            self.deferred.push((
+                std::mem::take(&mut self.batch),
+                std::mem::take(&mut self.stale),
+            ));
+            if self.deferred_steps >= Self::DEFER_MAX_STEPS
+                && let Some(loader) = inc
+            {
+                load_deferred(loader, &mut self.deferred)?;
+                self.deferred_steps = 0;
+            }
+        }
+        self.steps = 0;
+        Ok(())
+    }
+
+    /// Hand on the last, partial batch once parsing is done.
+    pub(crate) fn flush(&mut self, full: Option<&mut FullStreamLoader>) -> anyhow::Result<()> {
+        if self.batch.is_empty() && self.stale.is_empty() {
+            return Ok(());
+        }
+        if let Some(loader) = full {
+            loader.append_batch(&self.batch)?;
+            self.batch.clear();
+            self.stale.clear();
+        } else {
+            self.deferred.push((
+                std::mem::take(&mut self.batch),
+                std::mem::take(&mut self.stale),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Load every batch still held back.
+    pub(crate) fn load_deferred(
+        &mut self,
+        loader: &mut IncrementalStreamLoader,
+    ) -> anyhow::Result<()> {
+        load_deferred(loader, &mut self.deferred)
+    }
+}
+
+/// Print the per-agent and total counts of a finished extract.
+pub(crate) fn print_extract_summary(db_path: &Path, report: &ExtractReport) {
+    println!("\nDatabase: {}", db_path.display());
+    for (agent, st) in &report.per_agent {
+        println!(
+            "  {agent:<14} {:>5} files  {:>5} sessions  {:>7} steps  {:>6} touches  {}s",
+            st.files, st.sessions, st.steps, st.file_touches, st.seconds
+        );
+    }
+    println!(
+        "  TOTAL        rows: sessions={}, steps={}, tool_calls={}, file_touches={}",
+        report.tables.sessions,
+        report.tables.steps,
+        report.tables.tool_calls,
+        report.tables.file_touches
+    );
+    if !report.redactions.is_empty() {
+        println!("  redacted: {:?}", report.redactions);
+    }
+    if report.bad_lines > 0 || report.skipped_lines > 0 {
+        println!(
+            "  skipped_lines={}  bad_lines={}",
+            report.skipped_lines, report.bad_lines
+        );
+    }
+    if report.path_extraction_gaps > 0 {
+        println!(
+            "  path_extraction_gaps={} (text whose file paths were not mined)",
+            report.path_extraction_gaps
+        );
+    }
+    if !report.failed_files.is_empty() {
+        println!("  failed_files={}", report.failed_files.len());
+    }
+    println!("  elapsed: {}s", report.elapsed_seconds);
+}
+
+/// What parsing the transcripts of one run has gathered so far.
+#[derive(Default)]
+pub(crate) struct ParseTally {
+    pub(crate) parsed_files: BTreeMap<String, FileEntry>,
+    pub(crate) staged_paths: Vec<PathBuf>,
+    pub(crate) staged_keys: BTreeSet<String>,
+    pub(crate) total_redactions: BTreeMap<String, usize>,
+    pub(crate) rot_builder: SecretRotationBuilder,
+    pub(crate) bad_lines: usize,
+    pub(crate) skipped_lines: usize,
+    pub(crate) failed_files: Vec<String>,
+}
+
+/// Parse the transcripts that are missing on disk from their mirror snapshots,
+/// as a full rebuild must so it keeps them. Returns how many were read and how
+/// many could not be.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_from_mirror(
+    mirror_fill: &[(String, SnapshotEntry)],
+    out_dir: &Path,
+    schema_v1: bool,
+    text_mode: TextMode,
+    redaction_mode: RedactionMode,
+    prov_cfg: &ProvenanceConfig,
+    local_source_id: &str,
+    prior_files: &BTreeMap<String, FileEntry>,
+    now: &str,
+    tally: &mut ParseTally,
+    batcher: &mut ExtractBatcher,
+    mut full: Option<&mut FullStreamLoader>,
+    mut inc: Option<&mut IncrementalStreamLoader>,
+) -> anyhow::Result<(usize, usize)> {
+    let fill_tmp = tempfile::tempdir()?;
+    let mut filled = 0usize;
+    let mut fill_failed = 0usize;
+    for (idx, (key, snap)) in mirror_fill.iter().enumerate() {
+        let staged = stage_archive_path(fill_tmp.path(), idx, key);
+        let parsed = materialize_snapshot(out_dir, snap, &staged).and_then(|()| {
+            parse_agent_file(&snap.agent, &staged, text_mode).map_err(anyhow::Error::from)
+        });
+        match parsed {
+            Ok(mut emit) => {
+                enforce_emit_redaction(&mut emit, redaction_mode);
+                let on_disk = Path::new(&snap.source_path).exists();
+                for s in &mut emit.sessions {
+                    s.source_path = snap.source_path.clone();
+                    if !schema_v1 {
+                        s.source_pruned = !on_disk;
+                    }
+                }
+                apply_provenance(&mut emit, prov_cfg, local_source_id, "local");
+                for (k, v) in &emit.redactions {
+                    *tally.total_redactions.entry(k.clone()).or_insert(0) += v;
+                }
+                let sess_ids: Vec<String> =
+                    emit.sessions.iter().map(|s| s.session_id.clone()).collect();
+                tally.rot_builder.record(
+                    &emit.secret_findings,
+                    &snap.agent,
+                    &sess_ids,
+                    Some(key.as_str()),
+                );
+                let pruned_at = prior_files
+                    .get(key)
+                    .and_then(|e| e.pruned_at.clone())
+                    .unwrap_or_else(|| now.to_string());
+                tally.parsed_files.insert(
+                    key.clone(),
+                    FileEntry {
+                        agent: snap.agent.clone(),
+                        size: snap.size,
+                        mtime_ns: snap.mtime_ns,
+                        sessions: sess_ids,
+                        pruned: if on_disk { None } else { Some(true) },
+                        pruned_at: if on_disk { None } else { Some(pruned_at) },
+                    },
+                );
+                for s in &emit.sessions {
+                    batcher.stale.insert(s.session_id.clone());
+                }
+                tally.staged_keys.insert(key.clone());
+                tally.staged_paths.push(PathBuf::from(&snap.source_path));
+                batcher.push(emit, full.as_deref_mut(), inc.as_deref_mut())?;
+                filled += 1;
+            }
+            Err(err) => {
+                fill_failed += 1;
+                tally
+                    .failed_files
+                    .push(format!("{} (from the mirror): {err:#}", snap.source_path));
+            }
+        }
+    }
+    Ok((filled, fill_failed))
+}
+
+pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
+    let out_dir = args.out.clone().unwrap_or_else(default_out_dir);
+    let db_path = out_dir.join("agentgraph.duckdb");
+    let manifest_path = out_dir.join("manifest.json");
+
+    if args.report {
+        if !db_path.exists() {
+            eprintln!("No database at {}", db_path.display());
+            return Ok(ExitCode::from(1));
+        }
+        print_report(&db_path)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let ops_cfg = load_ops_config(&out_dir)?;
+    let (redaction_mode, text_mode) = resolve_text_and_redaction(&args, ops_cfg.redaction_mode)?;
 
     let mut excluded_set: BTreeSet<String> = ops_cfg.excluded_agents.into_iter().collect();
     for raw_excl in &args.exclude_agents {
@@ -490,20 +745,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             save_mirror_and_release(&out_dir, m_idx, args.quiet)?;
         }
         if db_path.is_file() {
-            let mut store_meta = BTreeMap::new();
-            store_meta.insert(
-                "redaction_mode".to_string(),
-                redaction_mode.as_str().to_string(),
-            );
-            store_meta.insert(
-                "text_mode".to_string(),
-                text_mode.as_manifest_str().to_string(),
-            );
-            store_meta.insert(
-                "schema_version".to_string(),
-                if args.schema_v1 { "1" } else { "3" }.to_string(),
-            );
-            write_store_meta(&db_path, &store_meta)?;
+            write_extract_store_meta(&db_path, redaction_mode, text_mode, args.schema_v1)?;
         }
         let next_manifest = Manifest {
             version: 1,
@@ -525,14 +767,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    const BATCH_MAX_FILES: usize = 32;
-    const BATCH_MAX_STEPS: usize = 50_000;
-    // An incremental refresh parses everything before it opens the database, so DuckDB's
-    // write lock (which keeps MCP and web UI readers out) is held only for the load. Parsed
-    // batches wait in memory up to this many steps; past it they load as they come.
-    const DEFER_MAX_STEPS: usize = 250_000;
-
-    let (preserve_scoped_sessions, mut batch_stale): (bool, BTreeSet<String>) =
+    let (preserve_scoped_sessions, initial_stale): (bool, BTreeSet<String>) =
         if let Some(part) = scoped_rebuild_partition {
             (true, part.active_local_sessions.into_iter().collect())
         } else {
@@ -554,19 +789,9 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         backfill_unchanged_mirror(&out_dir, m_idx, &plan, &prior_files, args.quiet);
     }
 
-    let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
-    let mut batch_steps = 0usize;
-    let mut deferred: Vec<(Vec<Emit>, BTreeSet<String>)> = Vec::new();
-    let mut deferred_steps = 0usize;
-    let mut parsed_files: BTreeMap<String, FileEntry> = BTreeMap::new();
-    let mut staged_paths: Vec<PathBuf> = Vec::new();
-    let mut staged_keys: BTreeSet<String> = BTreeSet::new();
+    let mut batcher = ExtractBatcher::new(initial_stale);
+    let mut tally = ParseTally::default();
     let mut per_agent_stats: BTreeMap<String, AgentStageStats> = BTreeMap::new();
-    let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
-    let mut rot_builder = SecretRotationBuilder::default();
-    let mut bad_lines = 0usize;
-    let mut skipped_lines = 0usize;
-    let mut failed_files = Vec::new();
 
     for (agent, files) in &plan.agent_files {
         let agent_started = Instant::now();
@@ -604,14 +829,16 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     calls_c += emit.tool_calls.len();
                     touches_c += emit.file_touches.len();
                     files_c += 1;
-                    bad_lines += emit.bad_lines;
-                    skipped_lines += emit.skipped_lines;
+                    tally.bad_lines += emit.bad_lines;
+                    tally.skipped_lines += emit.skipped_lines;
                     for (k, v) in &emit.redactions {
-                        *total_redactions.entry(k.clone()).or_insert(0) += v;
+                        *tally.total_redactions.entry(k.clone()).or_insert(0) += v;
                     }
                     let sess_ids: Vec<String> =
                         emit.sessions.iter().map(|s| s.session_id.clone()).collect();
-                    rot_builder.record(&emit.secret_findings, agent, &sess_ids, Some(&key));
+                    tally
+                        .rot_builder
+                        .record(&emit.secret_findings, agent, &sess_ids, Some(&key));
                     if let Some(ref mut m_idx) = mirror_idx
                         && (emit.bad_lines == 0
                             || !emit.steps.is_empty()
@@ -626,7 +853,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                         );
                     }
                     if let Some((size, mtime_ns)) = fresh {
-                        parsed_files.insert(
+                        tally.parsed_files.insert(
                             key.clone(),
                             FileEntry {
                                 agent: agent.clone(),
@@ -639,36 +866,14 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                         );
                     }
                     if let Some(sids) = plan.stale_by_path.get(&key) {
-                        batch_stale.extend(sids.iter().cloned());
+                        batcher.stale.extend(sids.iter().cloned());
                     }
                     for s in &emit.sessions {
-                        batch_stale.insert(s.session_id.clone());
+                        batcher.stale.insert(s.session_id.clone());
                     }
-                    staged_keys.insert(key);
-                    staged_paths.push(path.clone());
-                    batch_steps += emit.steps.len();
-                    batch.push(emit);
-
-                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
-                        if let Some(loader) = full_loader.as_mut() {
-                            loader.append_batch(&batch)?;
-                            batch.clear();
-                            batch_stale.clear();
-                        } else {
-                            deferred_steps += batch_steps;
-                            deferred.push((
-                                std::mem::take(&mut batch),
-                                std::mem::take(&mut batch_stale),
-                            ));
-                            if deferred_steps >= DEFER_MAX_STEPS
-                                && let Some(loader) = inc_loader.as_mut()
-                            {
-                                load_deferred(loader, &mut deferred)?;
-                                deferred_steps = 0;
-                            }
-                        }
-                        batch_steps = 0;
-                    }
+                    tally.staged_keys.insert(key);
+                    tally.staged_paths.push(path.clone());
+                    batcher.push(emit, full_loader.as_mut(), inc_loader.as_mut())?;
                 }
                 Err(exc) => {
                     let msg = exc.to_string();
@@ -677,7 +882,9 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     {
                         eprintln!("warning: could not quarantine {}: {qerr}", path.display());
                     }
-                    failed_files.push(format!("{}: {msg}", path.display()));
+                    tally
+                        .failed_files
+                        .push(format!("{}: {msg}", path.display()));
                 }
             }
             if (idx + 1) % 100 == 0 || (idx + 1) == files.len() {
@@ -704,86 +911,21 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     if !mirror_fill.is_empty() {
-        let fill_tmp = tempfile::tempdir()?;
-        let mut filled = 0usize;
-        let mut fill_failed = 0usize;
-        for (idx, (key, snap)) in mirror_fill.iter().enumerate() {
-            let staged = stage_archive_path(fill_tmp.path(), idx, key);
-            let parsed = materialize_snapshot(&out_dir, snap, &staged).and_then(|()| {
-                parse_agent_file(&snap.agent, &staged, text_mode).map_err(anyhow::Error::from)
-            });
-            match parsed {
-                Ok(mut emit) => {
-                    enforce_emit_redaction(&mut emit, redaction_mode);
-                    let on_disk = Path::new(&snap.source_path).exists();
-                    for s in &mut emit.sessions {
-                        s.source_path = snap.source_path.clone();
-                        if !args.schema_v1 {
-                            s.source_pruned = !on_disk;
-                        }
-                    }
-                    apply_provenance(&mut emit, &prov_cfg, &local_source_id, "local");
-                    for (k, v) in &emit.redactions {
-                        *total_redactions.entry(k.clone()).or_insert(0) += v;
-                    }
-                    let sess_ids: Vec<String> =
-                        emit.sessions.iter().map(|s| s.session_id.clone()).collect();
-                    rot_builder.record(
-                        &emit.secret_findings,
-                        &snap.agent,
-                        &sess_ids,
-                        Some(key.as_str()),
-                    );
-                    let pruned_at = prior_files
-                        .get(key)
-                        .and_then(|e| e.pruned_at.clone())
-                        .unwrap_or_else(|| now.clone());
-                    parsed_files.insert(
-                        key.clone(),
-                        FileEntry {
-                            agent: snap.agent.clone(),
-                            size: snap.size,
-                            mtime_ns: snap.mtime_ns,
-                            sessions: sess_ids,
-                            pruned: if on_disk { None } else { Some(true) },
-                            pruned_at: if on_disk { None } else { Some(pruned_at) },
-                        },
-                    );
-                    for s in &emit.sessions {
-                        batch_stale.insert(s.session_id.clone());
-                    }
-                    staged_keys.insert(key.clone());
-                    staged_paths.push(PathBuf::from(&snap.source_path));
-                    batch_steps += emit.steps.len();
-                    batch.push(emit);
-                    filled += 1;
-                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
-                        if let Some(loader) = full_loader.as_mut() {
-                            loader.append_batch(&batch)?;
-                            batch.clear();
-                            batch_stale.clear();
-                        } else {
-                            deferred_steps += batch_steps;
-                            deferred.push((
-                                std::mem::take(&mut batch),
-                                std::mem::take(&mut batch_stale),
-                            ));
-                            if deferred_steps >= DEFER_MAX_STEPS
-                                && let Some(loader) = inc_loader.as_mut()
-                            {
-                                load_deferred(loader, &mut deferred)?;
-                                deferred_steps = 0;
-                            }
-                        }
-                        batch_steps = 0;
-                    }
-                }
-                Err(err) => {
-                    fill_failed += 1;
-                    failed_files.push(format!("{} (from the mirror): {err:#}", snap.source_path));
-                }
-            }
-        }
+        let (filled, fill_failed) = fill_from_mirror(
+            &mirror_fill,
+            &out_dir,
+            args.schema_v1,
+            text_mode,
+            redaction_mode,
+            &prov_cfg,
+            &local_source_id,
+            &prior_files,
+            &now,
+            &mut tally,
+            &mut batcher,
+            full_loader.as_mut(),
+            inc_loader.as_mut(),
+        )?;
         if !args.quiet {
             eprintln!("  read {filled} transcript(s) missing on disk from the mirror");
         }
@@ -798,30 +940,22 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         }
     }
 
-    if !batch.is_empty() || !batch_stale.is_empty() {
-        if let Some(loader) = full_loader.as_mut() {
-            loader.append_batch(&batch)?;
-            batch.clear();
-            batch_stale.clear();
-        } else {
-            deferred.push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
-        }
-    }
+    batcher.flush(full_loader.as_mut())?;
 
     if guard {
         if full_loader.is_some() {
-            let mut present = staged_paths.clone();
+            let mut present = tally.staged_paths.clone();
             present.extend(excluded_archived_paths);
             let at_risk = history_at_risk(&db_path, &present)?;
             if refuse_rebuild(&at_risk, &plan.reason, "readable") {
                 drop(full_loader);
                 return Ok(ExitCode::from(3));
             }
-        } else if !failed_files.is_empty() {
+        } else if !tally.failed_files.is_empty() {
             eprintln!(
                 "REFUSING rebuild ({}): {} active transcript(s) failed to parse. Database untouched; pass --allow-history-loss to proceed.",
                 plan.reason,
-                failed_files.len()
+                tally.failed_files.len()
             );
             drop(inc_loader);
             return Ok(ExitCode::from(3));
@@ -830,18 +964,18 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
     // A file whose re-parse gives its session a new id (a Claude Code subagent
     // scoped to its session folder, say) takes that session's annotations along.
-    let id_changes = session_id_changes(&prior_files, &parsed_files);
+    let id_changes = session_id_changes(&prior_files, &tally.parsed_files);
 
     if plan.full {
         keep_pre_rebuild(&db_path, args.quiet);
     }
     eprintln!("Loading into DuckDB...");
     if let Some(loader) = inc_loader.as_mut() {
-        load_deferred(loader, &mut deferred)?;
+        batcher.load_deferred(loader)?;
     }
     let (counts, next_files) = if let Some(loader) = full_loader {
         let counts = loader.finish()?;
-        (counts, parsed_files)
+        (counts, tally.parsed_files)
     } else if preserve_scoped_sessions {
         let mut loader = inc_loader.expect("incremental loader initialized");
         loader.set_rotate_generation(true);
@@ -852,7 +986,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 combined.insert(k.clone(), entry.clone());
             }
         }
-        for (k, entry) in parsed_files {
+        for (k, entry) in tally.parsed_files {
             combined.insert(k, entry);
         }
         (counts, combined)
@@ -860,7 +994,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         let loader = inc_loader.expect("incremental loader initialized");
         let mut restored_sessions: Vec<String> = Vec::new();
         for key in &plan.seen_paths {
-            if (!plan.todo_paths.contains(key) || staged_keys.contains(key))
+            if (!plan.todo_paths.contains(key) || tally.staged_keys.contains(key))
                 && let Some(entry) = prior_files.get(key)
                 && entry.pruned == Some(true)
             {
@@ -868,7 +1002,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             }
         }
         let counts = loader.finish(&newly_pruned_sessions, &restored_sessions)?;
-        let merged = merge_files(&prior_files, &parsed_files, &plan, &now);
+        let merged = merge_files(&prior_files, &tally.parsed_files, &plan, &now);
         (counts, merged)
     };
 
@@ -880,22 +1014,9 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         }
     }
 
-    let mut store_meta = BTreeMap::new();
-    store_meta.insert(
-        "redaction_mode".to_string(),
-        redaction_mode.as_str().to_string(),
-    );
-    store_meta.insert(
-        "text_mode".to_string(),
-        text_mode.as_manifest_str().to_string(),
-    );
-    store_meta.insert(
-        "schema_version".to_string(),
-        if args.schema_v1 { "1" } else { "3" }.to_string(),
-    );
-    write_store_meta(&db_path, &store_meta)?;
+    write_extract_store_meta(&db_path, redaction_mode, text_mode, args.schema_v1)?;
 
-    let rot_report = rot_builder.finish(now.clone(), redaction_mode);
+    let rot_report = tally.rot_builder.finish(now.clone(), redaction_mode);
     if args.rotation_report.is_some() || rot_report.total_findings > 0 {
         let rot_path = args
             .rotation_report
@@ -927,11 +1048,11 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         tables: counts.clone(),
         db: db_path.to_string_lossy().into_owned(),
         elapsed_seconds: elapsed,
-        bad_lines,
-        skipped_lines,
+        bad_lines: tally.bad_lines,
+        skipped_lines: tally.skipped_lines,
         path_extraction_gaps,
-        failed_files: failed_files.clone(),
-        redactions: total_redactions.clone(),
+        failed_files: tally.failed_files.clone(),
+        redactions: tally.total_redactions.clone(),
         per_agent: per_agent_stats,
     };
     std::fs::write(
@@ -939,32 +1060,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         serde_json::to_string_pretty(&report)?,
     )?;
 
-    println!("\nDatabase: {}", db_path.display());
-    for (agent, st) in &report.per_agent {
-        println!(
-            "  {agent:<14} {:>5} files  {:>5} sessions  {:>7} steps  {:>6} touches  {}s",
-            st.files, st.sessions, st.steps, st.file_touches, st.seconds
-        );
-    }
-    println!(
-        "  TOTAL        rows: sessions={}, steps={}, tool_calls={}, file_touches={}",
-        counts.sessions, counts.steps, counts.tool_calls, counts.file_touches
-    );
-    if !total_redactions.is_empty() {
-        println!("  redacted: {total_redactions:?}");
-    }
-    if bad_lines > 0 || skipped_lines > 0 {
-        println!("  skipped_lines={skipped_lines}  bad_lines={bad_lines}");
-    }
-    if path_extraction_gaps > 0 {
-        println!(
-            "  path_extraction_gaps={path_extraction_gaps} (text whose file paths were not mined)"
-        );
-    }
-    if !failed_files.is_empty() {
-        println!("  failed_files={}", failed_files.len());
-    }
-    println!("  elapsed: {elapsed}s");
+    print_extract_summary(&db_path, &report);
 
     if !args.quiet {
         print_report(&db_path)?;
@@ -1212,10 +1308,7 @@ pub(crate) fn run_extract_from_archive(
     );
     let tmp = tempfile::tempdir()?;
     let mut loader = FullStreamLoader::new(db_path, args.schema_v1)?;
-    const BATCH_MAX_FILES: usize = 32;
-    const BATCH_MAX_STEPS: usize = 50_000;
-    let mut batch: Vec<Emit> = Vec::with_capacity(BATCH_MAX_FILES);
-    let mut batch_steps = 0usize;
+    let mut batcher = ExtractBatcher::new(BTreeSet::new());
     let mut next_files: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut failed_files = Vec::new();
     let mut total_redactions: BTreeMap<String, usize> = BTreeMap::new();
@@ -1272,13 +1365,7 @@ pub(crate) fn run_extract_from_archive(
                             pruned_at: if on_disk { None } else { Some(now.clone()) },
                         },
                     );
-                    batch_steps += emit.steps.len();
-                    batch.push(emit);
-                    if batch.len() >= BATCH_MAX_FILES || batch_steps >= BATCH_MAX_STEPS {
-                        loader.append_batch(&batch)?;
-                        batch.clear();
-                        batch_steps = 0;
-                    }
+                    batcher.push(emit, Some(&mut loader), None)?;
                 }
                 Err(exc) => {
                     let msg = exc.to_string();
@@ -1293,10 +1380,7 @@ pub(crate) fn run_extract_from_archive(
         }
         let _ = std::fs::remove_dir_all(&agent_stage);
     }
-    if !batch.is_empty() {
-        loader.append_batch(&batch)?;
-        batch.clear();
-    }
+    batcher.flush(Some(&mut loader))?;
     if !failed_files.is_empty() && db_path.exists() && !args.allow_history_loss {
         eprintln!(
             "REFUSING archive rebuild: {} snapshot(s) failed to parse. Database untouched; pass --allow-history-loss to overwrite anyway.",

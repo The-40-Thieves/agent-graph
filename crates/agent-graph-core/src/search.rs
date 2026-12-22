@@ -874,10 +874,310 @@ struct PopulateCounts {
 /// that changed since it was built (and every memory document), in place. Returns `None`,
 /// having changed nothing, when an incremental refresh is not possible and the index needs a
 /// full rebuild.
+/// Tool call facts per step, gathered before the documents are written.
+struct StepTools {
+    step_tools: HashMap<String, StepToolMeta>,
+    failed_step_ids: HashSet<String>,
+    failed_native_calls: HashSet<(String, String)>,
+}
+
+/// Read every tool call (only the changed sessions' when `filter` scopes the
+/// query) into per-step tools, skills and argument previews, and note which
+/// steps and native calls failed.
+fn collect_step_tools(dcon: &DuckConnection, filter: &str) -> anyhow::Result<StepTools> {
+    let mut step_tools: HashMap<String, StepToolMeta> = HashMap::new();
+    let mut failed_step_ids: HashSet<String> = HashSet::new();
+    let mut failed_native_calls: HashSet<(String, String)> = HashSet::new();
+    let mut tc_stmt = dcon.prepare(&format!(
+        "SELECT step_id, session_id, coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
+         FROM tool_calls{filter}"
+    ))?;
+    let mut tc_rows = tc_stmt.query([])?;
+    while let Some(r) = tc_rows.next()? {
+        let step_id: String = r.get(0)?;
+        let sid: String = r.get(1)?;
+        let native_call_id: String = r.get(2)?;
+        let raw_tool: String = r.get(3)?;
+        let tool_class: String = r.get(4)?;
+        let ok: bool = r.get(5)?;
+        let arg_preview: String = r.get(6)?;
+        if !ok {
+            failed_step_ids.insert(step_id.clone());
+            if !native_call_id.trim().is_empty() {
+                failed_native_calls.insert((sid, native_call_id));
+            }
+        }
+        let meta = step_tools.entry(step_id).or_default();
+        if !raw_tool.trim().is_empty() {
+            meta.tools.insert(raw_tool.clone());
+        }
+        if !tool_class.trim().is_empty() && tool_class != "other" {
+            meta.tools.insert(tool_class.clone());
+        }
+        if !ok {
+            meta.has_failed = true;
+        }
+        extract_skills_from_call(&raw_tool, &tool_class, &arg_preview, &mut meta.skills);
+        let trimmed_arg = arg_preview.trim();
+        if !trimmed_arg.is_empty() && meta.previews.len() < 8 {
+            meta.previews.push(trimmed_arg.to_string());
+        }
+    }
+    Ok(StepTools {
+        step_tools,
+        failed_step_ids,
+        failed_native_calls,
+    })
+}
+
+/// Copy the sessions (scoped by `filter`) into `sessions_idx`. Returns how many.
+fn index_sessions(
+    dcon: &DuckConnection,
+    con: &SqlConnection,
+    src_expr: &str,
+    pruned_expr: &str,
+    filter: &str,
+) -> anyhow::Result<usize> {
+    let sess_sql = format!(
+        "SELECT s.session_id, coalesce(s.agent, ''), {src_expr}, s.title, s.project, s.project_key, \
+                s.started_at::VARCHAR, s.ended_at::VARCHAR, {pruned_expr} \
+         FROM sessions s{filter}"
+    );
+    let mut s_stmt = dcon.prepare(&sess_sql)?;
+    let mut s_rows = s_stmt.query([])?;
+    let mut ins = con.prepare(
+        "INSERT INTO sessions_idx (session_id, agent, source_id, title, project, project_key, started_at, ended_at, day, source_pruned) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    let mut n = 0usize;
+    while let Some(r) = s_rows.next()? {
+        let sid: String = r.get(0)?;
+        let agent: String = r.get(1)?;
+        let source_id: String = r.get(2)?;
+        let title: Option<String> = r.get(3)?;
+        let project: Option<String> = r.get(4)?;
+        let project_key: Option<String> = r.get(5)?;
+        let started_at: Option<String> = r.get(6)?;
+        let ended_at: Option<String> = r.get(7)?;
+        let pruned: bool = r.get(8)?;
+        let day = extract_day(started_at.as_deref().or(ended_at.as_deref()));
+        ins.execute(params![
+            sid,
+            agent,
+            source_id,
+            title,
+            project,
+            project_key,
+            started_at,
+            ended_at,
+            day,
+            i64::from(pruned),
+        ])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Copy each session's file touches (scoped by `filter`) into `session_files_idx`,
+/// one row per session and path key, observed when any touch was. Returns how many.
+fn index_session_files(
+    dcon: &DuckConnection,
+    con: &SqlConnection,
+    filter: &str,
+) -> anyhow::Result<usize> {
+    let mut ft_stmt = dcon.prepare(&format!(
+        "SELECT session_id, path_key, max(path), \
+                max(CASE WHEN coalesce(collection_method, '') != 'prose' AND coalesce(fidelity, '') != 'inferred' THEN 1 ELSE 0 END) \
+         FROM file_touches \
+         WHERE path_key IS NOT NULL AND path IS NOT NULL{filter} \
+         GROUP BY session_id, path_key"
+    ))?;
+    let mut ft_rows = ft_stmt.query([])?;
+    let mut ins = con.prepare(
+        "INSERT INTO session_files_idx (session_id, path_key, path, observed) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut n = 0usize;
+    while let Some(r) = ft_rows.next()? {
+        let sid: String = r.get(0)?;
+        let pkey: String = r.get(1)?;
+        let path: String = r.get(2)?;
+        let obs: i64 = r.get(3)?;
+        ins.execute(params![sid, pkey, path, obs])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The vectors of the documents being indexed: reused from the prior index when
+/// it holds one for the same model and text, else queued for the embedder.
+struct DocEmbeddings<'e> {
+    active: Option<&'e dyn Embedder>,
+    /// With no embedder, the prior index's model, whose vectors are kept.
+    preserve_model: Option<String>,
+    cached: CachedEmbeddings,
+    final_dim: usize,
+    pending: Vec<(i64, String, String)>,
+    embedded: usize,
+    reused: usize,
+    computed: usize,
+}
+
+impl DocEmbeddings<'_> {
+    /// Store a cached vector for this document, or queue its text to embed.
+    fn reuse_or_queue(
+        &mut self,
+        ins_emb: &mut rusqlite::Statement<'_>,
+        doc_id: i64,
+        content_hash: String,
+        embed_input: String,
+    ) -> anyhow::Result<()> {
+        let model = match (self.active, &self.preserve_model) {
+            (Some(emb), _) => emb.model_id().to_string(),
+            (None, Some(pmodel)) => pmodel.clone(),
+            (None, None) => return Ok(()),
+        };
+        if let Some((cdim, cvec)) = self.cached.get(&(model.clone(), content_hash.clone()))
+            && *cdim > 0
+            && cvec.len() == cdim * 4
+        {
+            if self.final_dim == 0 {
+                self.final_dim = *cdim;
+            }
+            ins_emb.execute(params![
+                doc_id,
+                model,
+                i64::try_from(*cdim).unwrap_or(0),
+                content_hash,
+                cvec
+            ])?;
+            self.embedded += 1;
+            self.reused += 1;
+        } else if self.active.is_some() && !embed_input.trim().is_empty() {
+            self.pending.push((doc_id, content_hash, embed_input));
+        }
+        Ok(())
+    }
+
+    /// Embed the queued documents in chunks of 32. After three failed chunks in a
+    /// row it stops, leaving the rest without vectors (hybrid search falls back to
+    /// BM25). Returns how many chunks failed.
+    fn compute_pending(&mut self, con: &SqlConnection) -> anyhow::Result<usize> {
+        let mut batches_failed = 0usize;
+        let mut consecutive_failures = 0usize;
+        let Some(emb) = self.active else {
+            return Ok(0);
+        };
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        let mut ins_emb = con.prepare(
+            "INSERT OR REPLACE INTO doc_embeddings (doc_id, model, dim, content_hash, vec) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for chunk in self.pending.chunks(32) {
+            let texts: Vec<&str> = chunk.iter().map(|(_, _, t)| t.as_str()).collect();
+            match emb.embed_batch(&texts) {
+                Ok(vecs) if vecs.len() == chunk.len() => {
+                    consecutive_failures = 0;
+                    for ((doc_id, chash, _), raw_v) in chunk.iter().zip(vecs) {
+                        if raw_v.is_empty() || raw_v.iter().any(|x| !x.is_finite()) {
+                            continue;
+                        }
+                        let norm_v = l2_normalize(&raw_v);
+                        if norm_v.is_empty() || norm_v.iter().any(|x| !x.is_finite()) {
+                            continue;
+                        }
+                        if self.final_dim == 0 {
+                            self.final_dim = norm_v.len();
+                        } else if norm_v.len() != self.final_dim {
+                            continue;
+                        }
+                        let blob = encode_f32_le(&norm_v);
+                        ins_emb.execute(params![
+                            doc_id,
+                            emb.model_id(),
+                            i64::try_from(norm_v.len()).unwrap_or(0),
+                            chash,
+                            blob,
+                        ])?;
+                        self.embedded += 1;
+                        self.computed += 1;
+                    }
+                }
+                _ => {
+                    batches_failed += 1;
+                    consecutive_failures += 1;
+                    if consecutive_failures >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(batches_failed)
+    }
+}
+
+/// Record each indexed session's signature: on an incremental refresh only the
+/// changed sessions', else all of them.
+fn write_session_sigs(
+    con: &SqlConnection,
+    scope: Option<&IncrementalScope>,
+    db_sigs: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let mut ins_sig =
+        con.prepare("INSERT OR REPLACE INTO session_sigs (session_id, sig) VALUES (?1, ?2)")?;
+    match scope {
+        Some(sc) => {
+            for sid in &sc.changed {
+                if let Some(sig) = db_sigs.get(sid) {
+                    ins_sig.execute(params![sid, sig])?;
+                }
+            }
+        }
+        None => {
+            for (sid, sig) in db_sigs {
+                ins_sig.execute(params![sid, sig])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the index metadata: `meta`, then the memory inventory's fingerprint and
+/// scan config, then the build time.
+fn stamp_index_meta(
+    con: &SqlConnection,
+    db_path: &Path,
+    custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
+    meta: &[(&str, String)],
+) -> anyhow::Result<()> {
+    let mut ins_meta =
+        con.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")?;
+    let now_str = Utc::now().to_rfc3339();
+    let mem_fp =
+        crate::inventory::memory_inventory_fingerprint(db_path, custom_mem_cfg).unwrap_or_default();
+    let mem_cfg_custom = if custom_mem_cfg.is_some() {
+        "true"
+    } else {
+        "false"
+    };
+    for (k, v) in meta {
+        ins_meta.execute(params![k, v])?;
+    }
+    for (k, v) in [
+        ("memory_fingerprint", mem_fp),
+        ("memory_scan_config_custom", mem_cfg_custom.to_string()),
+        ("memory_scan_config", memory_config_json(custom_mem_cfg)),
+        ("built_at", now_str),
+    ] {
+        ins_meta.execute(params![k, v])?;
+    }
+    Ok(())
+}
+
 fn populate_index_connection(
     db_path: &Path,
     sql_con: &mut SqlConnection,
-    mut cached_embs: CachedEmbeddings,
+    cached_embs: CachedEmbeddings,
     prior_embed: Option<&(String, usize)>,
     embedder: Option<&dyn Embedder>,
     custom_mem_cfg: Option<&crate::inventory::MemoryScanConfig>,
@@ -927,49 +1227,12 @@ fn populate_index_connection(
     };
 
     // 1. Collect per-step tool call metadata first so docs table is complete in one pass.
-    let mut step_tools: HashMap<String, StepToolMeta> = HashMap::new();
-    let mut failed_step_ids: HashSet<String> = HashSet::new();
-    let mut failed_native_calls: HashSet<(String, String)> = HashSet::new();
-    {
-        let mut tc_stmt = dcon.prepare(&format!(
-            "SELECT step_id, session_id, coalesce(native_call_id, ''), coalesce(raw_tool, ''), coalesce(tool_class, ''), coalesce(ok, TRUE), coalesce(arg_preview, '') \
-             FROM tool_calls{}",
-            scoped("WHERE", "session_id")
-        ))?;
-        let mut tc_rows = tc_stmt.query([])?;
-        while let Some(r) = tc_rows.next()? {
-            let step_id: String = r.get(0)?;
-            let sid: String = r.get(1)?;
-            let native_call_id: String = r.get(2)?;
-            let raw_tool: String = r.get(3)?;
-            let tool_class: String = r.get(4)?;
-            let ok: bool = r.get(5)?;
-            let arg_preview: String = r.get(6)?;
-            if !ok {
-                failed_step_ids.insert(step_id.clone());
-                if !native_call_id.trim().is_empty() {
-                    failed_native_calls.insert((sid, native_call_id));
-                }
-            }
-            let meta = step_tools.entry(step_id).or_default();
-            if !raw_tool.trim().is_empty() {
-                meta.tools.insert(raw_tool.clone());
-            }
-            if !tool_class.trim().is_empty() && tool_class != "other" {
-                meta.tools.insert(tool_class.clone());
-            }
-            if !ok {
-                meta.has_failed = true;
-            }
-            extract_skills_from_call(&raw_tool, &tool_class, &arg_preview, &mut meta.skills);
-            let trimmed_arg = arg_preview.trim();
-            if !trimmed_arg.is_empty() && meta.previews.len() < 8 {
-                meta.previews.push(trimmed_arg.to_string());
-            }
-        }
-    }
+    let StepTools {
+        mut step_tools,
+        failed_step_ids,
+        failed_native_calls,
+    } = collect_step_tools(&dcon, &scoped("WHERE", "session_id"))?;
 
-    let mut pending_embed: Vec<(i64, String, String)> = Vec::new();
     let active_embedder = embedder.filter(|e| e.is_available());
     let preserve_model = if active_embedder.is_none() {
         prior_embed.map(|(m, _)| m.clone())
@@ -984,21 +1247,27 @@ fn populate_index_connection(
         .map(Embedder::dimension)
         .or_else(|| prior_embed.map(|(_, d)| *d))
         .unwrap_or(0);
+    let mut embeds = DocEmbeddings {
+        active: active_embedder,
+        preserve_model,
+        cached: cached_embs,
+        final_dim: embed_dim,
+        pending: Vec::new(),
+        embedded: 0,
+        reused: 0,
+        computed: 0,
+    };
 
     let tx = sql_con.transaction()?;
     if let Some(sc) = &scope {
-        delete_incremental_scope(&tx, sc, &mut cached_embs)?;
+        delete_incremental_scope(&tx, sc, &mut embeds.cached)?;
     }
     let first_doc_id: i64 =
         tx.query_row("SELECT coalesce(max(doc_id), 0) + 1 FROM docs", [], |r| {
             r.get(0)
         })?;
     let mut next_doc_id = first_doc_id;
-    let (mut n_docs, mut n_sessions, mut n_files, mut n_embedded) =
-        (0usize, 0usize, 0usize, 0usize);
-    let mut n_reused = 0usize;
-    let mut n_computed = 0usize;
-    let mut final_dim = embed_dim;
+    let mut n_docs = 0usize;
     let embedder_model_changed = matches!(
         (prior_embed, active_embedder),
         (Some((prev_m, _)), Some(emb))
@@ -1006,69 +1275,16 @@ fn populate_index_connection(
     );
 
     // 2. Sessions table
-    {
-        let sess_sql = format!(
-            "SELECT s.session_id, coalesce(s.agent, ''), {src_expr}, s.title, s.project, s.project_key, \
-                    s.started_at::VARCHAR, s.ended_at::VARCHAR, {pruned_expr} \
-             FROM sessions s{}",
-            scoped("WHERE", "s.session_id")
-        );
-        let mut s_stmt = dcon.prepare(&sess_sql)?;
-        let mut s_rows = s_stmt.query([])?;
-        let mut ins = tx.prepare(
-            "INSERT INTO sessions_idx (session_id, agent, source_id, title, project, project_key, started_at, ended_at, day, source_pruned) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        while let Some(r) = s_rows.next()? {
-            let sid: String = r.get(0)?;
-            let agent: String = r.get(1)?;
-            let source_id: String = r.get(2)?;
-            let title: Option<String> = r.get(3)?;
-            let project: Option<String> = r.get(4)?;
-            let project_key: Option<String> = r.get(5)?;
-            let started_at: Option<String> = r.get(6)?;
-            let ended_at: Option<String> = r.get(7)?;
-            let pruned: bool = r.get(8)?;
-            let day = extract_day(started_at.as_deref().or(ended_at.as_deref()));
-            ins.execute(params![
-                sid,
-                agent,
-                source_id,
-                title,
-                project,
-                project_key,
-                started_at,
-                ended_at,
-                day,
-                i64::from(pruned),
-            ])?;
-            n_sessions += 1;
-        }
-    }
+    let mut n_sessions = index_sessions(
+        &dcon,
+        &tx,
+        src_expr,
+        pruned_expr,
+        &scoped("WHERE", "s.session_id"),
+    )?;
 
     // 3. Session file touches (deduped per session + path_key, keeping observed=1 if any touch was observed)
-    {
-        let mut ft_stmt = dcon.prepare(&format!(
-            "SELECT session_id, path_key, max(path), \
-                    max(CASE WHEN coalesce(collection_method, '') != 'prose' AND coalesce(fidelity, '') != 'inferred' THEN 1 ELSE 0 END) \
-             FROM file_touches \
-             WHERE path_key IS NOT NULL AND path IS NOT NULL{} \
-             GROUP BY session_id, path_key",
-            scoped("AND", "session_id")
-        ))?;
-        let mut ft_rows = ft_stmt.query([])?;
-        let mut ins = tx.prepare(
-            "INSERT INTO session_files_idx (session_id, path_key, path, observed) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        while let Some(r) = ft_rows.next()? {
-            let sid: String = r.get(0)?;
-            let pkey: String = r.get(1)?;
-            let path: String = r.get(2)?;
-            let obs: i64 = r.get(3)?;
-            ins.execute(params![sid, pkey, path, obs])?;
-            n_files += 1;
-        }
-    }
+    let mut n_files = index_session_files(&dcon, &tx, &scoped("AND", "session_id"))?;
 
     // 4. Steps documents + tool/skill metadata
     {
@@ -1177,45 +1393,7 @@ fn populate_index_connection(
                 content_hash,
             ])?;
 
-            if let Some(emb) = active_embedder {
-                if let Some((cdim, cvec)) =
-                    cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
-                    && *cdim > 0
-                    && cvec.len() == cdim * 4
-                {
-                    if final_dim == 0 {
-                        final_dim = *cdim;
-                    }
-                    ins_emb.execute(params![
-                        doc_id,
-                        emb.model_id(),
-                        i64::try_from(*cdim).unwrap_or(0),
-                        content_hash,
-                        cvec
-                    ])?;
-                    n_embedded += 1;
-                    n_reused += 1;
-                } else if !embed_input.trim().is_empty() {
-                    pending_embed.push((doc_id, content_hash, embed_input));
-                }
-            } else if let Some(ref pmodel) = preserve_model
-                && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
-                && *cdim > 0
-                && cvec.len() == cdim * 4
-            {
-                if final_dim == 0 {
-                    final_dim = *cdim;
-                }
-                ins_emb.execute(params![
-                    doc_id,
-                    pmodel,
-                    i64::try_from(*cdim).unwrap_or(0),
-                    content_hash,
-                    cvec
-                ])?;
-                n_embedded += 1;
-                n_reused += 1;
-            }
+            embeds.reuse_or_queue(&mut ins_emb, doc_id, content_hash, embed_input)?;
         }
 
         // 4b. Index live instruction files & agent memories alongside transcripts
@@ -1254,98 +1432,12 @@ fn populate_index_connection(
                 content_hash,
             ])?;
 
-            if let Some(emb) = active_embedder {
-                if let Some((cdim, cvec)) =
-                    cached_embs.get(&(emb.model_id().to_string(), content_hash.clone()))
-                    && *cdim > 0
-                    && cvec.len() == cdim * 4
-                {
-                    if final_dim == 0 {
-                        final_dim = *cdim;
-                    }
-                    ins_emb.execute(params![
-                        doc_id,
-                        emb.model_id(),
-                        i64::try_from(*cdim).unwrap_or(0),
-                        content_hash,
-                        cvec
-                    ])?;
-                    n_embedded += 1;
-                    n_reused += 1;
-                } else if !embed_input.trim().is_empty() {
-                    pending_embed.push((doc_id, content_hash, embed_input));
-                }
-            } else if let Some(ref pmodel) = preserve_model
-                && let Some((cdim, cvec)) = cached_embs.get(&(pmodel.clone(), content_hash.clone()))
-                && *cdim > 0
-                && cvec.len() == cdim * 4
-            {
-                if final_dim == 0 {
-                    final_dim = *cdim;
-                }
-                ins_emb.execute(params![
-                    doc_id,
-                    pmodel,
-                    i64::try_from(*cdim).unwrap_or(0),
-                    content_hash,
-                    cvec
-                ])?;
-                n_embedded += 1;
-                n_reused += 1;
-            }
+            embeds.reuse_or_queue(&mut ins_emb, doc_id, content_hash, embed_input)?;
         }
     }
 
     // 5. Compute any missing embeddings (chunked with bounded consecutive failure tolerance)
-    let mut embed_batches_failed = 0usize;
-    let mut consecutive_failures = 0usize;
-    if let Some(emb) = active_embedder
-        && !pending_embed.is_empty()
-    {
-        let mut ins_emb = tx.prepare(
-            "INSERT OR REPLACE INTO doc_embeddings (doc_id, model, dim, content_hash, vec) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for chunk in pending_embed.chunks(32) {
-            let texts: Vec<&str> = chunk.iter().map(|(_, _, t)| t.as_str()).collect();
-            match emb.embed_batch(&texts) {
-                Ok(vecs) if vecs.len() == chunk.len() => {
-                    consecutive_failures = 0;
-                    for ((doc_id, chash, _), raw_v) in chunk.iter().zip(vecs) {
-                        if raw_v.is_empty() || raw_v.iter().any(|x| !x.is_finite()) {
-                            continue;
-                        }
-                        let norm_v = l2_normalize(&raw_v);
-                        if norm_v.is_empty() || norm_v.iter().any(|x| !x.is_finite()) {
-                            continue;
-                        }
-                        if final_dim == 0 {
-                            final_dim = norm_v.len();
-                        } else if norm_v.len() != final_dim {
-                            continue;
-                        }
-                        let blob = encode_f32_le(&norm_v);
-                        ins_emb.execute(params![
-                            doc_id,
-                            emb.model_id(),
-                            i64::try_from(norm_v.len()).unwrap_or(0),
-                            chash,
-                            blob,
-                        ])?;
-                        n_embedded += 1;
-                        n_computed += 1;
-                    }
-                }
-                _ => {
-                    embed_batches_failed += 1;
-                    consecutive_failures += 1;
-                    if consecutive_failures >= 3 {
-                        // Fail open cleanly: leave remaining docs without vectors; hybrid falls back to BM25.
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let embed_batches_failed = embeds.compute_pending(&tx)?;
 
     // 6. Populate the FTS5 index: whole on a rebuild, only the new documents in place.
     if scope.is_some() {
@@ -1361,54 +1453,23 @@ fn populate_index_connection(
     }
 
     // 6b. Session signatures, against which the next refresh finds what changed.
-    {
-        let mut ins_sig =
-            tx.prepare("INSERT OR REPLACE INTO session_sigs (session_id, sig) VALUES (?1, ?2)")?;
-        match &scope {
-            Some(sc) => {
-                for sid in &sc.changed {
-                    if let Some(sig) = db_sigs.get(sid) {
-                        ins_sig.execute(params![sid, sig])?;
-                    }
-                }
-            }
-            None => {
-                for (sid, sig) in &db_sigs {
-                    ins_sig.execute(params![sid, sig])?;
-                }
-            }
-        }
-    }
+    write_session_sigs(&tx, scope.as_ref(), &db_sigs)?;
 
     // 7. Stamp index metadata
-    {
-        let mut ins_meta =
-            tx.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")?;
-        let now_str = Utc::now().to_rfc3339();
-        let mem_fp = crate::inventory::memory_inventory_fingerprint(db_path, custom_mem_cfg)
-            .unwrap_or_default();
-        let mem_cfg_custom = if custom_mem_cfg.is_some() {
-            "true"
-        } else {
-            "false"
-        };
-        let mem_cfg_json = memory_config_json(custom_mem_cfg);
-        for (k, v) in [
+    stamp_index_meta(
+        &tx,
+        db_path,
+        custom_mem_cfg,
+        &[
             ("schema_version", SEARCH_INDEX_VERSION.to_string()),
             ("db_size", db_size.to_string()),
             ("db_mtime_ns", db_mtime_ns.to_string()),
             ("counts_sig", csig),
             ("db_generation", db_gen.clone()),
             ("embedder_model", embed_model.clone()),
-            ("embedder_dim", final_dim.to_string()),
-            ("memory_fingerprint", mem_fp),
-            ("memory_scan_config_custom", mem_cfg_custom.to_string()),
-            ("memory_scan_config", mem_cfg_json),
-            ("built_at", now_str),
-        ] {
-            ins_meta.execute(params![k, v])?;
-        }
-    }
+            ("embedder_dim", embeds.final_dim.to_string()),
+        ],
+    )?;
 
     let sessions_updated = scope
         .as_ref()
@@ -1422,18 +1483,18 @@ fn populate_index_connection(
         n_docs = count("SELECT count(*) FROM docs")?;
         n_sessions = count("SELECT count(*) FROM sessions_idx")?;
         n_files = count("SELECT count(*) FROM session_files_idx")?;
-        n_embedded = count("SELECT count(*) FROM doc_embeddings")?;
+        embeds.embedded = count("SELECT count(*) FROM doc_embeddings")?;
     }
     tx.commit()?;
     Ok(Some(PopulateCounts {
         docs: n_docs,
         sessions: n_sessions,
         file_links: n_files,
-        embedded_docs: n_embedded,
+        embedded_docs: embeds.embedded,
         embedder_model: embed_model,
-        embedder_dim: final_dim,
-        embeddings_reused: n_reused,
-        embeddings_computed: n_computed,
+        embedder_dim: embeds.final_dim,
+        embeddings_reused: embeds.reused,
+        embeddings_computed: embeds.computed,
         embedder_model_changed,
         embed_batches_failed,
         incremental: scope.is_some(),
@@ -2862,13 +2923,9 @@ fn apply_ranking_and_finalize(
     (paged, total_matches, has_more, aggs)
 }
 
-/// Execute ranked search (`bm25`/`lexical`, `semantic`, `hybrid`, or `exact`) over `db_path`.
-pub fn search_index(
-    db_path: &Path,
-    query: &SearchQuery,
-    embedder: Option<&dyn Embedder>,
-) -> anyhow::Result<SearchResponse> {
-    let trimmed = query.query.trim();
+/// The search mode and ranking `query` asks for, with their defaults. Refuses
+/// an unknown mode, content scope or ranking.
+fn search_mode_and_rank(query: &SearchQuery) -> anyhow::Result<(String, String)> {
     let mode_req = if query.mode.trim().is_empty() {
         "hybrid".to_string()
     } else {
@@ -2914,6 +2971,176 @@ pub fn search_index(
     if !matches!(rank_by.as_str(), "relevance" | "recency" | "balanced") {
         bail!("unsupported rank_by '{}'", rank_by);
     }
+    Ok((mode_req, rank_by))
+}
+
+/// Exact-mode hits: documents holding `needle` verbatim, in match order, those
+/// matched in a failed tool's output first. Returns them with the highlight terms.
+fn exact_hits(
+    con: &SqlConnection,
+    needle: &str,
+    query: &SearchQuery,
+    needed: usize,
+) -> anyhow::Result<(Vec<SearchHit>, Vec<String>)> {
+    let exact_cap = needed.max(MAX_EXACT_CANDIDATES);
+    let exact = run_exact_candidates(con, needle, query, exact_cap)?;
+    let docs = exact.rows;
+    let matched_map = exact.matched_in;
+    let terms = vec![needle.to_string()];
+    let raw_hits: Vec<SearchHit> = docs
+        .into_iter()
+        .enumerate()
+        .map(|(i, doc)| {
+            let matched_in = matched_map
+                .get(&doc.doc_id)
+                .cloned()
+                .unwrap_or_else(|| vec!["text".to_string()]);
+            let boost = if matched_in.iter().any(|m| m == "failed_tool_output") {
+                2.0
+            } else {
+                1.0
+            };
+            let score = boost + 1.0 / ((i + 1) as f64);
+            build_hit(doc, score, None, None, matched_in, &terms)
+        })
+        .collect();
+    Ok((raw_hits, terms))
+}
+
+/// BM25 candidates for the parsed query. When nothing matches, retries with
+/// fuzzy rewrites of the query's terms; the rewrites are returned when that
+/// retry is what found the documents.
+fn lexical_candidates(
+    con: &SqlConnection,
+    parsed: &ParsedQuery,
+    query: &SearchQuery,
+    candidate_cap: usize,
+) -> anyhow::Result<(Vec<RawDocRow>, Option<Vec<FuzzyRewrite>>)> {
+    let mut fuzzy_fallback = false;
+    let mut fuzzy_rewrites = Vec::new();
+    let mut lexical_docs: Vec<RawDocRow> = Vec::new();
+    if let Some(fts_expr) = compile_fts5_match(parsed, None) {
+        lexical_docs = run_bm25_candidates(con, &fts_expr, query, candidate_cap)?;
+        if lexical_docs.is_empty() && !parsed.fuzzy_candidates.is_empty() {
+            let (fmap, rewrites) = find_fuzzy_rewrites(con, &parsed.fuzzy_candidates);
+            if !fmap.is_empty()
+                && let Some(fuzzy_expr) = compile_fts5_match(parsed, Some(&fmap))
+            {
+                let f_docs = run_bm25_candidates(con, &fuzzy_expr, query, candidate_cap)?;
+                if !f_docs.is_empty() {
+                    fuzzy_fallback = true;
+                    fuzzy_rewrites = rewrites;
+                    lexical_docs = f_docs;
+                }
+            }
+        }
+    }
+    Ok((lexical_docs, fuzzy_fallback.then_some(fuzzy_rewrites)))
+}
+
+/// A candidate document with its cosine similarity to the query.
+type ScoredDoc = (RawDocRow, f64);
+
+/// Semantic candidates for `trimmed`, nearest first. When the embedder is missing,
+/// fails, or has no stored vectors, returns none and the reason, and the search
+/// falls back to BM25.
+fn semantic_candidates(
+    con: &SqlConnection,
+    embedder: Option<&dyn Embedder>,
+    trimmed: &str,
+    query: &SearchQuery,
+    cap: usize,
+) -> anyhow::Result<(Vec<ScoredDoc>, Option<String>)> {
+    let mut semantic_fallback = false;
+    let mut semantic_reason: Option<String> = None;
+    let mut semantic_docs: Vec<(RawDocRow, f64)> = Vec::new();
+    match embedder {
+        Some(emb) if emb.is_available() => {
+            if !has_vectors_for_model(con, emb.model_id()) {
+                semantic_fallback = true;
+                semantic_reason = Some(format!(
+                    "no embeddings stored for model '{}'; failed open to BM25",
+                    emb.model_id()
+                ));
+            } else {
+                match emb.embed_batch(&[trimmed]) {
+                    Ok(mut vecs) if !vecs.is_empty() => {
+                        let qvec = vecs.remove(0);
+                        semantic_docs =
+                            run_semantic_candidates(con, &qvec, emb.model_id(), query, cap)?;
+                    }
+                    Ok(_) => {
+                        semantic_fallback = true;
+                        semantic_reason = Some(
+                            "embedder returned empty vector batch; failed open to BM25".to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        semantic_fallback = true;
+                        semantic_reason =
+                            Some(format!("embedder error ({e}); failed open to BM25"));
+                    }
+                }
+            }
+        }
+        _ => {
+            semantic_fallback = true;
+            semantic_reason = Some("embedder unavailable; failed open to BM25".to_string());
+        }
+    }
+    debug_assert_eq!(semantic_fallback, semantic_reason.is_some());
+    Ok((semantic_docs, semantic_reason))
+}
+
+/// Hybrid hits: Reciprocal Rank Fusion of the BM25 and semantic rankings.
+fn fuse_hybrid(
+    lexical_docs: Vec<RawDocRow>,
+    semantic_docs: Vec<(RawDocRow, f64)>,
+    terms: &[String],
+) -> Vec<SearchHit> {
+    let mut by_id: HashMap<i64, RawDocRow> = HashMap::new();
+    let mut bm25_rank: HashMap<i64, (usize, f64)> = HashMap::new();
+    for (idx, doc) in lexical_docs.into_iter().enumerate() {
+        let id = doc.doc_id;
+        bm25_rank.insert(id, (idx + 1, doc.bm25_raw));
+        by_id.entry(id).or_insert(doc);
+    }
+    let mut sem_rank: HashMap<i64, (usize, f64)> = HashMap::new();
+    for (idx, (doc, sim)) in semantic_docs.into_iter().enumerate() {
+        let id = doc.doc_id;
+        sem_rank.insert(id, (idx + 1, sim));
+        by_id.entry(id).or_insert(doc);
+    }
+    let mut fused = Vec::with_capacity(by_id.len());
+    for (id, doc) in by_id {
+        let (b_r, b_s) = bm25_rank
+            .get(&id)
+            .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
+        let (s_r, s_s) = sem_rank
+            .get(&id)
+            .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
+        let total_rrf = b_r + s_r;
+        let mut matched_in = if b_s.is_some() {
+            infer_doc_matched_in(&doc, terms)
+        } else {
+            Vec::new()
+        };
+        if s_s.is_some() {
+            matched_in.push("semantic".to_string());
+        }
+        fused.push(build_hit(doc, total_rrf, b_s, s_s, matched_in, terms));
+    }
+    fused
+}
+
+/// Execute ranked search (`bm25`/`lexical`, `semantic`, `hybrid`, or `exact`) over `db_path`.
+pub fn search_index(
+    db_path: &Path,
+    query: &SearchQuery,
+    embedder: Option<&dyn Embedder>,
+) -> anyhow::Result<SearchResponse> {
+    let trimmed = query.query.trim();
+    let (mode_req, rank_by) = search_mode_and_rank(query)?;
 
     if trimmed.is_empty() {
         return Ok(SearchResponse {
@@ -2942,28 +3169,7 @@ pub fn search_index(
     let candidate_cap = needed.max(MAX_LEXICAL_CANDIDATES);
 
     if mode_req == "exact" {
-        let exact_cap = needed.max(MAX_EXACT_CANDIDATES);
-        let exact = run_exact_candidates(&con, trimmed, query, exact_cap)?;
-        let docs = exact.rows;
-        let matched_map = exact.matched_in;
-        let terms = vec![trimmed.to_string()];
-        let raw_hits: Vec<SearchHit> = docs
-            .into_iter()
-            .enumerate()
-            .map(|(i, doc)| {
-                let matched_in = matched_map
-                    .get(&doc.doc_id)
-                    .cloned()
-                    .unwrap_or_else(|| vec!["text".to_string()]);
-                let boost = if matched_in.iter().any(|m| m == "failed_tool_output") {
-                    2.0
-                } else {
-                    1.0
-                };
-                let score = boost + 1.0 / ((i + 1) as f64);
-                build_hit(doc, score, None, None, matched_in, &terms)
-            })
-            .collect();
+        let (raw_hits, terms) = exact_hits(&con, trimmed, query, needed)?;
         let (hits, total_matches, has_more, aggs) =
             apply_ranking_and_finalize(raw_hits, &rank_by, now_secs, query);
         return Ok(SearchResponse {
@@ -2985,72 +3191,22 @@ pub fn search_index(
 
     // Lexical BM25 step (used by bm25/lexical, hybrid, and fail-open for semantic)
     let parsed = parse_query_ast(trimmed);
-    let mut fuzzy_fallback = false;
-    let mut fuzzy_rewrites = Vec::new();
-    let mut lexical_docs: Vec<RawDocRow> = Vec::new();
-    if let Some(fts_expr) = compile_fts5_match(&parsed, None) {
-        lexical_docs = run_bm25_candidates(&con, &fts_expr, query, candidate_cap)?;
-        if lexical_docs.is_empty() && !parsed.fuzzy_candidates.is_empty() {
-            let (fmap, rewrites) = find_fuzzy_rewrites(&con, &parsed.fuzzy_candidates);
-            if !fmap.is_empty()
-                && let Some(fuzzy_expr) = compile_fts5_match(&parsed, Some(&fmap))
-            {
-                let f_docs = run_bm25_candidates(&con, &fuzzy_expr, query, candidate_cap)?;
-                if !f_docs.is_empty() {
-                    fuzzy_fallback = true;
-                    fuzzy_rewrites = rewrites;
-                    lexical_docs = f_docs;
-                }
-            }
-        }
-    }
+    let (lexical_docs, fuzzy_rewrites) = lexical_candidates(&con, &parsed, query, candidate_cap)?;
+    let fuzzy_fallback = fuzzy_rewrites.is_some();
+    let fuzzy_rewrites = fuzzy_rewrites.unwrap_or_default();
 
-    let mut semantic_fallback = false;
-    let mut semantic_reason: Option<String> = None;
-    let mut semantic_docs: Vec<(RawDocRow, f64)> = Vec::new();
-
-    if matches!(mode_req.as_str(), "semantic" | "hybrid") {
-        match embedder {
-            Some(emb) if emb.is_available() => {
-                if !has_vectors_for_model(&con, emb.model_id()) {
-                    semantic_fallback = true;
-                    semantic_reason = Some(format!(
-                        "no embeddings stored for model '{}'; failed open to BM25",
-                        emb.model_id()
-                    ));
-                } else {
-                    match emb.embed_batch(&[trimmed]) {
-                        Ok(mut vecs) if !vecs.is_empty() => {
-                            let qvec = vecs.remove(0);
-                            semantic_docs = run_semantic_candidates(
-                                &con,
-                                &qvec,
-                                emb.model_id(),
-                                query,
-                                needed.max(MAX_SEMANTIC_CANDIDATES),
-                            )?;
-                        }
-                        Ok(_) => {
-                            semantic_fallback = true;
-                            semantic_reason = Some(
-                                "embedder returned empty vector batch; failed open to BM25"
-                                    .to_string(),
-                            );
-                        }
-                        Err(e) => {
-                            semantic_fallback = true;
-                            semantic_reason =
-                                Some(format!("embedder error ({e}); failed open to BM25"));
-                        }
-                    }
-                }
-            }
-            _ => {
-                semantic_fallback = true;
-                semantic_reason = Some("embedder unavailable; failed open to BM25".to_string());
-            }
-        }
-    }
+    let (semantic_docs, semantic_reason) = if matches!(mode_req.as_str(), "semantic" | "hybrid") {
+        semantic_candidates(
+            &con,
+            embedder,
+            trimmed,
+            query,
+            needed.max(MAX_SEMANTIC_CANDIDATES),
+        )?
+    } else {
+        (Vec::new(), None)
+    };
+    let semantic_fallback = semantic_reason.is_some();
 
     let (mode_applied, raw_hits, final_terms) =
         if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {
@@ -3068,43 +3224,11 @@ pub fn search_index(
                     .collect();
                 ("semantic".to_string(), hits, terms)
             } else {
-                // Hybrid Reciprocal Rank Fusion over BM25 + semantic rankings
-                let mut by_id: HashMap<i64, RawDocRow> = HashMap::new();
-                let mut bm25_rank: HashMap<i64, (usize, f64)> = HashMap::new();
-                for (idx, doc) in lexical_docs.into_iter().enumerate() {
-                    let id = doc.doc_id;
-                    bm25_rank.insert(id, (idx + 1, doc.bm25_raw));
-                    by_id.entry(id).or_insert(doc);
-                }
-                let mut sem_rank: HashMap<i64, (usize, f64)> = HashMap::new();
-                for (idx, (doc, sim)) in semantic_docs.into_iter().enumerate() {
-                    let id = doc.doc_id;
-                    sem_rank.insert(id, (idx + 1, sim));
-                    by_id.entry(id).or_insert(doc);
-                }
                 let mut terms = parsed.highlight_terms.clone();
                 for fw in &fuzzy_rewrites {
                     terms.extend(fw.expanded.iter().cloned());
                 }
-                let mut fused = Vec::with_capacity(by_id.len());
-                for (id, doc) in by_id {
-                    let (b_r, b_s) = bm25_rank
-                        .get(&id)
-                        .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
-                    let (s_r, s_s) = sem_rank
-                        .get(&id)
-                        .map_or((0.0, None), |(r, s)| (1.0 / (RRF_K + *r as f64), Some(*s)));
-                    let total_rrf = b_r + s_r;
-                    let mut matched_in = if b_s.is_some() {
-                        infer_doc_matched_in(&doc, &terms)
-                    } else {
-                        Vec::new()
-                    };
-                    if s_s.is_some() {
-                        matched_in.push("semantic".to_string());
-                    }
-                    fused.push(build_hit(doc, total_rrf, b_s, s_s, matched_in, &terms));
-                }
+                let fused = fuse_hybrid(lexical_docs, semantic_docs, &terms);
                 ("hybrid".to_string(), fused, terms)
             }
         } else {
