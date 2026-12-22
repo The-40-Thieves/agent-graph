@@ -242,8 +242,8 @@ jobs:
             echo '```sh'
             echo 'cosign verify-blob SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json \'
             echo "  --certificate-identity https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v${VERSION} \\"
-            echo '  --certificate-oidc-issuer https://token.actions.githubusercontent.com'
-            echo 'sha256sum --check --ignore-missing SHA256SUMS.txt'
+            echo '  --certificate-oidc-issuer https://token.actions.githubusercontent.com \'
+            echo '  && sha256sum --check --ignore-missing SHA256SUMS.txt'
             echo '```'
             echo
             echo "Or check an archive's build provenance with \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`."
