@@ -551,7 +551,13 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
             native_seen.insert(nk);
         }
         // A user or model step closes the calls before it; its own calls are next in line.
-        if result_target.is_none() && !is_ag_tool_output(&kind, rec) {
+        // Other records (system or ephemeral messages) leave pending calls open.
+        if result_target.is_none()
+            && matches!(
+                rec.get("source").and_then(Value::as_str),
+                Some("USER" | "MODEL")
+            )
+        {
             pending_calls.clear();
         }
 
@@ -1137,6 +1143,27 @@ mod tests {
         assert!(title.contains("[REDACTED:bearer]"));
         assert_eq!(emit.redactions.get("bearer"), Some(&1));
         assert!(!emit.secret_findings.is_empty());
+    }
+
+    #[test]
+    fn a_system_record_between_a_call_and_its_output_keeps_the_call_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("sess-sys/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let recs = [
+            serde_json::json!({"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"id": "tc-1", "name": "read_file", "args": {"Path": "/w/r/a.rs"}}]}),
+            serde_json::json!({"step_index": 1, "source": "SYSTEM", "type": "EPHEMERAL_MESSAGE",
+                "content": "Context refreshed."}),
+            serde_json::json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC",
+                "status": "DONE", "content": "File contents returned."}),
+        ];
+        let body: String = recs.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(&transcript, body).unwrap();
+        let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
+        assert_eq!(emit.tool_calls[0].ok, Some(true));
+        assert_eq!(emit.steps.last().unwrap().role, "tool");
     }
 
     #[test]

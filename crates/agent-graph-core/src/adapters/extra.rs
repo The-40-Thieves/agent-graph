@@ -212,7 +212,7 @@ fn opencode_tokens(val: Option<&Value>) -> Option<TokenUsage> {
     let input = num(t.get("input"));
     let output = match (num(t.get("output")), num(t.get("reasoning"))) {
         (None, None) => None,
-        (o, r) => Some(o.unwrap_or(0) + r.unwrap_or(0)),
+        (o, r) => Some(o.unwrap_or(0).saturating_add(r.unwrap_or(0))),
     };
     let cache_read = num(cache.and_then(|c| c.get("read")));
     let cache_write = num(cache.and_then(|c| c.get("write")));
@@ -236,7 +236,7 @@ fn opencode_msg_usage(m: &OpenCodeMsg, parts: &[OpenCodePart]) -> Option<TokenUs
     }
     let add = |a: Option<i64>, b: Option<i64>| match (a, b) {
         (None, None) => None,
-        (x, y) => Some(x.unwrap_or(0) + y.unwrap_or(0)),
+        (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
     };
     parts
         .iter()
@@ -384,8 +384,9 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
         let mut n_tools: i64 = 0;
         let mut prev_step: Option<String> = None;
         let mut touch_seen = HashSet::new();
-        // Per-message usage, when the messages carry it, replaces the session's totals: those
-        // are the same tokens summed, so both would count them twice.
+        // Per-message usage replaces the session's totals when every assistant message carries
+        // it: those totals are the same tokens summed, so both would count them twice. When
+        // only some do, the session totals stay on the last step, as before.
         let msg_usage: Vec<Option<TokenUsage>> = msgs
             .iter()
             .map(|m| {
@@ -393,7 +394,19 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 opencode_msg_usage(m, parts)
             })
             .collect();
-        let has_msg_usage = msg_usage.iter().any(Option::is_some);
+        let is_assistant = |m: &OpenCodeMsg| {
+            m.data
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or(&m.msg_type)
+                == "assistant"
+        };
+        let has_msg_usage = msgs.iter().any(is_assistant)
+            && msgs
+                .iter()
+                .zip(&msg_usage)
+                .filter(|(m, _)| is_assistant(m))
+                .all(|(_, u)| u.is_some());
         let mut last_model: Option<String> = None;
 
         for (idx, m) in msgs.iter().enumerate() {
@@ -2323,6 +2336,41 @@ mod cursor_opencode_tests {
         let last = emit.steps[1].usage.unwrap();
         assert_eq!((last.input_tokens, last.output_tokens), (Some(10), Some(3)));
         assert_eq!(emit.sessions[0].model.as_deref(), Some("p/m"));
+    }
+
+    #[test]
+    fn opencode_partial_message_tokens_keep_session_usage_on_last_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              tokens_input integer, tokens_output integer, time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_c', '/w/r', 'p/m', 30, 9, 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_c', 'assistant', 1, 1,
+              '{"role":"assistant","tokens":{"input":10,"output":3}}');
+            INSERT INTO session_message VALUES ('m2', 'ses_c', 'assistant', 2, 2, '{"role":"assistant"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        assert_eq!(emit.steps[0].usage, None);
+        let last = emit.steps[1].usage.unwrap();
+        assert_eq!((last.input_tokens, last.output_tokens), (Some(30), Some(9)));
+    }
+
+    #[test]
+    fn opencode_huge_token_counts_do_not_overflow() {
+        let t = serde_json::json!({"output": i64::MAX, "reasoning": 1});
+        assert_eq!(
+            opencode_tokens(Some(&t)).unwrap().output_tokens,
+            Some(i64::MAX)
+        );
     }
 }
 

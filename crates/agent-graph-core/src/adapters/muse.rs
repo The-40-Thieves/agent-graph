@@ -186,10 +186,15 @@ fn resolve_muse_ancestry(path: &Path, parent_raw: &str) -> (Option<String>, Stri
     let mut cur_parent = Some(parent_raw.to_string());
     let mut seen: HashSet<PathBuf> = HashSet::new();
     while let Some(p) = cur_parent.take() {
-        root.clone_from(&p);
+        // A parent whose transcript is missing does not become the root once an ancestor has
+        // been found: the last ancestor with a transcript stays the thread root.
         let Some(file) = find_muse_parent_file(&cur_path, &p) else {
+            if seen.is_empty() {
+                root.clone_from(&p);
+            }
             break;
         };
+        root.clone_from(&p);
         if !seen.insert(file.clone()) || seen.len() > 8 {
             break;
         }
@@ -761,6 +766,21 @@ mod tests {
         let p = parse_muse(&parent, TextMode::Raw).unwrap();
         assert_eq!(p.sessions[0].session_id, "muse:ms-root");
         assert_eq!(p.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
+        let c = parse_muse(&child, TextMode::Raw).unwrap();
+        assert_eq!(c.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
+    }
+
+    #[test]
+    fn a_missing_grandparent_does_not_replace_the_found_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent, child) = fixture(dir.path());
+        write(
+            &parent,
+            &[
+                r#"{"recorded_at":1797508800000000,"stream":{"id":"ms-root"},"sequence":1,"payload_type":"runtime.session.metadata","payload":{"record":{"workspace_root":"/work/demo"}}}"#,
+                r#"{"recorded_at":1797508800100000,"stream":{"id":"ms-root"},"sequence":2,"payload_type":"runtime.user_intent.accepted","payload":{"source_session_id":"ms-gone","model_messages":[]}}"#,
+            ],
+        );
         let c = parse_muse(&child, TextMode::Raw).unwrap();
         assert_eq!(c.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
     }

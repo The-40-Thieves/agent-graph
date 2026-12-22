@@ -544,14 +544,21 @@ pub fn resolve_relative(emit: &mut Emit, project: Option<&str>) {
 /// One row per (path, op), preferring a row a tool call recorded over one guessed from text.
 /// A guessed row with op `unknown` is dropped when the same path has a row with a known op:
 /// it adds nothing but noise next to the read or edit that names the file.
+fn touch_rank(r: &FileTouchRow) -> u8 {
+    u8::from(r.fidelity == "observed") * 2
+        + u8::from(r.collection_method == "tool_arg" || r.call_id.is_some())
+}
+
 pub fn dedupe_touches(emit: &mut Emit) {
     let mut deduped: Vec<FileTouchRow> = Vec::with_capacity(emit.file_touches.len());
     let mut index: HashMap<(String, String), usize> = HashMap::new();
     for record in emit.file_touches.drain(..) {
         let key = (record.path_key.clone(), record.op.clone());
         match index.get(&key) {
-            // Keep the first row, unless only a later one was recorded by a tool call.
-            Some(&i) if deduped[i].fidelity != "observed" && record.fidelity == "observed" => {
+            // Keep the first row, unless a later one ranks higher: observed over inferred, then
+            // tied to a tool call (a relative tool path joined to the project is inferred too)
+            // over guessed from text.
+            Some(&i) if touch_rank(&record) > touch_rank(&deduped[i]) => {
                 deduped[i] = record;
             }
             Some(_) => {}
@@ -1213,6 +1220,29 @@ mod touch_tests {
         assert_eq!(emit.file_touches.len(), 1);
         assert_eq!(emit.file_touches[0].fidelity, "observed");
         assert_eq!(emit.file_touches[0].collection_method, "tool_arg");
+    }
+
+    #[test]
+    fn a_tool_touch_outranks_a_prose_guess_when_both_are_inferred() {
+        let mut emit = Emit::default();
+        let mut seen = HashSet::new();
+        touch(&mut emit, &mut seen, "src/lib.rs", "read", "prose");
+        add_touch(
+            &mut emit,
+            Some("./src/lib.rs"),
+            "read",
+            "tool_arg",
+            Some("c1"),
+            None,
+            "s",
+            "a",
+            None,
+            &mut seen,
+        );
+        resolve_relative(&mut emit, Some("/repo"));
+        assert_eq!(emit.file_touches.len(), 1);
+        assert_eq!(emit.file_touches[0].collection_method, "tool_arg");
+        assert_eq!(emit.file_touches[0].call_id.as_deref(), Some("c1"));
     }
 
     #[test]

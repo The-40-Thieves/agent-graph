@@ -155,14 +155,14 @@
     ],
     "file_touches": [
       {
-        "call_id": null,
-        "step_id": "<step-5>",
+        "call_id": "<call-9>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "zed",
         "path": "/work/demo-repo/src/lib.rs",
         "path_key": "/work/demo-repo/src/lib.rs",
         "op": "read",
-        "collection_method": "prose",
+        "collection_method": "tool_arg",
         "fidelity": "inferred",
         "ts": "2026-11-03T09:15:10",
         "touch_scope": null,

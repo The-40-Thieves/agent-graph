@@ -379,12 +379,15 @@ fn parse_takeout_activities(
             }
         }
 
-        let mut turns = vec![(
-            "user",
-            "takeout/activity",
-            idx.to_string(),
-            prompt_parts.join("\n"),
-        )];
+        let mut turns = Vec::new();
+        if !prompt_parts.is_empty() {
+            turns.push((
+                "user",
+                "takeout/activity",
+                idx.to_string(),
+                prompt_parts.join("\n"),
+            ));
+        }
         if !reply_parts.is_empty() {
             turns.push((
                 "assistant",
@@ -464,6 +467,22 @@ fn parse_takeout_activities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_only_takeout_activity_has_no_empty_user_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("MyActivity.json");
+        let items = serde_json::json!([{
+            "header": "Gemini Apps",
+            "time": "2026-11-22T10:05:00.000Z",
+            "safeHtmlItem": [{"html": "<p>Done.</p>"}]
+        }]);
+        std::fs::write(&path, items.to_string()).unwrap();
+        let emit = parse_chat_export(&path, TextMode::TieredRedacted).unwrap();
+        let roles: Vec<&str> = emit.steps.iter().map(|s| s.role.as_str()).collect();
+        assert_eq!(roles, ["assistant"]);
+        assert_eq!(emit.sessions[0].n_steps, 1);
+    }
 
     #[test]
     fn takeout_activity_splits_into_user_prompt_and_assistant_reply() {

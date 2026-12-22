@@ -528,18 +528,62 @@ fn codex_root_of_rollout(path: &Path) -> Option<&Path> {
 }
 
 /// What the state DBs record for one thread that a rollout also carries.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CodexStateThread {
     title: Option<String>,
     git_branch: Option<String>,
 }
 
-/// Look one thread up in every `state_*.sqlite` under `codex_root`; a newer DB's non-empty
-/// value overrides an older one's, as [`load_codex_state_meta`] does for whole DBs.
+/// Look one thread up in the `state_*.sqlite` files under `codex_root`; a newer DB's non-empty
+/// value overrides an older one's, as [`load_codex_state_meta`] does for whole DBs. Every
+/// thread of a root is loaded once and cached until a state DB's size or mtime changes, so an
+/// extract that parses many rollouts opens each DB once rather than once per rollout.
 fn lookup_codex_state_thread(codex_root: Option<&Path>, thread_id: &str) -> CodexStateThread {
-    let mut found = CodexStateThread::default();
-    for db_path in list_codex_state_dbs(codex_root) {
-        let Ok(db) = ReadOnlySqlite::open(&db_path) else {
+    type Signature = Vec<(PathBuf, Option<std::time::SystemTime>, u64)>;
+    type Threads = HashMap<String, CodexStateThread>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, (Signature, Threads)>>> =
+        std::sync::OnceLock::new();
+
+    let Some(root) = codex_root else {
+        return CodexStateThread::default();
+    };
+    let dbs = list_codex_state_dbs(Some(root));
+    if dbs.is_empty() {
+        return CodexStateThread::default();
+    }
+    let signature: Signature = dbs
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let wal = std::fs::metadata(p.with_extension("sqlite-wal")).ok();
+            (
+                p.clone(),
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.map_or(0, |m| m.len()) + wal.map_or(0, |m| m.len()),
+            )
+        })
+        .collect();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh = cache.get(root).is_some_and(|(sig, _)| *sig == signature);
+    if !fresh {
+        cache.insert(
+            root.to_path_buf(),
+            (signature, load_codex_state_threads(&dbs)),
+        );
+    }
+    cache
+        .get(root)
+        .and_then(|(_, threads)| threads.get(thread_id).cloned())
+        .unwrap_or_default()
+}
+
+fn load_codex_state_threads(dbs: &[PathBuf]) -> HashMap<String, CodexStateThread> {
+    let mut threads: HashMap<String, CodexStateThread> = HashMap::new();
+    for db_path in dbs {
+        let Ok(db) = ReadOnlySqlite::open(db_path) else {
             continue;
         };
         let cols = sqlite_table_columns(&db.conn, "threads");
@@ -556,22 +600,28 @@ fn lookup_codex_state_thread(codex_root: Option<&Path>, thread_id: &str) -> Code
         } else {
             "NULL"
         };
-        let sql = format!("SELECT {title_col}, {branch_col} FROM threads WHERE id = ?1");
-        if let Ok(mut stmt) = db.conn.prepare(&sql)
-            && let Ok(mut rows) = stmt.query([thread_id])
-            && let Ok(Some(r)) = rows.next()
-        {
-            if let Some(t) = sql_value_str(&r.get::<_, SqlValue>(0).unwrap_or(SqlValue::Null)) {
+        let sql = format!("SELECT id, {title_col}, {branch_col} FROM threads");
+        let Ok(mut stmt) = db.conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            continue;
+        };
+        while let Ok(Some(r)) = rows.next() {
+            let get = |i: usize| sql_value_str(&r.get::<_, SqlValue>(i).unwrap_or(SqlValue::Null));
+            let Some(id) = get(0) else {
+                continue;
+            };
+            let found = threads.entry(id).or_default();
+            if let Some(t) = get(1) {
                 found.title = Some(t);
             }
-            if let Some(b) = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
-                .filter(|b| !b.trim().is_empty())
-            {
+            if let Some(b) = get(2).filter(|b| !b.trim().is_empty()) {
                 found.git_branch = Some(b);
             }
         }
     }
-    found
+    threads
 }
 
 fn collect_rollout_thread_ids(codex_root: Option<&Path>) -> HashSet<String> {

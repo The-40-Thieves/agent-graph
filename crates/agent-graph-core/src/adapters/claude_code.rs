@@ -444,7 +444,15 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
     resolve_relative(&mut emit, project.as_deref());
     let workspace_original = project.clone();
     let project_key = project.as_deref().map(path_key);
-    let title = ai_title.or(summary_title);
+    // A summary is conversation text, so it is kept under the text policy (none under
+    // `--text none`, redacted otherwise).
+    let title = ai_title.or_else(|| {
+        let summary = summary_title?;
+        let (stored, _) = apply_text_policy(Some(&summary), text_mode, "user", false, &mut emit);
+        stored
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     emit.sessions.push(SessionRow {
         session_id,
@@ -633,6 +641,13 @@ mod tests {
             Some("Fix off-by-one in parser")
         );
         assert_eq!(emit.steps[0].seq, 0);
+
+        // A summary is conversation text: `--text none` keeps no title from it.
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "{summary}").unwrap();
+        writeln!(f, "{user}").unwrap();
+        let emit = parse_claude_code(f.path(), TextMode::None).unwrap();
+        assert_eq!(emit.sessions[0].title, None);
 
         // An ai-title wins over a summary whichever comes first.
         for lines in [[summary, user, ai_title], [ai_title, user, summary]] {
