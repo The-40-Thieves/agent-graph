@@ -1351,14 +1351,31 @@ fn function_response_text(resp: &Value) -> String {
     }
 }
 
-/// Whether a Qwen `functionResponse` failed. The response's own `error` decides first, since a
-/// record can hold several responses; otherwise the record's `toolCallResult.status`.
-fn qwen_response_failed(resp: &Value, status: Option<&str>) -> bool {
+/// Whether a Qwen `functionResponse` failed: its own `error` says so, or the record's
+/// `toolCallResult.status` is not "success" and that result is for this call. A result that
+/// names a `callId` speaks only for that call, since a record can hold several responses.
+fn qwen_response_failed(resp: &Value, result: Option<&Value>) -> bool {
     let has_error = resp
         .get("response")
         .and_then(|r| r.get("error"))
         .is_some_and(|e| !e.is_null() && e.as_str() != Some(""));
-    has_error || status.is_some_and(|s| s != "success")
+    if has_error {
+        return true;
+    }
+    let Some(result) = result else {
+        return false;
+    };
+    let result_call = result.get("callId").and_then(Value::as_str);
+    let resp_id = resp.get("id").and_then(Value::as_str);
+    let applies = match (result_call, resp_id) {
+        (Some(c), Some(id)) => c == id,
+        _ => true,
+    };
+    applies
+        && result
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "success")
 }
 
 /// One tool call of a Qwen record: a row, its argument touches, and its native id indexed so
@@ -1516,8 +1533,7 @@ pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             }
         }
         let result = rec.get("toolCallResult");
-        let status = result.and_then(|r| r.get("status")).and_then(Value::as_str);
-        let failed = responses.iter().any(|r| qwen_response_failed(r, status));
+        let failed = responses.iter().any(|r| qwen_response_failed(r, result));
         let step_id = format!("{session_id}:{seq}");
         let (stored, len) = apply_text_policy(
             if body.is_empty() { None } else { Some(&body) },
@@ -1601,8 +1617,7 @@ pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             }
         }
 
-        // A result marks its call: failed when its response carries an `error` or the record's
-        // `toolCallResult.status` is not "success".
+        // A result marks its call: see `qwen_response_failed`.
         let result_call = result.and_then(|r| r.get("callId")).and_then(Value::as_str);
         for resp in &responses {
             let Some(id) = resp.get("id").and_then(Value::as_str).or(result_call) else {
@@ -1611,7 +1626,7 @@ pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let Some(&idx) = call_index.get(id) else {
                 continue;
             };
-            emit.tool_calls[idx].ok = Some(!qwen_response_failed(resp, status));
+            emit.tool_calls[idx].ok = Some(!qwen_response_failed(resp, result));
         }
     })?;
 
@@ -1690,6 +1705,28 @@ mod qwen_tests {
                     "toolCallResult": {"status": "success"},
                     "message": {"role": "user", "parts": [
                         {"functionResponse": {"id": "a", "response": {"error": "boom"}}},
+                        {"functionResponse": {"id": "b", "response": {"output": "ok"}}}]}}),
+            ],
+        );
+        let emit = parse_qwen(&path, TextMode::TieredRedacted).unwrap();
+        let ok: Vec<Option<bool>> = emit.tool_calls.iter().map(|c| c.ok).collect();
+        assert_eq!(ok, vec![Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_result_status_speaks_only_for_the_call_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session(
+            &dir,
+            &[
+                json!({"sessionId": "q3", "type": "assistant", "timestamp": "2026-11-20T09:00:00Z",
+                    "message": {"role": "model", "parts": [
+                        {"functionCall": {"id": "a", "name": "run_shell_command", "args": {"command": "false"}}},
+                        {"functionCall": {"id": "b", "name": "run_shell_command", "args": {"command": "true"}}}]}}),
+                json!({"sessionId": "q3", "type": "tool_result", "timestamp": "2026-11-20T09:00:01Z",
+                    "toolCallResult": {"callId": "a", "status": "error"},
+                    "message": {"role": "user", "parts": [
+                        {"functionResponse": {"id": "a", "response": {"output": "exit 1"}}},
                         {"functionResponse": {"id": "b", "response": {"output": "ok"}}}]}}),
             ],
         );
