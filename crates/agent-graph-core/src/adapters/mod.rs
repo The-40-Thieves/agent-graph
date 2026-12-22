@@ -981,7 +981,7 @@ pub fn add_structured_arg_touches(
         "target_file",
     ] {
         if let Some(p) = obj.get(key).and_then(Value::as_str) {
-            if dir_scoped && !last_segment_has_ext(p) {
+            if dir_scoped && !looks_like_a_file(p) {
                 continue;
             }
             add_touch(
@@ -1000,14 +1000,80 @@ pub fn add_structured_arg_touches(
     }
 }
 
-/// Whether the last segment of `p` has a file extension (`lib.rs`, not `tests` or `.github`).
-fn last_segment_has_ext(p: &str) -> bool {
-    let last = p
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("");
-    last.rfind('.').is_some_and(|i| i > 0 && i + 1 < last.len())
+/// Whether `p` names a file rather than a directory: its last segment has an extension with a
+/// letter in it (`lib.rs`, not `v1.2`), is a known dotfile (`.env`, `.gitignore`) or a dotfile
+/// with an extension (`.eslintrc.json`), or is a common extensionless file name (`Makefile`).
+/// Other dot names (`.github`, `.devcontainer`) and trailing slashes mean a directory. A
+/// directory named like a file (`apps/next.js`) cannot be told apart without the file system.
+fn looks_like_a_file(p: &str) -> bool {
+    if p.ends_with(['/', '\\']) {
+        return false;
+    }
+    let last = p.rsplit(['/', '\\']).next().unwrap_or("");
+    if let Some(rest) = last.strip_prefix('.') {
+        const DOTFILES: &[&str] = &[
+            "env",
+            "gitignore",
+            "gitattributes",
+            "gitmodules",
+            "editorconfig",
+            "npmrc",
+            "nvmrc",
+            "prettierrc",
+            "eslintrc",
+            "babelrc",
+            "dockerignore",
+            "bashrc",
+            "zshrc",
+            "profile",
+            "bash_profile",
+            "envrc",
+            "tool-versions",
+            "python-version",
+            "node-version",
+            "ruby-version",
+            "mailmap",
+            "clang-format",
+        ];
+        return DOTFILES.contains(&rest)
+            || rest.starts_with("env.")
+            || rest
+                .rfind('.')
+                .is_some_and(|i| i > 0 && has_letter(&rest[i + 1..]));
+    }
+    if last
+        .rfind('.')
+        .is_some_and(|i| i > 0 && i + 1 < last.len() && has_letter(&last[i + 1..]))
+    {
+        return true;
+    }
+    const NAMED_FILES: &[&str] = &[
+        "Makefile",
+        "makefile",
+        "GNUmakefile",
+        "Dockerfile",
+        "Containerfile",
+        "Justfile",
+        "justfile",
+        "Rakefile",
+        "Gemfile",
+        "Procfile",
+        "Vagrantfile",
+        "Brewfile",
+        "Jenkinsfile",
+        "Pipfile",
+        "LICENSE",
+        "README",
+        "CODEOWNERS",
+        "CHANGELOG",
+        "NOTICE",
+        "AUTHORS",
+    ];
+    NAMED_FILES.contains(&last)
+}
+
+fn has_letter(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// Sort paths using platform-native ordering matching Python's `sorted(Path)` on Windows/POSIX.
@@ -1187,6 +1253,21 @@ mod touch_tests {
             &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
         );
         assert!(emit.file_touches.is_empty());
+        for dir in [".github", ".devcontainer", ".husky", "src/", ".", "v1.2"] {
+            let args = serde_json::json!({"path": dir});
+            add_structured_arg_touches(
+                &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+            );
+        }
+        assert!(emit.file_touches.is_empty());
+        for file in ["Makefile", ".env", ".eslintrc.json", "docker/Dockerfile"] {
+            let args = serde_json::json!({"path": file});
+            add_structured_arg_touches(
+                &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+            );
+        }
+        assert_eq!(emit.file_touches.len(), 4);
+        emit.file_touches.clear();
         let args = serde_json::json!({"path": "src/lib.rs", "absolute_path": "/repo/README.md"});
         add_structured_arg_touches(
             &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,

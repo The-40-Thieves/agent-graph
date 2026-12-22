@@ -206,9 +206,9 @@ fn rx() -> &'static PathRegexes {
                 ),
                 (
                     "write",
-                    // A redirect follows the start, whitespace or a file descriptor (`2>`), so
-                    // the `>` closing an HTML tag such as `<b>` is not taken for one.
-                    Regex::new(r"(?:^|[\s\d])>>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
+                    // HTML tags are blanked out before this runs (see `shell_op`), so the `>`
+                    // closing `<b>` is not taken for a redirect, while `echo hi>out.txt` is.
+                    Regex::new(r">>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
                 ),
                 (
                     "edit",
@@ -383,8 +383,34 @@ fn trim_trailing_words(text: &str) -> String {
 }
 
 fn shell_op(command: &str) -> &'static str {
+    static HTML_TAG: OnceLock<Regex> = OnceLock::new();
+    // A tag closes right after its name (`<b>`, `</b>`, `<br/>`) or after `name=` attributes
+    // (`<a href="x">`). Shell input redirects (`<in.txt >out`, `<data >out`, `<<EOF >out`) have
+    // neither shape, so their `>` stays, and a `<` right after another `<` (a heredoc) never
+    // opens a tag. `sort <data>out.txt` reads as a tag: without spaces it is indistinguishable
+    // from HTML such as `<b>docs/A.md</b>`.
+    let tag = HTML_TAG.get_or_init(|| {
+        Regex::new(r#"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z-]+=[^<>]*)?/?>"#).expect("html tag")
+    });
+    let command = if command.contains('<') {
+        let bytes = command.as_bytes();
+        let mut out = String::with_capacity(command.len());
+        let mut last = 0;
+        for m in tag.find_iter(command) {
+            if m.start() > 0 && bytes[m.start() - 1] == b'<' {
+                continue;
+            }
+            out.push_str(&command[last..m.start()]);
+            out.push(' ');
+            last = m.end();
+        }
+        out.push_str(&command[last..]);
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    };
     for (op, pattern) in &rx().shell_ops {
-        if pattern.is_match(command) {
+        if pattern.is_match(&command) {
             return op;
         }
     }
@@ -741,6 +767,15 @@ mod tests {
         );
         assert_eq!(shell_op("echo hi > out.txt"), "write");
         assert_eq!(shell_op("make 2>build.log"), "write");
+        assert_eq!(shell_op("echo hi>out.txt"), "write");
+        assert_eq!(shell_op("cat src/lib.rs>copy.rs"), "write");
+        assert_eq!(shell_op("printf x>>src/a.rs"), "write");
+        assert_eq!(shell_op("cat <<EOF >src/main.rs\nhello\nEOF"), "write");
+        assert_eq!(shell_op("wc -l <data >counts.txt"), "write");
+        assert_eq!(shell_op("cat <src/in.rs >src/out.rs"), "write");
+        assert_eq!(shell_op("<a href=\"x\">docs/A.md</a>"), "unknown");
+        assert_eq!(shell_op("<p><b>docs/A.md</b></p>"), "unknown");
+        assert_eq!(shell_op("cat <<EOF>src/main.rs\nhi\nEOF"), "write");
     }
 
     #[test]
