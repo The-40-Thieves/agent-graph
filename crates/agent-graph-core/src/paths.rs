@@ -384,10 +384,15 @@ fn trim_trailing_words(text: &str) -> String {
 
 fn shell_op(command: &str) -> &'static str {
     static HTML_TAG: OnceLock<Regex> = OnceLock::new();
-    let tag = HTML_TAG
-        .get_or_init(|| Regex::new(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>").expect("html tag"));
+    // A tag closes right after its name (`<b>`, `</b>`, `<br/>`) or after `name=` attributes
+    // (`<a href="x">`). Shell input redirects (`<in.txt >out`, `<data >out`, `<<EOF >out`) have
+    // neither shape, so their `>` stays; `<<` never opens a tag.
+    let tag = HTML_TAG.get_or_init(|| {
+        Regex::new(r#"(^|[^<])</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z-]+=[^<>]*)?/?>"#)
+            .expect("html tag")
+    });
     let command = if command.contains('<') {
-        tag.replace_all(command, " ")
+        tag.replace_all(command, "${1} ")
     } else {
         std::borrow::Cow::Borrowed(command)
     };
@@ -752,6 +757,10 @@ mod tests {
         assert_eq!(shell_op("echo hi>out.txt"), "write");
         assert_eq!(shell_op("cat src/lib.rs>copy.rs"), "write");
         assert_eq!(shell_op("printf x>>src/a.rs"), "write");
+        assert_eq!(shell_op("cat <<EOF >src/main.rs\nhello\nEOF"), "write");
+        assert_eq!(shell_op("wc -l <data >counts.txt"), "write");
+        assert_eq!(shell_op("cat <src/in.rs >src/out.rs"), "write");
+        assert_eq!(shell_op("<a href=\"x\">docs/A.md</a>"), "unknown");
     }
 
     #[test]
