@@ -205,50 +205,45 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
     let stop_c = Arc::clone(&stop);
 
     let server_thread = std::thread::spawn(move || {
-        loop {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    if stop_c.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let raw = read_http_request(&mut stream);
-                    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                    let req_json: serde_json::Value =
-                        serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
-                    let inputs = req_json["input"].as_array().map(|a| a.len()).unwrap_or(0);
-                    seen_calls_c.fetch_add(1, Ordering::Relaxed);
-
-                    if fail_first_c.swap(false, Ordering::AcqRel) {
-                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry";
-                        let _ = stream.write_all(resp.as_bytes());
-                        continue;
-                    }
-
-                    let prev_max = max_seen_batch_c.load(Ordering::Relaxed);
-                    if inputs > prev_max {
-                        max_seen_batch_c.store(inputs, Ordering::Relaxed);
-                    }
-
-                    // Return OpenAI shape with reversed `index` order so out-of-order alignment is tested!
-                    let mut data = Vec::new();
-                    for idx in (0..inputs).rev() {
-                        let txt = req_json["input"][idx].as_str().unwrap_or("");
-                        let tag = (txt.len() % 10 + 1) as f32;
-                        data.push(serde_json::json!({
-                            "index": idx,
-                            "embedding": [tag, 1.0, 0.5, 0.25]
-                        }));
-                    }
-                    let resp_body = serde_json::json!({ "data": data }).to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-                Err(_) => break,
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_c.load(Ordering::Acquire) {
+                break;
             }
+            let raw = read_http_request(&mut stream);
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let req_json: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+            let inputs = req_json["input"].as_array().map(|a| a.len()).unwrap_or(0);
+            seen_calls_c.fetch_add(1, Ordering::Relaxed);
+
+            if fail_first_c.swap(false, Ordering::AcqRel) {
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry";
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            }
+
+            let prev_max = max_seen_batch_c.load(Ordering::Relaxed);
+            if inputs > prev_max {
+                max_seen_batch_c.store(inputs, Ordering::Relaxed);
+            }
+
+            // Return OpenAI shape with reversed `index` order so out-of-order alignment is tested!
+            let mut data = Vec::new();
+            for idx in (0..inputs).rev() {
+                let txt = req_json["input"][idx].as_str().unwrap_or("");
+                let tag = (txt.len() % 10 + 1) as f32;
+                data.push(serde_json::json!({
+                    "index": idx,
+                    "embedding": [tag, 1.0, 0.5, 0.25]
+                }));
+            }
+            let resp_body = serde_json::json!({ "data": data }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
         }
     });
 

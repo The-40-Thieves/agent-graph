@@ -121,8 +121,16 @@ fn stdio_handshake_tool_list_and_calls_then_clean_exit() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for expected in ["describe_surface", "graph_status", "list_projects", "search"] {
-        assert!(names.contains(&expected), "{expected} missing from {names:?}");
+    for expected in [
+        "describe_surface",
+        "graph_status",
+        "list_projects",
+        "search",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
     }
     for tool in list["result"]["tools"].as_array().unwrap() {
         assert!(

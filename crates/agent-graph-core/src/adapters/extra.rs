@@ -2,9 +2,9 @@
 
 use super::{
     AGENT_COPILOT, AGENT_CURSOR, AGENT_GEMINI_CLI, AGENT_JUNIE, AGENT_OPENCODE, AGENT_QWEN,
-    ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text, epoch_num_to_naive,
-    looks_failed_text, read_jsonl_records, resolve_relative, sort_paths, sqlite_table_columns,
-    strip_transcript_ext, value_to_opt_str,
+    ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text, looks_failed_text,
+    read_jsonl_records, resolve_relative, sort_paths, sql_value_str, sql_value_ts,
+    sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
 };
 use crate::model::{
     Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
@@ -61,23 +61,6 @@ struct OpenCodePart {
     part_type: String,
     call_id: Option<String>,
     data: Map<String, Value>,
-}
-
-fn sql_opt_str(v: &SqlValue) -> Option<String> {
-    match v {
-        SqlValue::Text(s) if !s.is_empty() => Some(s.clone()),
-        SqlValue::Integer(i) => Some(i.to_string()),
-        _ => None,
-    }
-}
-
-fn sql_opt_ts(v: &SqlValue) -> Option<chrono::NaiveDateTime> {
-    match v {
-        SqlValue::Integer(i) => epoch_num_to_naive(*i as f64),
-        SqlValue::Real(f) => epoch_num_to_naive(*f),
-        SqlValue::Text(s) => parse_ts(Some(&Value::String(s.clone()))),
-        _ => None,
-    }
 }
 
 fn read_opencode_sessions_from_table(
@@ -164,12 +147,12 @@ fn read_opencode_sessions_from_table(
         let Ok(id) = r.get::<_, String>(0) else {
             continue;
         };
-        let parent_id = sql_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
-        let title = sql_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
-        let cwd = sql_opt_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
-        let model = sql_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
-        let started_at = sql_opt_ts(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
-        let ended_at = sql_opt_ts(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
+        let parent_id = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
+        let title = sql_value_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
+        let cwd = sql_value_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+        let model = sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
+        let started_at = sql_value_ts(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+        let ended_at = sql_value_ts(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
         let archived = !matches!(
             r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null),
             SqlValue::Null
@@ -261,12 +244,12 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 let Ok(sid) = r.get::<_, String>(0) else {
                     continue;
                 };
-                let mid = sql_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
+                let mid = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
                     .unwrap_or_default();
                 let mtype = r
                     .get::<_, String>(2)
                     .unwrap_or_else(|_| "message".to_string());
-                let ts = sql_opt_ts(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+                let ts = sql_value_ts(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
                 let raw: String = r.get(4).unwrap_or_default();
                 let data = match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Object(m)) => m,
@@ -314,7 +297,7 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                     continue;
                 };
                 let ptype = r.get::<_, String>(1).unwrap_or_else(|_| "text".to_string());
-                let cid = sql_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
+                let cid = sql_value_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
                 let raw: String = r.get(3).unwrap_or_default();
                 let data = match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Object(m)) => m,

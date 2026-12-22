@@ -1,15 +1,15 @@
 //! Hermes Agent adapter (`~/.hermes/state.db` and project-local `.hermes/state.db`).
 
 use super::{
-    AGENT_HERMES, ReadOnlySqlite, add_structured_arg_touches, add_touch, epoch_num_to_naive,
-    looks_failed_text, resolve_relative, sort_paths, sqlite_table_columns, value_to_opt_str,
+    AGENT_HERMES, ReadOnlySqlite, add_structured_arg_touches, add_touch, looks_failed_text,
+    resolve_relative, sort_paths, sql_value_str, sql_value_ts, sqlite_table_columns,
+    value_to_opt_str,
 };
 use crate::model::{
     Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
 };
 use crate::paths::{classify_tool, mine_paths, normalize_path, path_key};
 use crate::redact::{apply_text_policy, digest};
-use crate::timestamp::parse_ts;
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,25 +31,6 @@ pub fn iter_hermes(root: &Path) -> Vec<PathBuf> {
     }
     sort_paths(&mut found);
     found
-}
-
-fn sql_str(val: &SqlValue) -> Option<String> {
-    match val {
-        SqlValue::Null => None,
-        SqlValue::Text(s) if !s.is_empty() => Some(s.clone()),
-        SqlValue::Integer(i) => Some(i.to_string()),
-        SqlValue::Real(f) => Some(f.to_string()),
-        _ => None,
-    }
-}
-
-fn sql_ts(val: &SqlValue) -> Option<chrono::NaiveDateTime> {
-    match val {
-        SqlValue::Real(f) => epoch_num_to_naive(*f),
-        SqlValue::Integer(i) => epoch_num_to_naive(*i as f64),
-        SqlValue::Text(s) => parse_ts(Some(&Value::String(s.clone()))),
-        _ => None,
-    }
 }
 
 struct HermesSess {
@@ -195,18 +176,19 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let Ok(id) = r.get::<_, String>(0) else {
                 continue;
             };
-            let thread_id = sql_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
-                .or_else(|| sql_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null)));
-            let title = sql_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null))
-                .or_else(|| sql_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null)));
-            let model = sql_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
-            let cwd = sql_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null))
-                .or_else(|| sql_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null)));
-            let git_branch = sql_str(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
-            let parent_session_id = sql_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
-            let started_at = sql_ts(&r.get::<_, SqlValue>(10).unwrap_or(SqlValue::Null));
-            let ended_at = sql_ts(&r.get::<_, SqlValue>(11).unwrap_or(SqlValue::Null))
-                .or_else(|| sql_ts(&r.get::<_, SqlValue>(12).unwrap_or(SqlValue::Null)));
+            let thread_id = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
+                .or_else(|| sql_value_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null)));
+            let title = sql_value_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null))
+                .or_else(|| sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null)));
+            let model = sql_value_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+            let cwd = sql_value_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null))
+                .or_else(|| sql_value_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null)));
+            let git_branch = sql_value_str(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
+            let parent_session_id =
+                sql_value_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
+            let started_at = sql_value_ts(&r.get::<_, SqlValue>(10).unwrap_or(SqlValue::Null));
+            let ended_at = sql_value_ts(&r.get::<_, SqlValue>(11).unwrap_or(SqlValue::Null))
+                .or_else(|| sql_value_ts(&r.get::<_, SqlValue>(12).unwrap_or(SqlValue::Null)));
             let input_tokens = r.get::<_, Option<i64>>(13).unwrap_or(None);
             let output_tokens = r.get::<_, Option<i64>>(14).unwrap_or(None);
             let cache_read_tokens = r.get::<_, Option<i64>>(15).unwrap_or(None);
@@ -295,16 +277,16 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             let Ok(sid) = r.get::<_, String>(0) else {
                 continue;
             };
-            let native_id =
-                sql_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null)).unwrap_or_default();
+            let native_id = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
+                .unwrap_or_default();
             let role: String = r.get(2).unwrap_or_else(|_| "event".to_string());
             let content: String = r.get(3).unwrap_or_default();
-            let tool_call_id = sql_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
-            let tool_calls_json = sql_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
-            let tool_name = sql_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
-            let ts = sql_ts(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
+            let tool_call_id = sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
+            let tool_calls_json = sql_value_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+            let tool_name = sql_value_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
+            let ts = sql_value_ts(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
             let token_count = r.get::<_, Option<i64>>(8).unwrap_or(None);
-            let reasoning = sql_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
+            let reasoning = sql_value_str(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
             msgs_by_sess.entry(sid).or_default().push(HermesMsg {
                 native_id,
                 role,

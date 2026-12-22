@@ -14,7 +14,9 @@
 //! `GOLDEN_AGENT=<agent>[,<agent>]` limits either run to some adapters.
 
 use agent_graph_core::TextMode;
-use agent_graph_core::adapters::{ALL_AGENTS, iter_agent_files, parse_agent_file};
+use agent_graph_core::adapters::{
+    ADAPTERS, ALL_AGENTS, Adapter, adapter, iter_agent_files, parse_agent_file,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -176,7 +178,8 @@ fn cases() -> Vec<(String, PathBuf)> {
 
 /// Adapters with no fixture yet, each for a stated reason. A fixture has to follow the real
 /// upstream format, and for these the adapter does not read that format yet, so a fixture
-/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed.
+/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed
+/// (qwen: THE-2088).
 const KNOWN_GAPS: &[(&str, &str)] = &[(
     "qwen",
     "Qwen Code writes Gemini-style `message.parts` records, which the adapter does not read",
@@ -237,5 +240,28 @@ fn adapters_match_their_golden_output() {
         failures.is_empty(),
         "golden mismatch in {failures:?}; compare each *.golden.actual.json with its golden, \
          and rerun with UPDATE_GOLDEN=1 if the change is intended"
+    );
+}
+
+#[test]
+fn the_adapter_registry_matches_all_agents() {
+    let names: Vec<&str> = ADAPTERS.iter().map(Adapter::name).collect();
+    assert_eq!(
+        names, ALL_AGENTS,
+        "ADAPTERS lists every agent once, in ALL_AGENTS order"
+    );
+    for agent in ALL_AGENTS {
+        let a = adapter(agent).expect("registered");
+        assert_eq!(a.name(), *agent);
+        assert!(!a.format().is_empty(), "{agent} describes its format");
+    }
+    assert!(adapter("no_such_agent").is_none());
+    assert!(
+        parse_agent_file(
+            "no_such_agent",
+            std::path::Path::new("x"),
+            TextMode::TieredRedacted
+        )
+        .is_err()
     );
 }

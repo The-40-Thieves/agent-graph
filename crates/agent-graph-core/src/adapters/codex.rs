@@ -3,8 +3,8 @@
 
 use super::{
     AGENT_CODEX, ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text, clamp_chars,
-    epoch_num_to_naive, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
-    sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
+    looks_failed_text, read_jsonl_records, resolve_relative, sort_paths, sql_value_str,
+    sql_value_ts, sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
 };
 use crate::model::{
     Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
@@ -487,25 +487,6 @@ struct CodexThreadMeta {
     parent_thread_id: Option<String>,
 }
 
-fn sql_val_to_opt_str(val: &SqlValue) -> Option<String> {
-    match val {
-        SqlValue::Null => None,
-        SqlValue::Text(s) if !s.is_empty() => Some(s.clone()),
-        SqlValue::Integer(i) => Some(i.to_string()),
-        SqlValue::Real(f) => Some(f.to_string()),
-        _ => None,
-    }
-}
-
-fn sql_val_to_ts(val: &SqlValue) -> Option<chrono::NaiveDateTime> {
-    match val {
-        SqlValue::Integer(i) => epoch_num_to_naive(*i as f64),
-        SqlValue::Real(f) => epoch_num_to_naive(*f),
-        SqlValue::Text(s) => parse_ts(Some(&Value::String(s.clone()))),
-        _ => None,
-    }
-}
-
 fn collect_rollout_thread_ids(codex_root: Option<&Path>) -> HashSet<String> {
     let mut ids = HashSet::new();
     let Some(root) = codex_root else {
@@ -620,19 +601,17 @@ fn load_single_codex_state_meta(db_path: &Path) -> HashMap<String, CodexThreadMe
                 let Ok(id) = r.get::<_, String>(0) else {
                     continue;
                 };
-                let title = sql_val_to_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
-                let cwd = sql_val_to_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
-                let git_branch =
-                    sql_val_to_opt_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
-                let model = sql_val_to_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
-                let cli_version =
-                    sql_val_to_opt_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+                let title = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
+                let cwd = sql_value_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
+                let git_branch = sql_value_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+                let model = sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
+                let cli_version = sql_value_str(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
                 let rollout_path =
-                    sql_val_to_opt_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
+                    sql_value_str(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
                 let first_user_message =
-                    sql_val_to_opt_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
-                let created_at = sql_val_to_ts(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
-                let updated_at = sql_val_to_ts(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
+                    sql_value_str(&r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null));
+                let created_at = sql_value_ts(&r.get::<_, SqlValue>(8).unwrap_or(SqlValue::Null));
+                let updated_at = sql_value_ts(&r.get::<_, SqlValue>(9).unwrap_or(SqlValue::Null));
                 let archived = r.get::<_, i64>(10).unwrap_or(0) != 0;
                 map.insert(
                     id,
@@ -756,7 +735,7 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
             };
             let item_type: String = r.get(1).unwrap_or_else(|_| "unknown".to_string());
             let item_json: String = r.get(2).unwrap_or_default();
-            let ts = sql_val_to_ts(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+            let ts = sql_value_ts(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
             let rollout_ordinal = r.get::<_, Option<i64>>(4).unwrap_or(None);
             by_thread.entry(tid).or_default().push(CodexHistoryRow {
                 item_type,
@@ -1347,12 +1326,12 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
         {
             continue;
         }
-        let title = sql_val_to_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
-        let cwd = sql_val_to_opt_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
-        let git_branch = sql_val_to_opt_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
-        let model = sql_val_to_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
-        let started_at = sql_val_to_ts(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
-        let ended_at = sql_val_to_ts(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
+        let title = sql_value_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));
+        let cwd = sql_value_str(&r.get::<_, SqlValue>(2).unwrap_or(SqlValue::Null));
+        let git_branch = sql_value_str(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
+        let model = sql_value_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
+        let started_at = sql_value_ts(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
+        let ended_at = sql_value_ts(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
         let missing = r.get::<_, i64>(7).unwrap_or(1) != 0;
 
         let session_id = format!("codex-catalog:{tid}");
