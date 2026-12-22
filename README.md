@@ -361,9 +361,9 @@ agent-graph hooks status
 agent-graph hooks uninstall
 ```
 
-`refresh` stores the default (redacted) text, so a graph built with `--text none`
-is rebuilt with text on its first refresh. To keep one metadata-only, schedule
-`agent-graph extract --text none --incremental` yourself instead.
+`refresh` keeps the text and redaction modes the graph was built with, so a graph
+built with `--text none` stays metadata-only. To change a mode, run `extract` once
+with the new `--text` or `--redaction` flag; later refreshes keep the new mode.
 On Windows, `refresh.ps1` is an older alternative that registers the same hourly
 task by hand:
 

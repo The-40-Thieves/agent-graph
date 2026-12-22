@@ -400,7 +400,12 @@ pub(crate) fn run_config_cmd(args: ConfigArgs) -> anyhow::Result<ExitCode> {
             let mut cfg = load_ops_config(&out_dir)?;
             cfg.redaction_mode = parsed;
             save_ops_config(&out_dir, &cfg)?;
-            println!("Default redaction_mode set to '{}'", parsed.as_str());
+            println!(
+                "Default redaction_mode set to '{}'. It applies to new graphs; an existing graph \
+                 keeps its mode until you run `agent-graph extract --redaction {}`.",
+                parsed.as_str(),
+                parsed.as_str()
+            );
         }
         ConfigCommands::SetStaleThreshold { secs, out } => {
             if secs == 0 {
