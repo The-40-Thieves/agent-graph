@@ -178,12 +178,8 @@ fn cases() -> Vec<(String, PathBuf)> {
 
 /// Adapters with no fixture yet, each for a stated reason. A fixture has to follow the real
 /// upstream format, and for these the adapter does not read that format yet, so a fixture
-/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed
-/// (qwen: THE-2088).
-const KNOWN_GAPS: &[(&str, &str)] = &[(
-    "qwen",
-    "Qwen Code writes Gemini-style `message.parts` records, which the adapter does not read",
-)];
+/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed.
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 #[test]
 fn every_adapter_has_a_golden_fixture() {

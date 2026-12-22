@@ -1309,10 +1309,450 @@ pub fn parse_cursor(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     parse_generic_jsonl(AGENT_CURSOR, path, text_mode)
 }
 
+/// Token counts from a Gemini-style `usageMetadata`, as the provider reports them: input
+/// includes cached tokens, as Codex's does, and output includes thinking tokens.
+fn gemini_usage(val: Option<&Value>) -> Option<TokenUsage> {
+    let u = val.and_then(Value::as_object)?;
+    let input = u.get("promptTokenCount").and_then(Value::as_i64);
+    let candidates = u.get("candidatesTokenCount").and_then(Value::as_i64);
+    let thoughts = u.get("thoughtsTokenCount").and_then(Value::as_i64);
+    let output = match (candidates, thoughts) {
+        (None, None) => None,
+        (c, t) => Some(c.unwrap_or(0).saturating_add(t.unwrap_or(0))),
+    };
+    let cache_read = u.get("cachedContentTokenCount").and_then(Value::as_i64);
+    if input.is_none() && output.is_none() && cache_read.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_write_tokens: None,
+        cache_read_tokens: cache_read,
+        cost_usd: None,
+        cost_source: None,
+    })
+}
+
+/// The text of a `functionResponse`: its `output`, its `error`, or the whole response.
+fn function_response_text(resp: &Value) -> String {
+    let r = resp.get("response").unwrap_or(&Value::Null);
+    for key in ["output", "error", "content"] {
+        match r.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => return s.clone(),
+            Some(Value::String(_)) | Some(Value::Null) | None => {}
+            Some(v) => return py_json_dumps(v),
+        }
+    }
+    if r.is_null() {
+        String::new()
+    } else {
+        py_json_dumps(r)
+    }
+}
+
+/// Whether a Qwen `functionResponse` failed: its own `error` says so, or the record's
+/// `toolCallResult.status` is not "success" and that result is for this call. A result that
+/// names a `callId` speaks only for that call, since a record can hold several responses.
+fn qwen_response_failed(resp: &Value, result: Option<&Value>) -> bool {
+    let has_error = resp
+        .get("response")
+        .and_then(|r| r.get("error"))
+        .is_some_and(|e| !e.is_null() && e.as_str() != Some(""));
+    if has_error {
+        return true;
+    }
+    let Some(result) = result else {
+        return false;
+    };
+    let result_call = result.get("callId").and_then(Value::as_str);
+    let resp_id = resp.get("id").and_then(Value::as_str);
+    let applies = match (result_call, resp_id) {
+        (Some(c), Some(id)) => c == id,
+        _ => true,
+    };
+    applies
+        && result
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "success")
+}
+
+/// One tool call of a Qwen record: a row, its argument touches, and its native id indexed so
+/// a later result can mark it.
+#[allow(clippy::too_many_arguments)]
+fn push_qwen_call(
+    raw_tool: String,
+    args_val: &Value,
+    native_call_id: Option<String>,
+    step_id: &str,
+    session_id: &str,
+    ts: Option<chrono::NaiveDateTime>,
+    text_mode: TextMode,
+    n_tools: &mut i64,
+    call_index: &mut HashMap<String, usize>,
+    touch_seen: &mut HashSet<(String, String)>,
+    emit: &mut Emit,
+) {
+    let tclass = classify_tool(Some(&raw_tool));
+    let args_str = py_json_dumps(args_val);
+    let args_slice = take_chars(&args_str, 200_000);
+    let (preview, _) = apply_text_policy(
+        if args_slice.is_empty() {
+            None
+        } else {
+            Some(args_slice)
+        },
+        text_mode,
+        "tool",
+        false,
+        emit,
+    );
+    let call_id = format!("{step_id}:{n_tools}");
+    if let Some(id) = &native_call_id {
+        call_index.insert(id.clone(), emit.tool_calls.len());
+    }
+    emit.tool_calls.push(ToolCallRow {
+        call_id: call_id.clone(),
+        native_call_id,
+        step_id: step_id.to_string(),
+        session_id: session_id.to_string(),
+        agent: AGENT_QWEN.to_string(),
+        tool_class: tclass.to_string(),
+        raw_tool,
+        ts,
+        ok: None,
+        nested: false,
+        arg_digest: digest(Some(args_slice), 16),
+        arg_preview: preview,
+    });
+    *n_tools += 1;
+    add_structured_arg_touches(
+        args_val,
+        "unknown",
+        Some(&call_id),
+        Some(step_id),
+        session_id,
+        AGENT_QWEN,
+        ts,
+        emit,
+        touch_seen,
+    );
+}
+
+/// Parse a Qwen Code chat (`projects/<cwd>/chats/<id>.jsonl`).
+///
+/// Current Qwen Code records each turn as `{uuid, sessionId, timestamp, type, cwd,
+/// gitBranch, model, version, message: {role, parts}, usageMetadata, toolCallResult}`, with
+/// Gemini-style `{text}`, `{functionCall}` and `{functionResponse}` parts. A record without
+/// `parts` is read the older way: `content` or `text`, and OpenAI-style `tool_calls`.
 pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
-    parse_generic_jsonl(AGENT_QWEN, path, text_mode)
+    let mut emit = Emit::default();
+    let stem = strip_transcript_ext(path);
+    let session_id = format!("{AGENT_QWEN}:{stem}");
+    let mut thread_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut git_branch: Option<String> = None;
+    let mut cli_version: Option<String> = None;
+    let mut first_ts = None;
+    let mut last_ts = None;
+    let mut seq: i64 = 0;
+    let mut n_tools: i64 = 0;
+    let mut prev_step: Option<String> = None;
+    let mut touch_seen = HashSet::new();
+    // Native call id -> index in `emit.tool_calls`, so a result can mark its call.
+    let mut call_index: HashMap<String, usize> = HashMap::new();
+
+    read_jsonl_records(path, &mut emit, |emit, rec| {
+        let ts = parse_ts(rec.get("timestamp").or_else(|| rec.get("ts")));
+        if let Some(t) = ts {
+            first_ts.get_or_insert(t);
+            last_ts = Some(t);
+        }
+        if thread_id.is_none() {
+            thread_id = value_to_opt_str(rec.get("sessionId").or_else(|| rec.get("session_id")));
+        }
+        if cwd.is_none() {
+            cwd = value_to_opt_str(rec.get("cwd"));
+        }
+        if model.is_none() {
+            model = value_to_opt_str(rec.get("model"));
+        }
+        if git_branch.is_none() {
+            git_branch = value_to_opt_str(rec.get("gitBranch"));
+        }
+        if cli_version.is_none() {
+            cli_version = value_to_opt_str(rec.get("version"));
+        }
+        let rec_type = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        let msg = rec.get("message").and_then(Value::as_object).unwrap_or(rec);
+        let parts: &[Value] = msg
+            .get("parts")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice);
+        let responses: Vec<&Value> = parts
+            .iter()
+            .filter_map(|p| p.get("functionResponse"))
+            .collect();
+        let raw_role = msg
+            .get("role")
+            .or_else(|| rec.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or(rec_type);
+        let role = if rec_type == "tool_result" || !responses.is_empty() {
+            "tool"
+        } else {
+            match raw_role {
+                "model" | "gemini" => "assistant",
+                "" => "event",
+                r => r,
+            }
+        };
+
+        let mut body = if parts.is_empty() {
+            match msg.get("content").or_else(|| rec.get("text")) {
+                Some(Value::String(s)) => s.clone(),
+                other => blocks_text(other),
+            }
+        } else {
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for resp in &responses {
+            let out = function_response_text(resp);
+            if !out.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&out);
+            }
+        }
+        let result = rec.get("toolCallResult");
+        let failed = responses.iter().any(|r| qwen_response_failed(r, result));
+        let step_id = format!("{session_id}:{seq}");
+        let (stored, len) = apply_text_policy(
+            if body.is_empty() { None } else { Some(&body) },
+            text_mode,
+            role,
+            failed,
+            emit,
+        );
+        emit.steps.push(StepRow {
+            step_id: step_id.clone(),
+            session_id: session_id.clone(),
+            agent: AGENT_QWEN.to_string(),
+            seq,
+            prev_step_id: prev_step.clone(),
+            native_id: value_to_opt_str(rec.get("uuid").or_else(|| rec.get("id"))),
+            replay: false,
+            role: role.to_string(),
+            kind: if rec_type.is_empty() {
+                role.to_string()
+            } else {
+                rec_type.to_string()
+            },
+            ts,
+            text_len: len,
+            text: stored,
+            usage: gemini_usage(rec.get("usageMetadata")),
+        });
+        prev_step = Some(step_id.clone());
+        seq += 1;
+
+        for fc in parts.iter().filter_map(|p| p.get("functionCall")) {
+            let raw_tool = fc
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            push_qwen_call(
+                raw_tool,
+                fc.get("args").unwrap_or(&Value::Null),
+                value_to_opt_str(fc.get("id")),
+                &step_id,
+                &session_id,
+                ts,
+                text_mode,
+                &mut n_tools,
+                &mut call_index,
+                &mut touch_seen,
+                emit,
+            );
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let func = tc.get("function").unwrap_or(tc);
+                let raw_tool = func
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                // OpenAI-style arguments are usually a JSON string; parse it so its paths count.
+                let raw_args = func
+                    .get("arguments")
+                    .or_else(|| tc.get("input"))
+                    .unwrap_or(&Value::Null);
+                let parsed_args = raw_args
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(Value::is_object);
+                push_qwen_call(
+                    raw_tool,
+                    parsed_args.as_ref().unwrap_or(raw_args),
+                    value_to_opt_str(tc.get("id")),
+                    &step_id,
+                    &session_id,
+                    ts,
+                    text_mode,
+                    &mut n_tools,
+                    &mut call_index,
+                    &mut touch_seen,
+                    emit,
+                );
+            }
+        }
+
+        // A result marks its call: see `qwen_response_failed`.
+        let result_call = result.and_then(|r| r.get("callId")).and_then(Value::as_str);
+        for resp in &responses {
+            let Some(id) = resp.get("id").and_then(Value::as_str).or(result_call) else {
+                continue;
+            };
+            let Some(&idx) = call_index.get(id) else {
+                continue;
+            };
+            emit.tool_calls[idx].ok = Some(!qwen_response_failed(resp, result));
+        }
+    })?;
+
+    let project = cwd.as_deref().and_then(|c| normalize_path(Some(c)));
+    resolve_relative(&mut emit, project.as_deref());
+    let project_key = project.as_deref().map(path_key);
+    emit.sessions.push(SessionRow {
+        session_id,
+        thread_id,
+        agent: AGENT_QWEN.to_string(),
+        source_path: path.to_string_lossy().into_owned(),
+        title: None,
+        started_at: first_ts,
+        ended_at: last_ts,
+        project: project.clone(),
+        project_key,
+        git_branch,
+        model,
+        parent_session_id: None,
+        is_subagent: false,
+        n_steps: seq,
+        n_tool_calls: n_tools,
+        cli_version,
+        source_pruned: false,
+        source_id: None,
+        source_kind: None,
+        workspace_original: project,
+    });
+    Ok(emit)
 }
 
 pub fn parse_junie(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     parse_generic_jsonl(AGENT_JUNIE, path, text_mode)
+}
+
+#[cfg(test)]
+mod qwen_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn huge_usage_counts_do_not_overflow() {
+        let u = json!({"candidatesTokenCount": i64::MAX, "thoughtsTokenCount": 1});
+        assert_eq!(
+            gemini_usage(Some(&u)).unwrap().output_tokens,
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn an_empty_output_falls_through_to_the_error() {
+        let r = json!({"response": {"output": "", "error": "boom"}});
+        assert_eq!(function_response_text(&r), "boom");
+        let r = json!({"response": {"output": ""}});
+        assert_eq!(function_response_text(&r), "{\"output\": \"\"}");
+    }
+
+    fn write_session(dir: &tempfile::TempDir, lines: &[Value]) -> std::path::PathBuf {
+        let path = dir.path().join("s.jsonl");
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&path, body.join("\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn each_response_in_a_record_marks_its_own_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session(
+            &dir,
+            &[
+                json!({"sessionId": "q1", "type": "assistant", "timestamp": "2026-11-20T09:00:00Z",
+                    "message": {"role": "model", "parts": [
+                        {"functionCall": {"id": "a", "name": "run_shell_command", "args": {"command": "false"}}},
+                        {"functionCall": {"id": "b", "name": "run_shell_command", "args": {"command": "true"}}}]}}),
+                json!({"sessionId": "q1", "type": "tool_result", "timestamp": "2026-11-20T09:00:01Z",
+                    "toolCallResult": {"status": "success"},
+                    "message": {"role": "user", "parts": [
+                        {"functionResponse": {"id": "a", "response": {"error": "boom"}}},
+                        {"functionResponse": {"id": "b", "response": {"output": "ok"}}}]}}),
+            ],
+        );
+        let emit = parse_qwen(&path, TextMode::TieredRedacted).unwrap();
+        let ok: Vec<Option<bool>> = emit.tool_calls.iter().map(|c| c.ok).collect();
+        assert_eq!(ok, vec![Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_result_status_speaks_only_for_the_call_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session(
+            &dir,
+            &[
+                json!({"sessionId": "q3", "type": "assistant", "timestamp": "2026-11-20T09:00:00Z",
+                    "message": {"role": "model", "parts": [
+                        {"functionCall": {"id": "a", "name": "run_shell_command", "args": {"command": "false"}}},
+                        {"functionCall": {"id": "b", "name": "run_shell_command", "args": {"command": "true"}}}]}}),
+                json!({"sessionId": "q3", "type": "tool_result", "timestamp": "2026-11-20T09:00:01Z",
+                    "toolCallResult": {"callId": "a", "status": "error"},
+                    "message": {"role": "user", "parts": [
+                        {"functionResponse": {"id": "a", "response": {"output": "exit 1"}}},
+                        {"functionResponse": {"id": "b", "response": {"output": "ok"}}}]}}),
+            ],
+        );
+        let emit = parse_qwen(&path, TextMode::TieredRedacted).unwrap();
+        let ok: Vec<Option<bool>> = emit.tool_calls.iter().map(|c| c.ok).collect();
+        assert_eq!(ok, vec![Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_long_failed_output_keeps_its_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = format!("{}FINAL ERROR LINE", "x".repeat(5000));
+        let path = write_session(
+            &dir,
+            &[
+                json!({"sessionId": "q2", "type": "assistant", "timestamp": "2026-11-20T09:00:00Z",
+                    "message": {"role": "model", "parts": [
+                        {"functionCall": {"id": "a", "name": "run_shell_command", "args": {"command": "make"}}}]}}),
+                json!({"sessionId": "q2", "type": "tool_result", "timestamp": "2026-11-20T09:00:01Z",
+                    "toolCallResult": {"status": "error"},
+                    "message": {"role": "user", "parts": [
+                        {"functionResponse": {"id": "a", "response": {"output": out}}}]}}),
+            ],
+        );
+        let emit = parse_qwen(&path, TextMode::TieredRedacted).unwrap();
+        let text = emit.steps[1].text.as_deref().unwrap_or("");
+        assert!(text.contains("FINAL ERROR LINE"), "{text:?}");
+    }
 }

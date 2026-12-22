@@ -1,0 +1,218 @@
+[
+  {
+    "file": "<ROOT>/projects/-work-demo-repo/chats/3f6c2a1e-8b4d-4e2f-9a7c-5d1b0e9f8a21.jsonl",
+    "sessions": [
+      {
+        "session_id": "<session-1>",
+        "thread_id": "<session-2>",
+        "agent": "qwen",
+        "source_path": "<ROOT>/projects/-work-demo-repo/chats/3f6c2a1e-8b4d-4e2f-9a7c-5d1b0e9f8a21.jsonl",
+        "title": null,
+        "started_at": "2026-11-20T09:00:00",
+        "ended_at": "2026-11-20T09:00:35",
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
+        "git_branch": "main",
+        "model": "qwen3-coder-plus",
+        "parent_session_id": null,
+        "is_subagent": false,
+        "n_steps": 7,
+        "n_tool_calls": 3,
+        "cli_version": "0.6.0",
+        "source_pruned": false,
+        "source_id": null,
+        "source_kind": null,
+        "workspace_original": "/work/demo-repo"
+      }
+    ],
+    "steps": [
+      {
+        "step_id": "<step-3>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 0,
+        "prev_step_id": null,
+        "native_id": "a1000000-0000-4000-8000-000000000001",
+        "replay": false,
+        "role": "user",
+        "kind": "user",
+        "ts": "2026-11-20T09:00:00",
+        "text_len": 53,
+        "text": "Fix the off-by-one in src/range.rs and run the tests.",
+        "usage": null
+      },
+      {
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 1,
+        "prev_step_id": "<step-3>",
+        "native_id": "a1000000-0000-4000-8000-000000000002",
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-20T09:00:04",
+        "text_len": 51,
+        "text": "Let me read the file first.\nI'll read src/range.rs.",
+        "usage": {
+          "input_tokens": 1200,
+          "output_tokens": 55,
+          "cache_write_tokens": null,
+          "cache_read_tokens": 800
+        }
+      },
+      {
+        "step_id": "<step-5>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 2,
+        "prev_step_id": "<step-4>",
+        "native_id": "a1000000-0000-4000-8000-000000000003",
+        "replay": false,
+        "role": "tool",
+        "kind": "tool_result",
+        "ts": "2026-11-20T09:00:05",
+        "text_len": 36,
+        "text": "pub fn last(n: usize) -> usize { n }",
+        "usage": null
+      },
+      {
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 3,
+        "prev_step_id": "<step-5>",
+        "native_id": "a1000000-0000-4000-8000-000000000004",
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-20T09:00:09",
+        "text_len": 0,
+        "text": null,
+        "usage": {
+          "input_tokens": 1400,
+          "output_tokens": 60,
+          "cache_write_tokens": null,
+          "cache_read_tokens": 1200
+        }
+      },
+      {
+        "step_id": "<step-7>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 4,
+        "prev_step_id": "<step-6>",
+        "native_id": "a1000000-0000-4000-8000-000000000005",
+        "replay": false,
+        "role": "tool",
+        "kind": "tool_result",
+        "ts": "2026-11-20T09:00:10",
+        "text_len": 74,
+        "text": "Successfully modified file: /work/demo-repo/src/range.rs (1 replacements).",
+        "usage": null
+      },
+      {
+        "step_id": "<step-8>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 5,
+        "prev_step_id": "<step-7>",
+        "native_id": "a1000000-0000-4000-8000-000000000006",
+        "replay": false,
+        "role": "tool",
+        "kind": "tool_result",
+        "ts": "2026-11-20T09:00:31",
+        "text_len": 47,
+        "text": "test range::tests::last_is_inclusive ... FAILED",
+        "usage": null
+      },
+      {
+        "step_id": "<step-9>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "seq": 6,
+        "prev_step_id": "<step-8>",
+        "native_id": "a1000000-0000-4000-8000-000000000007",
+        "replay": false,
+        "role": "assistant",
+        "kind": "assistant",
+        "ts": "2026-11-20T09:00:35",
+        "text_len": 94,
+        "text": "One test still fails: `last_is_inclusive` expects the old behaviour. Should I update the test?",
+        "usage": {
+          "input_tokens": 1500,
+          "output_tokens": 25,
+          "cache_write_tokens": null,
+          "cache_read_tokens": null
+        }
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "<call-10>",
+        "native_call_id": "call_read_1",
+        "step_id": "<step-4>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "tool_class": "other",
+        "raw_tool": "read_file",
+        "ts": "2026-11-20T09:00:04",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "b2861ac993821a49",
+        "arg_preview": "{\"absolute_path\": \"/work/demo-repo/src/range.rs\"}"
+      },
+      {
+        "call_id": "<call-11>",
+        "native_call_id": "call_edit_2",
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "tool_class": "other",
+        "raw_tool": "replace",
+        "ts": "2026-11-20T09:00:09",
+        "ok": true,
+        "nested": false,
+        "arg_digest": "286617337aa47403",
+        "arg_preview": "{\"file_path\": \"/work/demo-repo/src/range.rs\", \"old_string\": \"{ n }\", \"new_string\": \"{ n - 1 }\"}"
+      },
+      {
+        "call_id": "<call-12>",
+        "native_call_id": "call_shell_3",
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "tool_class": "other",
+        "raw_tool": "run_shell_command",
+        "ts": "2026-11-20T09:00:09",
+        "ok": false,
+        "nested": false,
+        "arg_digest": "908ef910c951e922",
+        "arg_preview": "{\"command\": \"cargo test\", \"directory\": \".\"}"
+      }
+    ],
+    "file_touches": [
+      {
+        "call_id": "<call-11>",
+        "step_id": "<step-6>",
+        "session_id": "<session-1>",
+        "agent": "qwen",
+        "path": "/work/demo-repo/src/range.rs",
+        "path_key": "/work/demo-repo/src/range.rs",
+        "op": "unknown",
+        "collection_method": "tool_arg",
+        "fidelity": "observed",
+        "ts": "2026-11-20T09:00:09",
+        "touch_scope": null,
+        "repo_root": null,
+        "repo_path": null,
+        "repo_key": null,
+        "path_original": null
+      }
+    ],
+    "redactions": {},
+    "secret_findings": [],
+    "skipped_lines": 0,
+    "bad_lines": 0
+  }
+]
