@@ -1835,7 +1835,7 @@ mod hex {
     pub(super) fn encode_sha256(bytes: &[u8]) -> String {
         let mut h = Sha256::new();
         h.update(bytes);
-        format!("{:x}", h.finalize())
+        crate::hex_lower(&h.finalize())
     }
 }
 

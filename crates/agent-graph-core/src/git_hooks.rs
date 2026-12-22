@@ -68,7 +68,7 @@ impl NoteSignatureStatus {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    crate::hex_lower(&h.finalize())
 }
 
 fn canonical_note_bytes(payload: &GitNotePayload) -> anyhow::Result<Vec<u8>> {

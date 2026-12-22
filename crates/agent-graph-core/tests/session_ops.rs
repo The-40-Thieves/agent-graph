@@ -1500,3 +1500,16 @@ fn renamed_sessions_keep_their_annotations_and_bookmarks() {
     // Nothing left to move: a second run changes nothing.
     assert_eq!(rename_annotation_sessions(&out_dir, &renames).unwrap(), 0);
 }
+
+/// An envelope made outside agent-graph (Python's `hashlib` PBKDF2 and `cryptography` AES-GCM)
+/// with the same parameters an export uses. It pins the on-disk format, so a change to the crypto
+/// crates cannot stop an older export from opening.
+#[test]
+fn decrypts_a_known_answer_envelope_from_an_independent_implementation() {
+    let env = r#"{"format": "agent-graph-encrypted-v1", "kdf": "PBKDF2-HMAC-SHA256", "iterations": 100000, "cipher": "AES-256-GCM", "inner_format": "markdown", "salt_b64": "AAECAwQFBgcICQoLDA0ODw==", "nonce_b64": "ZGVmZ2hpamtsbW5v", "ciphertext_b64": "PzD8dlgth1mEkOVdAdMlrgxM5tt4vIzhww+FwpGTP6hxIx0="}"#;
+    assert_eq!(
+        decrypt_export_envelope(env, "correct horse").unwrap(),
+        "known-answer export"
+    );
+    assert!(decrypt_export_envelope(env, "wrong horse").is_err());
+}

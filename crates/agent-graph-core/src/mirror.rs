@@ -595,7 +595,7 @@ fn read_chunk_slice<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<
 fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    format!("{:x}", h.finalize())
+    crate::hex_lower(&h.finalize())
 }
 
 /// Capture `path` into content-addressed `4 MiB` zstd chunks and record it in `index`.
@@ -646,7 +646,7 @@ fn chunk_file_bytes(
         }
         chunks.push(chash);
     }
-    Ok((byte_len, format!("{:x}", file_hasher.finalize()), chunks))
+    Ok((byte_len, crate::hex_lower(&file_hasher.finalize()), chunks))
 }
 
 /// Whether the chunk file at `cpath` exists and decompresses to bytes whose hash is `chash`.
@@ -777,7 +777,7 @@ fn read_chunks_verified(
         whole_hasher.update(&raw);
         out.extend_from_slice(&raw);
     }
-    let actual_whole = format!("{:x}", whole_hasher.finalize());
+    let actual_whole = crate::hex_lower(&whole_hasher.finalize());
     if actual_whole != expected_sha256 {
         bail!("file hash mismatch for {label}: expected {expected_sha256}, got {actual_whole}");
     }
@@ -1059,7 +1059,7 @@ fn file_sha256(src: &Path) -> anyhow::Result<(String, u64)> {
         hasher.update(&buf[..n]);
         total += n as u64;
     }
-    Ok((format!("{:x}", hasher.finalize()), total))
+    Ok((crate::hex_lower(&hasher.finalize()), total))
 }
 
 /// Move a copy of a corrupt input or derived asset into `<out_dir>/quarantine/` with metadata.
@@ -1143,7 +1143,7 @@ fn quarantine_copy(
         size_bytes: total,
         quarantined_at: utc_now_rfc3339(),
         reason: reason.to_string(),
-        sha256: format!("{:x}", hasher.finalize()),
+        sha256: crate::hex_lower(&hasher.finalize()),
     };
     let meta = serde_json::to_vec_pretty(&entry)?;
     atomic_write_bytes(&dir.join("meta.json"), &meta)?;

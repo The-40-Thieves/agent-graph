@@ -213,7 +213,7 @@ pub(crate) fn canon_norm(path: &Path) -> (String, String) {
 fn sha256_short(input: &str) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
-    format!("{:x}", h.finalize()).chars().take(20).collect()
+    crate::hex_lower(&h.finalize()).chars().take(20).collect()
 }
 
 /// Ensure additive git anchoring tables exist in DuckDB (`commit_links`, `commit_file_links`).
