@@ -29,4 +29,14 @@ These are vulnerabilities, and we want to hear about them:
 
 ## Verifying a release
 
-Every release publishes `SHA256SUMS.txt`. Check your download against it before installing; the Homebrew and Scoop manifests pin the same hashes.
+Every release publishes `SHA256SUMS.txt`, signed without a long-lived key through Sigstore by the release workflow, along with a build provenance attestation for each archive. To check a download:
+
+```sh
+cosign verify-blob SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity https://github.com/The-40-Thieves/agent-graph/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  && sha256sum --check --ignore-missing SHA256SUMS.txt \
+  && gh attestation verify agent-graph-vX.Y.Z-<target>.tar.gz --repo The-40-Thieves/agent-graph
+```
+
+The Homebrew and Scoop manifests pin the same hashes. The macOS and Windows binaries are not yet code-signed, so Gatekeeper and SmartScreen may warn the first time you run one that you downloaded yourself.
