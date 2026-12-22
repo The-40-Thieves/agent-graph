@@ -96,6 +96,12 @@ use commands::*;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// More detail on stderr: -v for debug, -vv for trace. RUST_LOG overrides it.
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+    /// Print only errors on stderr.
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -225,14 +231,21 @@ fn parse_roots(raw: &[String]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    agent_graph_core::logging::init_logging(cli.verbose, cli.quiet, "");
     // `~/.agent-graph` holds the database and the mirror's raw transcripts: keep it to its
     // owner, including an install made before agent-graph created it that way.
     if let Err(err) = agent_graph_core::tighten_private_dir(&default_out_dir()) {
-        eprintln!("warning: {err:#}");
+        tracing::warn!("{err:#}");
     }
     let res = match cli.command {
-        Commands::Extract(args) => run_extract(args),
-        Commands::Refresh(args) => run_refresh(args),
+        Commands::Extract(mut args) => {
+            args.quiet = cli.quiet;
+            run_extract(args)
+        }
+        Commands::Refresh(mut args) => {
+            args.quiet = cli.quiet;
+            run_refresh(args)
+        }
         Commands::Migrate(args) => run_migrate(args),
         Commands::Report(args) => {
             let db = args
@@ -287,5 +300,25 @@ fn main() -> ExitCode {
             eprintln!("error: {err:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn the_cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn verbose_and_quiet_are_global() {
+        let cli = Cli::parse_from(["agent-graph", "extract", "-vv"]);
+        assert_eq!(cli.verbose, 2);
+        let cli = Cli::parse_from(["agent-graph", "refresh", "--quiet"]);
+        assert!(cli.quiet);
+        assert!(Cli::try_parse_from(["agent-graph", "-q", "-v", "status"]).is_err());
     }
 }

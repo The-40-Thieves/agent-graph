@@ -11,6 +11,7 @@ pub mod git_hooks;
 pub mod hooks_install;
 pub mod host;
 pub mod inventory;
+pub mod logging;
 pub mod manifest;
 pub mod mcp_service;
 pub mod mirror;

@@ -1103,10 +1103,23 @@ impl DocEmbeddings<'_> {
                         self.computed += 1;
                     }
                 }
-                _ => {
+                other => {
+                    match other {
+                        Err(err) => {
+                            tracing::warn!("embedding {} documents failed: {err}", chunk.len())
+                        }
+                        Ok(vecs) => tracing::warn!(
+                            "the embedder returned {} vectors for {} documents",
+                            vecs.len(),
+                            chunk.len()
+                        ),
+                    }
                     batches_failed += 1;
                     consecutive_failures += 1;
                     if consecutive_failures >= 3 {
+                        tracing::warn!(
+                            "stopped embedding after 3 failed batches; search falls back to BM25 for the rest"
+                        );
                         break;
                     }
                 }
@@ -3207,6 +3220,9 @@ pub fn search_index(
         (Vec::new(), None)
     };
     let semantic_fallback = semantic_reason.is_some();
+    if let Some(reason) = &semantic_reason {
+        tracing::debug!("semantic search unavailable: {reason}");
+    }
 
     let (mode_applied, raw_hits, final_terms) =
         if matches!(mode_req.as_str(), "semantic" | "hybrid") && !semantic_fallback {

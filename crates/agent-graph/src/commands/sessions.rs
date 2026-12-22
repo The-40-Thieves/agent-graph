@@ -260,8 +260,8 @@ pub(crate) fn resolve_export_password(
         return Ok(Some(pwd));
     }
     if let Some(pwd) = password {
-        eprintln!(
-            "warning: --password shows in process listings and stays in shell history; prefer \
+        tracing::warn!(
+            "--password shows in process listings and stays in shell history; prefer \
              {EXPORT_PASSWORD_ENV} with --encrypt, --password-stdin, or the prompt"
         );
         return Ok(Some(pwd));
