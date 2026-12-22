@@ -1,0 +1,4 @@
+# Mechanical formatting commits. GitHub skips these in blame; locally run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# style: apply rustfmt to the whole workspace (THE-2066)
+f393328b64f3ad88c5a1129fdb184cc667df156d

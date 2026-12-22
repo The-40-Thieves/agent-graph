@@ -72,19 +72,98 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --workspace -j 2
 
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+
+      - name: Advisories, licenses, bans and sources
+        run: cargo deny --locked check
+
+  msrv:
+    name: msrv (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Keep in step with rust-version in Cargo.toml. `cargo +1.89` wins over
+      # rust-toolchain.toml, which pins stable for everything else.
+      - name: Install Rust 1.89
+        run: rustup toolchain install 1.89 --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: msrv
+
+      - name: Check on the minimum supported Rust
+        run: cargo +1.89 check --workspace --all-targets --locked
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: coverage
+
+      - name: Measure coverage
+        run: |
+          cargo llvm-cov --workspace --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          { echo '### Coverage'; echo '```'; cat coverage-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 14
+
   ci:
     name: ci
     runs-on: ubuntu-latest
-    needs: [clippy, test]
+    needs: [clippy, test, fmt, deny, msrv]
     if: always()
     steps:
       - name: Require all matrix jobs to succeed
         env:
-          CLIPPY_RESULT: ${{ needs.clippy.result }}
-          TEST_RESULT: ${{ needs.test.result }}
+          RESULTS: >-
+            clippy=${{ needs.clippy.result }}
+            test=${{ needs.test.result }}
+            fmt=${{ needs.fmt.result }}
+            deny=${{ needs.deny.result }}
+            msrv=${{ needs.msrv.result }}
         run: |
-          if [ "$CLIPPY_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ]; then
-            echo "Matrix check failed: clippy=$CLIPPY_RESULT test=$TEST_RESULT" >&2
-            exit 1
-          fi
-          echo "All matrix checks succeeded: clippy=$CLIPPY_RESULT test=$TEST_RESULT"
+          failed=0
+          for r in $RESULTS; do
+            [ "${r#*=}" = success ] || { echo "Check failed: $r" >&2; failed=1; }
+          done
+          [ "$failed" = 0 ] || exit 1
+          echo "All checks succeeded: $RESULTS"
