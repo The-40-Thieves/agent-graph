@@ -278,7 +278,9 @@ fn is_local_zero_rated_model(raw_model: &str) -> bool {
 fn is_openai_cached_inclusive(model: Option<&str>, agent: &str) -> bool {
     let m = model.unwrap_or("").trim().to_ascii_lowercase();
     let base = m.rsplit('/').next().unwrap_or(&m);
+    // Qwen Code records Gemini-style usage, whose `promptTokenCount` includes cached tokens.
     agent == "codex"
+        || agent == "qwen"
         || base.starts_with("gpt-")
         || base.starts_with("o1")
         || base.starts_with("o3")
@@ -2037,4 +2039,21 @@ pub fn render_weekly_digest_markdown(report: &AnalyticsReport, window_days: u32)
     }
 
     out
+}
+
+#[cfg(test)]
+mod cache_inclusive_tests {
+    use super::*;
+
+    #[test]
+    fn qwen_prompt_tokens_already_include_cached_tokens() {
+        assert_eq!(
+            normalized_prompt_tokens("qwen", Some("qwen3-coder-plus"), 1200, 0, 800),
+            1200
+        );
+        assert_eq!(
+            normalized_prompt_tokens("claude_code", Some("claude-opus-4"), 1200, 0, 800),
+            2000
+        );
+    }
 }
