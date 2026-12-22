@@ -327,7 +327,18 @@ fn record_tool_call(
             touch_seen,
         );
     }
-    if let Some(raw_text) = preview_src {
+    // A shell call's paths come from its command line alone: its other arguments, such as
+    // Windsurf's `Cwd`, name a working directory, not a file the command touched.
+    let shell_command = (tool_class == "shell")
+        .then(|| {
+            args.and_then(|a| {
+                ["CommandLine", "command", "cmd"]
+                    .into_iter()
+                    .find_map(|k| a.get(k).and_then(Value::as_str))
+            })
+        })
+        .flatten();
+    if let Some(raw_text) = shell_command.or(preview_src) {
         let how_src = if tool_class == "shell" {
             "shell"
         } else {

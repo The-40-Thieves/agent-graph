@@ -333,7 +333,7 @@
         "agent": "chat_export",
         "path": "docs/ARCHITECTURE.md",
         "path_key": "docs/architecture.md",
-        "op": "write",
+        "op": "unknown",
         "collection_method": "prose",
         "fidelity": "inferred",
         "ts": "2026-11-22T10:00:00",
