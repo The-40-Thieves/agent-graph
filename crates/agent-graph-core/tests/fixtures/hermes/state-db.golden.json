@@ -4,7 +4,7 @@
     "sessions": [
       {
         "session_id": "<session-1>",
-        "thread_id": "<session-2>",
+        "thread_id": "<session-1>",
         "agent": "hermes",
         "source_path": "<ROOT>/state.db",
         "title": "Add retry to fetch client",
@@ -25,8 +25,8 @@
         "workspace_original": "/work/demo-repo"
       },
       {
-        "session_id": "<session-3>",
-        "thread_id": "<session-4>",
+        "session_id": "<session-2>",
+        "thread_id": "<session-1>",
         "agent": "hermes",
         "source_path": "<ROOT>/state.db",
         "title": null,
@@ -49,7 +49,7 @@
     ],
     "steps": [
       {
-        "step_id": "<step-5>",
+        "step_id": "<step-3>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 0,
@@ -64,11 +64,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-6>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 1,
-        "prev_step_id": "<step-5>",
+        "prev_step_id": "<step-3>",
         "native_id": "2",
         "replay": false,
         "role": "assistant",
@@ -84,26 +84,26 @@
         }
       },
       {
-        "step_id": "<step-7>",
+        "step_id": "<step-5>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 2,
-        "prev_step_id": "<step-6>",
+        "prev_step_id": "<step-4>",
         "native_id": "3",
         "replay": false,
         "role": "tool",
         "kind": "tool",
-        "ts": "2026-12-17T10:00:05.400000095",
+        "ts": "2026-12-17T10:00:05.400",
         "text_len": 49,
         "text": "pub fn fetch(url: &str) -> Result<String> { ... }",
         "usage": null
       },
       {
-        "step_id": "<step-8>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 3,
-        "prev_step_id": "<step-7>",
+        "prev_step_id": "<step-5>",
         "native_id": "4",
         "replay": false,
         "role": "assistant",
@@ -119,26 +119,26 @@
         }
       },
       {
-        "step_id": "<step-9>",
+        "step_id": "<step-7>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 4,
-        "prev_step_id": "<step-8>",
+        "prev_step_id": "<step-6>",
         "native_id": "5",
         "replay": false,
         "role": "tool",
         "kind": "tool",
-        "ts": "2026-12-17T10:00:30.299999952",
+        "ts": "2026-12-17T10:00:30.300",
         "text_len": 43,
         "text": "{\"success\": true, \"diff\": \"1 hunk applied\"}",
         "usage": null
       },
       {
-        "step_id": "<step-10>",
+        "step_id": "<step-8>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "seq": 5,
-        "prev_step_id": "<step-9>",
+        "prev_step_id": "<step-7>",
         "native_id": "6",
         "replay": false,
         "role": "assistant",
@@ -154,8 +154,8 @@
         }
       },
       {
-        "step_id": "<step-11>",
-        "session_id": "<session-3>",
+        "step_id": "<step-9>",
+        "session_id": "<session-2>",
         "agent": "hermes",
         "seq": 0,
         "prev_step_id": null,
@@ -169,11 +169,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-12>",
-        "session_id": "<session-3>",
+        "step_id": "<step-10>",
+        "session_id": "<session-2>",
         "agent": "hermes",
         "seq": 1,
-        "prev_step_id": "<step-11>",
+        "prev_step_id": "<step-9>",
         "native_id": "8",
         "replay": false,
         "role": "assistant",
@@ -191,9 +191,9 @@
     ],
     "tool_calls": [
       {
-        "call_id": "<call-13>",
+        "call_id": "<call-11>",
         "native_call_id": "call_r1",
-        "step_id": "<step-6>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "tool_class": "read",
@@ -205,9 +205,9 @@
         "arg_preview": "{\"path\": \"src/fetch.rs\"}"
       },
       {
-        "call_id": "<call-14>",
+        "call_id": "<call-12>",
         "native_call_id": "call_p1",
-        "step_id": "<step-8>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "tool_class": "edit",
@@ -221,8 +221,8 @@
     ],
     "file_touches": [
       {
-        "call_id": "<call-13>",
-        "step_id": "<step-6>",
+        "call_id": "<call-11>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "path": "/work/demo-repo/src/fetch.rs",
@@ -238,8 +238,8 @@
         "path_original": null
       },
       {
-        "call_id": "<call-14>",
-        "step_id": "<step-8>",
+        "call_id": "<call-12>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "hermes",
         "path": "/work/demo-repo/src/fetch.rs",

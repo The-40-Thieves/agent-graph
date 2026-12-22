@@ -220,7 +220,7 @@
         "model": "claude-opus-4-8",
         "parent_session_id": null,
         "is_subagent": false,
-        "n_steps": 14,
+        "n_steps": 12,
         "n_tool_calls": 5,
         "cli_version": "2.0.14",
         "source_pruned": false,
@@ -236,21 +236,6 @@
         "agent": "claude_code",
         "seq": 0,
         "prev_step_id": null,
-        "native_id": null,
-        "replay": false,
-        "role": "event",
-        "kind": "summary",
-        "ts": null,
-        "text_len": 0,
-        "text": null,
-        "usage": null
-      },
-      {
-        "step_id": "<step-12>",
-        "session_id": "<session-2>",
-        "agent": "claude_code",
-        "seq": 1,
-        "prev_step_id": null,
         "native_id": "u0000000-0000-4000-8000-000000000001",
         "replay": false,
         "role": "user",
@@ -261,26 +246,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-13>",
+        "step_id": "<step-12>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 2,
-        "prev_step_id": null,
-        "native_id": null,
-        "replay": false,
-        "role": "event",
-        "kind": "ai-title",
-        "ts": null,
-        "text_len": 0,
-        "text": null,
-        "usage": null
-      },
-      {
-        "step_id": "<step-14>",
-        "session_id": "<session-2>",
-        "agent": "claude_code",
-        "seq": 3,
-        "prev_step_id": "<step-12>",
+        "seq": 1,
+        "prev_step_id": "<step-11>",
         "native_id": "a0000000-0000-4000-8000-000000000001",
         "replay": false,
         "role": "assistant",
@@ -296,11 +266,11 @@
         }
       },
       {
-        "step_id": "<step-15>",
+        "step_id": "<step-13>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 4,
-        "prev_step_id": "<step-14>",
+        "seq": 2,
+        "prev_step_id": "<step-12>",
         "native_id": "u0000000-0000-4000-8000-000000000002",
         "replay": false,
         "role": "user",
@@ -311,11 +281,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-16>",
+        "step_id": "<step-14>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 5,
-        "prev_step_id": "<step-15>",
+        "seq": 3,
+        "prev_step_id": "<step-13>",
         "native_id": "a0000000-0000-4000-8000-000000000002",
         "replay": false,
         "role": "assistant",
@@ -331,11 +301,11 @@
         }
       },
       {
-        "step_id": "<step-17>",
+        "step_id": "<step-15>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 6,
-        "prev_step_id": "<step-16>",
+        "seq": 4,
+        "prev_step_id": "<step-14>",
         "native_id": "u0000000-0000-4000-8000-000000000003",
         "replay": false,
         "role": "user",
@@ -346,11 +316,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-18>",
+        "step_id": "<step-16>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 7,
-        "prev_step_id": "<step-17>",
+        "seq": 5,
+        "prev_step_id": "<step-15>",
         "native_id": "a0000000-0000-4000-8000-000000000003",
         "replay": false,
         "role": "assistant",
@@ -366,11 +336,11 @@
         }
       },
       {
-        "step_id": "<step-19>",
+        "step_id": "<step-17>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 8,
-        "prev_step_id": "<step-18>",
+        "seq": 6,
+        "prev_step_id": "<step-16>",
         "native_id": "u0000000-0000-4000-8000-000000000004",
         "replay": false,
         "role": "user",
@@ -381,11 +351,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-20>",
+        "step_id": "<step-18>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 9,
-        "prev_step_id": "<step-19>",
+        "seq": 7,
+        "prev_step_id": "<step-17>",
         "native_id": "a0000000-0000-4000-8000-000000000004",
         "replay": false,
         "role": "assistant",
@@ -401,11 +371,11 @@
         }
       },
       {
-        "step_id": "<step-21>",
+        "step_id": "<step-19>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 10,
-        "prev_step_id": "<step-20>",
+        "seq": 8,
+        "prev_step_id": "<step-18>",
         "native_id": "u0000000-0000-4000-8000-000000000005",
         "replay": false,
         "role": "user",
@@ -416,11 +386,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-22>",
+        "step_id": "<step-20>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 11,
-        "prev_step_id": "<step-21>",
+        "seq": 9,
+        "prev_step_id": "<step-19>",
         "native_id": "a0000000-0000-4000-8000-000000000005",
         "replay": false,
         "role": "assistant",
@@ -436,11 +406,11 @@
         }
       },
       {
-        "step_id": "<step-23>",
+        "step_id": "<step-21>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 12,
-        "prev_step_id": "<step-22>",
+        "seq": 10,
+        "prev_step_id": "<step-20>",
         "native_id": "u0000000-0000-4000-8000-000000000006",
         "replay": false,
         "role": "user",
@@ -451,11 +421,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-24>",
+        "step_id": "<step-22>",
         "session_id": "<session-2>",
         "agent": "claude_code",
-        "seq": 13,
-        "prev_step_id": "<step-23>",
+        "seq": 11,
+        "prev_step_id": "<step-21>",
         "native_id": "a0000000-0000-4000-8000-000000000006",
         "replay": false,
         "role": "assistant",
@@ -473,9 +443,9 @@
     ],
     "tool_calls": [
       {
-        "call_id": "<call-25>",
+        "call_id": "<call-23>",
         "native_call_id": "toolu_demo_001",
-        "step_id": "<step-14>",
+        "step_id": "<step-12>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "tool_class": "read",
@@ -487,9 +457,9 @@
         "arg_preview": "{\"file_path\": \"/work/demo-repo/src/lib.rs\"}"
       },
       {
-        "call_id": "<call-26>",
+        "call_id": "<call-24>",
         "native_call_id": "toolu_demo_002",
-        "step_id": "<step-16>",
+        "step_id": "<step-14>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "tool_class": "subagent",
@@ -501,9 +471,9 @@
         "arg_preview": "{\"description\": \"Find parser tests\", \"prompt\": \"List the tests that cover tokens() in tests/\", \"subagent_type\": \"Explore\"}"
       },
       {
-        "call_id": "<call-27>",
+        "call_id": "<call-25>",
         "native_call_id": "toolu_demo_003",
-        "step_id": "<step-18>",
+        "step_id": "<step-16>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "tool_class": "edit",
@@ -515,9 +485,9 @@
         "arg_preview": "{\"file_path\": \"/work/demo-repo/src/lib.rs\", \"old_string\": \"0..n - 1\", \"new_string\": \"0..n\"}"
       },
       {
-        "call_id": "<call-28>",
+        "call_id": "<call-26>",
         "native_call_id": "toolu_demo_004",
-        "step_id": "<step-20>",
+        "step_id": "<step-18>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "tool_class": "shell",
@@ -529,9 +499,9 @@
         "arg_preview": "{\"command\": \"cargo test --test parser\", \"description\": \"Run parser tests\"}"
       },
       {
-        "call_id": "<call-29>",
+        "call_id": "<call-27>",
         "native_call_id": "toolu_demo_005",
-        "step_id": "<step-22>",
+        "step_id": "<step-20>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "tool_class": "search",
@@ -545,8 +515,8 @@
     ],
     "file_touches": [
       {
-        "call_id": "<call-25>",
-        "step_id": "<step-14>",
+        "call_id": "<call-23>",
+        "step_id": "<step-12>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "path": "/work/demo-repo/src/lib.rs",
@@ -562,8 +532,8 @@
         "path_original": null
       },
       {
-        "call_id": "<call-27>",
-        "step_id": "<step-18>",
+        "call_id": "<call-25>",
+        "step_id": "<step-16>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "path": "/work/demo-repo/src/lib.rs",
@@ -579,8 +549,8 @@
         "path_original": null
       },
       {
-        "call_id": "<call-29>",
-        "step_id": "<step-22>",
+        "call_id": "<call-27>",
+        "step_id": "<step-20>",
         "session_id": "<session-2>",
         "agent": "claude_code",
         "path": "/work/demo-repo/tests",

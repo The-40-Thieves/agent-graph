@@ -4,7 +4,7 @@
     "sessions": [
       {
         "session_id": "<session-1>",
-        "thread_id": "<session-2>",
+        "thread_id": "<session-1>",
         "agent": "muse",
         "source_path": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/session.jsonl",
         "title": null,
@@ -27,7 +27,7 @@
     ],
     "steps": [
       {
-        "step_id": "<step-3>",
+        "step_id": "<step-2>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 0,
@@ -42,11 +42,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-4>",
+        "step_id": "<step-3>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 1,
-        "prev_step_id": "<step-3>",
+        "prev_step_id": "<step-2>",
         "native_id": "4",
         "replay": false,
         "role": "assistant",
@@ -57,11 +57,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-5>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 2,
-        "prev_step_id": "<step-4>",
+        "prev_step_id": "<step-3>",
         "native_id": "5",
         "replay": false,
         "role": "assistant",
@@ -72,11 +72,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-6>",
+        "step_id": "<step-5>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 3,
-        "prev_step_id": "<step-5>",
+        "prev_step_id": "<step-4>",
         "native_id": "7",
         "replay": false,
         "role": "tool",
@@ -87,11 +87,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-7>",
+        "step_id": "<step-6>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 4,
-        "prev_step_id": "<step-6>",
+        "prev_step_id": "<step-5>",
         "native_id": "8",
         "replay": false,
         "role": "assistant",
@@ -102,11 +102,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-8>",
+        "step_id": "<step-7>",
         "session_id": "<session-1>",
         "agent": "muse",
         "seq": 5,
-        "prev_step_id": "<step-7>",
+        "prev_step_id": "<step-6>",
         "native_id": "9",
         "replay": false,
         "role": "event",
@@ -124,9 +124,9 @@
     ],
     "tool_calls": [
       {
-        "call_id": "<call-9>",
+        "call_id": "<call-8>",
         "native_call_id": "mc-1",
-        "step_id": "<step-5>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "muse",
         "tool_class": "read",
@@ -138,9 +138,9 @@
         "arg_preview": "{\"file_path\": \"src/lexer.rs\"}"
       },
       {
-        "call_id": "<call-10>",
+        "call_id": "<call-9>",
         "native_call_id": "mc-2",
-        "step_id": "<step-5>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "muse",
         "tool_class": "shell",
@@ -154,8 +154,8 @@
     ],
     "file_touches": [
       {
-        "call_id": "<call-9>",
-        "step_id": "<step-5>",
+        "call_id": "<call-8>",
+        "step_id": "<step-4>",
         "session_id": "<session-1>",
         "agent": "muse",
         "path": "/work/demo-repo/src/lexer.rs",
@@ -180,15 +180,15 @@
     "file": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/subagents/sub-ms-91ab.jsonl",
     "sessions": [
       {
-        "session_id": "<session-11>",
-        "thread_id": "<session-12>",
+        "session_id": "<session-10>",
+        "thread_id": "<session-1>",
         "agent": "muse",
         "source_path": "<ROOT>/sessions/2026/12/17/ms-7c1f2e3d/subagents/sub-ms-91ab.jsonl",
         "title": null,
         "started_at": "2026-12-17T12:00:01.200",
         "ended_at": "2026-12-17T12:00:01.500",
-        "project": null,
-        "project_key": null,
+        "project": "/work/demo-repo",
+        "project_key": "/work/demo-repo",
         "git_branch": null,
         "model": null,
         "parent_session_id": "<session-1>",
@@ -199,13 +199,13 @@
         "source_pruned": false,
         "source_id": null,
         "source_kind": null,
-        "workspace_original": null
+        "workspace_original": "/work/demo-repo"
       }
     ],
     "steps": [
       {
-        "step_id": "<step-13>",
-        "session_id": "<session-11>",
+        "step_id": "<step-11>",
+        "session_id": "<session-10>",
         "agent": "muse",
         "seq": 0,
         "prev_step_id": null,
@@ -219,11 +219,11 @@
         "usage": null
       },
       {
-        "step_id": "<step-14>",
-        "session_id": "<session-11>",
+        "step_id": "<step-12>",
+        "session_id": "<session-10>",
         "agent": "muse",
         "seq": 1,
-        "prev_step_id": "<step-13>",
+        "prev_step_id": "<step-11>",
         "native_id": "2",
         "replay": false,
         "role": "assistant",
@@ -238,11 +238,11 @@
     "file_touches": [
       {
         "call_id": null,
-        "step_id": "<step-13>",
-        "session_id": "<session-11>",
+        "step_id": "<step-11>",
+        "session_id": "<session-10>",
         "agent": "muse",
-        "path": "src/lexer.rs",
-        "path_key": "src/lexer.rs",
+        "path": "/work/demo-repo/src/lexer.rs",
+        "path_key": "/work/demo-repo/src/lexer.rs",
         "op": "unknown",
         "collection_method": "prose",
         "fidelity": "inferred",
