@@ -178,8 +178,7 @@ fn cases() -> Vec<(String, PathBuf)> {
 
 /// Adapters with no fixture yet, each for a stated reason. A fixture has to follow the real
 /// upstream format, and for these the adapter does not read that format yet, so a fixture
-/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed
-/// (qwen: THE-2088).
+/// would pin a shape the harness never writes. Remove an entry once its adapter is fixed.
 const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 #[test]
