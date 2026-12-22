@@ -146,7 +146,8 @@ fn stdio_handshake_tool_list_and_calls_then_clean_exit() {
         json!({"name": "describe_surface", "arguments": {}}),
     );
     let surface: Value = serde_json::from_str(&tool_text(&surface)).expect("JSON tool output");
-    assert!(surface.is_object());
+    assert_eq!(surface["ok"], true, "describe_surface failed: {surface}");
+    assert_eq!(surface["data"]["surface"], "agent-graph-mcp");
 
     // An empty store answers with a structured response rather than crashing the server.
     let status = server.request(
@@ -155,7 +156,8 @@ fn stdio_handshake_tool_list_and_calls_then_clean_exit() {
         json!({"name": "graph_status", "arguments": {}}),
     );
     let status: Value = serde_json::from_str(&tool_text(&status)).expect("JSON tool output");
-    assert!(status.is_object());
+    assert_eq!(status["ok"], true, "graph_status failed: {status}");
+    assert_eq!(status["data"]["database_ready"], false);
 
     let unknown = server.request(
         5,
