@@ -293,9 +293,10 @@ pub(crate) fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCo
         println!("{md}");
     }
     if resp.meta.truncated {
-        eprintln!(
+        tracing::info!(
             "(truncated to ~{} tokens; fields={:?})",
-            resp.meta.estimated_tokens, resp.meta.truncated_fields
+            resp.meta.estimated_tokens,
+            resp.meta.truncated_fields
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -435,7 +436,7 @@ pub(crate) fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
             .unwrap_or_else(|| load_ops_config(&out_dir).map_or(900, |c| c.stale_threshold_secs));
         let outcome = maybe_spawn_stale_refresh(&out_dir, threshold, None);
         if outcome.spawned && !args.json {
-            eprintln!("note: {}", outcome.reason);
+            tracing::info!("note: {}", outcome.reason);
         }
     }
 
