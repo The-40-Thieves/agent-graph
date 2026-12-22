@@ -26,6 +26,7 @@ All notable changes to agent-graph are recorded here. The format follows [Keep a
 
 ### Fixed
 
+- Qwen Code: current chats store Gemini-style `message.parts`, which were not read, so sessions had steps with no text and no tool calls. Text, `functionCall` tool calls (with the files they touch), `functionResponse` results and their success, `usageMetadata` token counts, the git branch and the CLI version are now read, and `model` turns count as `assistant`. The derivation version is now 3, so the next extract rebuilds the database once.
 - Codex: message, reasoning and tool-call text from current rollouts (`input_text`, `output_text`, `summary_text` blocks, and `function_call` `arguments`) was dropped. The derivation version is now 2, so the next extract rebuilds the database once.
 
 ## [0.1.1] - 2026-12-22
