@@ -285,8 +285,10 @@ impl PriorModes {
 /// An explicit `--text` or `--redaction` decides the mode. With neither flag, an existing
 /// graph keeps the modes it was built with, so a scheduled `refresh` never stores text that a
 /// `--text none` build left out, and never redacts what a `--redaction off` build kept.
-/// A new graph, or a mode the old manifest does not record, falls back to the ops config's
-/// redaction mode and redacted text. Refuses flag combinations that contradict each other.
+/// A new graph, or a mode the old manifest does not record, falls back as before: redaction
+/// to the ops config's mode (or off, when the recorded text mode is raw), and text to raw
+/// when redaction is off and to redacted otherwise. Refuses flag combinations that
+/// contradict each other.
 pub(crate) fn resolve_text_and_redaction(
     args: &ExtractArgs,
     configured: RedactionMode,
@@ -337,9 +339,6 @@ pub(crate) fn resolve_text_and_redaction(
         && args.text.is_some()
     {
         bail!("conflicting flags: --redaction full cannot be combined with --text raw");
-    }
-    if (text_mode == TextMode::Raw || redaction_mode == RedactionMode::Off) && !args.quiet {
-        tracing::warn!("redaction=off / text=raw keeps unredacted credentials in DuckDB.");
     }
     Ok((redaction_mode, text_mode))
 }
@@ -604,16 +603,9 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     let ops_cfg = load_ops_config(&out_dir)?;
-    let prior_modes = PriorModes::of_existing_graph(&db_path, &manifest_path);
-    let (redaction_mode, text_mode) =
-        resolve_text_and_redaction(&args, ops_cfg.redaction_mode, prior_modes)?;
-    if args.text.is_none() && args.redaction.is_none() && prior_modes.is_some() {
-        tracing::debug!(
-            "keeping the existing graph's modes: text={}, redaction={}",
-            text_mode.as_manifest_str(),
-            redaction_mode.as_str()
-        );
-    }
+    // Refuse contradictory flags before waiting for the writer lock; the modes themselves are
+    // resolved below, once this run holds the lock.
+    resolve_text_and_redaction(&args, ops_cfg.redaction_mode, None)?;
 
     let mut excluded_set: BTreeSet<String> = ops_cfg.excluded_agents.into_iter().collect();
     for raw_excl in &args.exclude_agents {
@@ -640,6 +632,22 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             "Restored {} from {}, left by an interrupted database swap.",
             db_path.display(),
             backup.display()
+        );
+    }
+
+    // Read the graph's modes only now: under the writer lock, so a mode change by an extract
+    // this run waited for is seen, and after recovery, so a restored database keeps its modes.
+    let prior_modes = PriorModes::of_existing_graph(&db_path, &manifest_path);
+    let (redaction_mode, text_mode) =
+        resolve_text_and_redaction(&args, ops_cfg.redaction_mode, prior_modes)?;
+    if (text_mode == TextMode::Raw || redaction_mode == RedactionMode::Off) && !args.quiet {
+        tracing::warn!("redaction=off / text=raw keeps unredacted credentials in DuckDB.");
+    }
+    if args.text.is_none() && args.redaction.is_none() && prior_modes.is_some() {
+        tracing::debug!(
+            "keeping the existing graph's modes: text={}, redaction={}",
+            text_mode.as_manifest_str(),
+            redaction_mode.as_str()
         );
     }
 
@@ -1682,6 +1690,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(got, (RedactionMode::Off, TextMode::TieredRedacted));
+            // Nothing recorded and redaction off in the ops config: raw text, as documented.
+            let got = resolve_text_and_redaction(
+                &args(None, None),
+                RedactionMode::Off,
+                prior(None, None),
+            )
+            .unwrap();
+            assert_eq!(got, (RedactionMode::Off, TextMode::Raw));
             let got = resolve_text_and_redaction(
                 &args(None, None),
                 RedactionMode::Full,
