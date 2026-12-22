@@ -18,7 +18,7 @@ use chrono::{DateTime, NaiveDateTime};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
@@ -483,15 +483,30 @@ pub fn add_touch(
         return;
     };
     let key = path_key(&norm);
-    let dedupe = (key.clone(), op.to_string());
-    if !seen.insert(dedupe) {
-        return;
-    }
     let fidelity = if method == "tool_arg" || method == "header" {
         "observed"
     } else {
         "inferred"
     };
+    let dedupe = (key.clone(), op.to_string());
+    if !seen.insert(dedupe) {
+        // A touch a tool call recorded outranks the same touch guessed from prose earlier:
+        // upgrade the guessed row in place rather than drop the recorded one.
+        if fidelity == "observed"
+            && let Some(row) = emit
+                .file_touches
+                .iter_mut()
+                .find(|r| r.path_key == key && r.op == op && r.fidelity == "inferred")
+        {
+            row.call_id = call_id.map(ToString::to_string);
+            row.step_id = step_id.map(ToString::to_string);
+            row.path = norm;
+            row.collection_method = method.to_string();
+            row.fidelity = fidelity.to_string();
+            row.ts = ts;
+        }
+        return;
+    }
     emit.file_touches.push(FileTouchRow {
         call_id: call_id.map(ToString::to_string),
         step_id: step_id.map(ToString::to_string),
@@ -507,34 +522,53 @@ pub fn add_touch(
     });
 }
 
-/// Anchor relative file-touch paths to `project`, downgrading rewritten rows to `inferred`.
+/// Anchor relative file-touch paths to `project`, downgrading rewritten rows to `inferred`,
+/// then dedupe the touches (see [`dedupe_touches`]).
 pub fn resolve_relative(emit: &mut Emit, project: Option<&str>) {
-    let Some(project) = project else {
-        return;
-    };
-    if project.is_empty() {
-        return;
-    }
-    let root = project.trim_end_matches('/');
-    let abs_drive = abs_drive_re();
-    for record in &mut emit.file_touches {
-        if record.path.starts_with('/') || abs_drive.is_match(&record.path) {
-            continue;
+    if let Some(project) = project.filter(|p| !p.is_empty()) {
+        let root = project.trim_end_matches('/');
+        let abs_drive = abs_drive_re();
+        for record in &mut emit.file_touches {
+            if record.path.starts_with('/') || abs_drive.is_match(&record.path) {
+                continue;
+            }
+            let rel = record.path.strip_prefix("./").unwrap_or(&record.path);
+            record.path = format!("{root}/{rel}");
+            record.path_key = path_key(&record.path);
+            record.fidelity = "inferred".to_string();
         }
-        let rel = record.path.strip_prefix("./").unwrap_or(&record.path);
-        record.path = format!("{root}/{rel}");
-        record.path_key = path_key(&record.path);
-        record.fidelity = "inferred".to_string();
     }
+    dedupe_touches(emit);
+}
 
-    let mut deduped = Vec::with_capacity(emit.file_touches.len());
-    let mut seen = HashSet::new();
+/// One row per (path, op), preferring a row a tool call recorded over one guessed from text.
+/// A guessed row with op `unknown` is dropped when the same path has a row with a known op:
+/// it adds nothing but noise next to the read or edit that names the file.
+pub fn dedupe_touches(emit: &mut Emit) {
+    let mut deduped: Vec<FileTouchRow> = Vec::with_capacity(emit.file_touches.len());
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
     for record in emit.file_touches.drain(..) {
         let key = (record.path_key.clone(), record.op.clone());
-        if seen.insert(key) {
-            deduped.push(record);
+        match index.get(&key) {
+            // Keep the first row, unless only a later one was recorded by a tool call.
+            Some(&i) if deduped[i].fidelity != "observed" && record.fidelity == "observed" => {
+                deduped[i] = record;
+            }
+            Some(_) => {}
+            None => {
+                index.insert(key, deduped.len());
+                deduped.push(record);
+            }
         }
     }
+    let known: HashSet<String> = deduped
+        .iter()
+        .filter(|r| r.op != "unknown")
+        .map(|r| r.path_key.clone())
+        .collect();
+    deduped.retain(|r| {
+        !(r.op == "unknown" && r.fidelity == "inferred" && known.contains(&r.path_key))
+    });
     emit.file_touches = deduped;
 }
 
@@ -932,6 +966,9 @@ pub fn add_structured_arg_touches(
     let Some(obj) = args.as_object() else {
         return;
     };
+    // A search or listing names a directory more often than a file (`grep` with
+    // `path: "tests"`); only a path with an extension is taken as a file there.
+    let dir_scoped = matches!(op_hint, "search" | "list");
     for key in [
         "file_path",
         "filePath",
@@ -939,9 +976,14 @@ pub fn add_structured_arg_touches(
         "notebook_path",
         "TargetFile",
         "AbsolutePath",
+        "absolute_path",
+        "absolutePath",
         "target_file",
     ] {
         if let Some(p) = obj.get(key).and_then(Value::as_str) {
+            if dir_scoped && !last_segment_has_ext(p) {
+                continue;
+            }
             add_touch(
                 emit,
                 Some(p),
@@ -956,6 +998,16 @@ pub fn add_structured_arg_touches(
             );
         }
     }
+}
+
+/// Whether the last segment of `p` has a file extension (`lib.rs`, not `tests` or `.github`).
+fn last_segment_has_ext(p: &str) -> bool {
+    let last = p
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    last.rfind('.').is_some_and(|i| i > 0 && i + 1 < last.len())
 }
 
 /// Sort paths using platform-native ordering matching Python's `sorted(Path)` on Windows/POSIX.
@@ -1069,5 +1121,76 @@ mod read_cap_tests {
         let err = read_capped_to_string(&path, 10).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(read_capped_bytes(&path, 10).unwrap(), b"ok \xff");
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    fn touch(
+        emit: &mut Emit,
+        seen: &mut HashSet<(String, String)>,
+        path: &str,
+        op: &str,
+        how: &str,
+    ) {
+        add_touch(emit, Some(path), op, how, None, None, "s", "a", None, seen);
+    }
+
+    #[test]
+    fn a_recorded_touch_outranks_the_same_touch_guessed_earlier() {
+        let mut emit = Emit::default();
+        let mut seen = HashSet::new();
+        touch(&mut emit, &mut seen, "/repo/src/lib.rs", "read", "prose");
+        touch(&mut emit, &mut seen, "/repo/src/lib.rs", "read", "tool_arg");
+        assert_eq!(emit.file_touches.len(), 1);
+        assert_eq!(emit.file_touches[0].fidelity, "observed");
+        assert_eq!(emit.file_touches[0].collection_method, "tool_arg");
+    }
+
+    #[test]
+    fn a_guessed_unknown_touch_is_dropped_beside_a_known_op() {
+        let mut emit = Emit::default();
+        let mut seen = HashSet::new();
+        touch(&mut emit, &mut seen, "/repo/src/lib.rs", "unknown", "prose");
+        touch(&mut emit, &mut seen, "/repo/src/lib.rs", "edit", "tool_arg");
+        touch(
+            &mut emit,
+            &mut seen,
+            "/repo/src/main.rs",
+            "unknown",
+            "prose",
+        );
+        resolve_relative(&mut emit, None);
+        let mut rows: Vec<(&str, &str)> = emit
+            .file_touches
+            .iter()
+            .map(|r| (r.path.as_str(), r.op.as_str()))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("/repo/src/lib.rs", "edit"),
+                ("/repo/src/main.rs", "unknown")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_directory_argument_is_not_a_file_touch() {
+        let mut emit = Emit::default();
+        let mut seen = HashSet::new();
+        let args = serde_json::json!({"pattern": "x", "path": "tests"});
+        add_structured_arg_touches(
+            &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+        );
+        assert!(emit.file_touches.is_empty());
+        let args = serde_json::json!({"path": "src/lib.rs", "absolute_path": "/repo/README.md"});
+        add_structured_arg_touches(
+            &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+        );
+        assert_eq!(emit.file_touches.len(), 2);
     }
 }

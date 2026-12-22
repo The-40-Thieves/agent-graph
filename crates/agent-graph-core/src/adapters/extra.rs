@@ -424,7 +424,7 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                     n_tools += 1;
                     add_structured_arg_touches(
                         input_val,
-                        "unknown",
+                        crate::paths::class_op(tclass),
                         Some(&call_id),
                         Some(&step_id),
                         &session_id,
@@ -746,7 +746,7 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
                 n_tools += 1;
                 add_structured_arg_touches(
                     args_val,
-                    "unknown",
+                    crate::paths::class_op(tclass),
                     Some(&call_id),
                     Some(&step_id),
                     &session_id,
@@ -977,7 +977,7 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                     n_tools += 1;
                     add_structured_arg_touches(
                         args_val,
-                        "unknown",
+                        crate::paths::class_op(tclass),
                         Some(&call_id),
                         Some(&step_id),
                         &session_id,
@@ -1255,7 +1255,7 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
                     n_tools += 1;
                     add_structured_arg_touches(
                         args_val,
-                        "unknown",
+                        crate::paths::class_op(tclass),
                         Some(&call_id),
                         Some(&step_id),
                         &session_id,
@@ -1402,7 +1402,7 @@ fn push_qwen_call(
     *n_tools += 1;
     add_structured_arg_touches(
         args_val,
-        "unknown",
+        crate::paths::class_op(tclass),
         Some(&call_id),
         Some(step_id),
         session_id,

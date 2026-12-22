@@ -140,6 +140,7 @@ struct PathRegexes {
     js_tool_call: Regex,
     win_abs: FancyRegex,
     posix_abs: FancyRegex,
+    posix_abs_code: FancyRegex,
     rel_file: FancyRegex,
     shell_ops: Vec<(&'static str, Regex)>,
     code_ext_set: HashSet<&'static str>,
@@ -187,6 +188,12 @@ fn rx() -> &'static PathRegexes {
                 r"(?<![\w.])/(?:home|Users|usr|etc|var|opt|srv|mnt|tmp|e|c|d)/{seg}{{2,300}}"
             ))
             .expect("posix_abs"),
+            // Any other absolute POSIX path (`/work/repo/src/lib.rs`) counts when it ends in a
+            // code extension; not after `:` or `/`, so a URL's path does not.
+            posix_abs_code: FancyRegex::new(&format!(
+                r"(?<![\w.:/])/(?:[\w.\-]+/){{1,20}}[\w.\-]+\.(?:{code_alt})\b"
+            ))
+            .expect("posix_abs_code"),
             rel_file: FancyRegex::new(&format!(
                 r"(?<![\w./-])(?:\./)?(?:[\w.\-]+/){{0,8}}[\w.\-]+\.(?:{code_alt})\b"
             ))
@@ -199,7 +206,9 @@ fn rx() -> &'static PathRegexes {
                 ),
                 (
                     "write",
-                    Regex::new(r">>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
+                    // A redirect follows the start, whitespace or a file descriptor (`2>`), so
+                    // the `>` closing an HTML tag such as `<b>` is not taken for one.
+                    Regex::new(r"(?:^|[\s\d])>>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
                 ),
                 (
                     "edit",
@@ -580,6 +589,10 @@ pub fn mine_paths(
     current = next;
     candidates.append(&mut f_posix);
 
+    let (next, mut f_posix_code) = blank_fancy_matches(&current, &r.posix_abs_code, true);
+    current = next;
+    candidates.append(&mut f_posix_code);
+
     for caps in r.quoted.captures_iter(&current) {
         if let Some(m) = caps.get(1) {
             candidates.push(m.as_str().to_string());
@@ -649,10 +662,15 @@ pub fn classify_tool(name: Option<&str>) -> &'static str {
     }
     let key = name.trim().to_lowercase();
     match key.as_str() {
-        "read" | "view_file" => "read",
-        "edit" | "multiedit" | "notebookedit" | "apply_patch" | "edit_file" => "edit",
-        "write" | "code_action" | "write_to_file" => "write",
-        "bash" | "powershell" | "exec_command" | "shell" | "write_stdin" | "run_command" => "shell",
+        // `view` is Copilot CLI's read; `copilot_readfile` is VS Code Copilot's.
+        "read" | "view_file" | "read_file" | "view" | "copilot_readfile" | "read_many_files" => {
+            "read"
+        }
+        "edit" | "multiedit" | "notebookedit" | "apply_patch" | "edit_file" | "patch"
+        | "replace" | "replace_in_file" => "edit",
+        "write" | "code_action" | "write_to_file" | "write_file" => "write",
+        "bash" | "powershell" | "exec_command" | "shell" | "write_stdin" | "run_command"
+        | "execute" | "execute_command" | "run_in_terminal" | "run_shell_command" => "shell",
         "grep" | "glob" | "grep_search" | "find" => "search",
         "task" | "agent" | "spawn_agent" | "wait_agent" | "invoke_subagent" => "subagent",
         "webfetch" | "websearch" | "web__run" | "search_web" | "browser_action" => "web",
@@ -683,6 +701,47 @@ pub fn class_op(tool_class: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_tool_names_get_a_class() {
+        for (name, class) in [
+            ("read_file", "read"),
+            ("copilot_readFile", "read"),
+            ("view", "read"),
+            ("write_file", "write"),
+            ("patch", "edit"),
+            ("replace_in_file", "edit"),
+            ("Execute", "shell"),
+            ("execute_command", "shell"),
+            ("run_in_terminal", "shell"),
+            ("run_shell_command", "shell"),
+        ] {
+            assert_eq!(classify_tool(Some(name)), class, "{name}");
+        }
+    }
+
+    #[test]
+    fn prose_names_code_files_outside_the_usual_roots_but_not_url_paths() {
+        let found = mine_paths(
+            Some("Edited /work/demo-repo/src/lib.rs; see https://example.com/static/app.js"),
+            "unknown",
+            10,
+            "prose",
+        );
+        let paths: Vec<&str> = found.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert!(paths.contains(&"/work/demo-repo/src/lib.rs"), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("app.js")), "{paths:?}");
+    }
+
+    #[test]
+    fn an_html_tag_is_not_a_shell_redirect() {
+        assert_eq!(
+            shell_op("<p>See <b>docs/ARCHITECTURE.md</b></p>"),
+            "unknown"
+        );
+        assert_eq!(shell_op("echo hi > out.txt"), "write");
+        assert_eq!(shell_op("make 2>build.log"), "write");
+    }
 
     #[test]
     fn a_search_cut_short_is_counted_and_the_next_line_is_still_mined() {

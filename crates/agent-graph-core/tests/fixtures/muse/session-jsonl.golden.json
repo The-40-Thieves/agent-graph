@@ -160,7 +160,7 @@
         "agent": "muse",
         "path": "/work/demo-repo/src/lexer.rs",
         "path_key": "/work/demo-repo/src/lexer.rs",
-        "op": "unknown",
+        "op": "read",
         "collection_method": "tool_arg",
         "fidelity": "inferred",
         "ts": "2026-12-17T12:00:01",

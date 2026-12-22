@@ -398,7 +398,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
 
                                 add_structured_arg_touches(
                                     &args_val,
-                                    "unknown",
+                                    crate::paths::class_op(tclass),
                                     Some(&call_id),
                                     Some(&step_id),
                                     &session_id,
