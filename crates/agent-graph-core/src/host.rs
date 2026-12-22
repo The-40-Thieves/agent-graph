@@ -284,7 +284,11 @@ fn clean_canonical(path: &Path) -> PathBuf {
     out
 }
 
-fn contains_path_with_case(root: &Path, candidate: &Path, case_insensitive: bool) -> Option<String> {
+fn contains_path_with_case(
+    root: &Path,
+    candidate: &Path,
+    case_insensitive: bool,
+) -> Option<String> {
     let r_str = normalize_path(Some(&root.to_string_lossy()))?;
     let c_str = normalize_path(Some(&candidate.to_string_lossy()))?;
     let (rk, ck) = if case_insensitive {
@@ -423,7 +427,10 @@ impl RootRegistryAcl for ConfigRootRegistry {
         };
 
         if candidates.is_empty() {
-            bail!("no authorized registered roots for caller '{}'", caller.subject);
+            bail!(
+                "no authorized registered roots for caller '{}'",
+                caller.subject
+            );
         }
 
         let req_path = Path::new(trimmed);
@@ -436,8 +443,8 @@ impl RootRegistryAcl for ConfigRootRegistry {
                 clean_canonical(&root_canon.join(req_path))
             };
             if let Some(rel) = contains_path(&root_canon, &joined) {
-                let root_norm =
-                    normalize_path(Some(&root_canon.to_string_lossy())).unwrap_or_else(|| root.path.clone());
+                let root_norm = normalize_path(Some(&root_canon.to_string_lossy()))
+                    .unwrap_or_else(|| root.path.clone());
                 let canon_norm =
                     normalize_path(Some(&joined.to_string_lossy())).unwrap_or_default();
                 matches.push(ResolvedRootPath {
@@ -865,7 +872,7 @@ impl LocalDuckDbStore {
         session_id: Option<&str>,
         needle: Option<&str>,
     ) -> anyhow::Result<Vec<crate::cards::CardMention>> {
-        use crate::cards::{tool_card, wake_header, CardMention, CARD_LINE};
+        use crate::cards::{CARD_LINE, CardMention, tool_card, wake_header};
         let con = self.open_ro()?;
         let mut args: Vec<DuckValue> = Vec::new();
         let mut branch = |table: &str, body: &str, base: &str| {
@@ -1357,8 +1364,8 @@ impl Store for LocalDuckDbStore {
 
     fn session_seq_bounds(&self, session_id: &str) -> anyhow::Result<Option<(i64, i64)>> {
         let con = self.open_ro()?;
-        let mut stmt =
-            con.prepare("SELECT min(seq)::BIGINT, max(seq)::BIGINT FROM steps WHERE session_id = ?")?;
+        let mut stmt = con
+            .prepare("SELECT min(seq)::BIGINT, max(seq)::BIGINT FROM steps WHERE session_id = ?")?;
         let mut rows = stmt.query(params![session_id])?;
         if let Some(r) = rows.next()? {
             let min_seq: Option<i64> = r.get(0)?;
@@ -1579,29 +1586,10 @@ impl Store for LocalDuckDbStore {
                 summary.total_cache_write_tokens += cw_tok;
                 summary.total_cache_read_tokens += cr_tok;
 
-                let entry = by_agent_map.entry(agent.clone()).or_insert(AgentAnalyticsRow {
-                    agent,
-                    sessions: 0,
-                    steps: 0,
-                    tool_calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_write_tokens: 0,
-                    cache_read_tokens: 0,
-                });
-                entry.sessions += 1;
-                entry.steps += steps;
-                entry.tool_calls += tool_calls;
-                entry.input_tokens += in_tok;
-                entry.output_tokens += out_tok;
-                entry.cache_write_tokens += cw_tok;
-                entry.cache_read_tokens += cr_tok;
-
-                let src_entry = by_source_map
-                    .entry(source_id.clone())
-                    .or_insert(SourceAnalyticsRow {
-                        source_id,
-                        source_kind,
+                let entry = by_agent_map
+                    .entry(agent.clone())
+                    .or_insert(AgentAnalyticsRow {
+                        agent,
                         sessions: 0,
                         steps: 0,
                         tool_calls: 0,
@@ -1610,6 +1598,28 @@ impl Store for LocalDuckDbStore {
                         cache_write_tokens: 0,
                         cache_read_tokens: 0,
                     });
+                entry.sessions += 1;
+                entry.steps += steps;
+                entry.tool_calls += tool_calls;
+                entry.input_tokens += in_tok;
+                entry.output_tokens += out_tok;
+                entry.cache_write_tokens += cw_tok;
+                entry.cache_read_tokens += cr_tok;
+
+                let src_entry =
+                    by_source_map
+                        .entry(source_id.clone())
+                        .or_insert(SourceAnalyticsRow {
+                            source_id,
+                            source_kind,
+                            sessions: 0,
+                            steps: 0,
+                            tool_calls: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_write_tokens: 0,
+                            cache_read_tokens: 0,
+                        });
                 src_entry.sessions += 1;
                 src_entry.steps += steps;
                 src_entry.tool_calls += tool_calls;
@@ -1668,7 +1678,11 @@ impl Store for LocalDuckDbStore {
         summary.by_agent = by_agent;
 
         let mut by_source: Vec<SourceAnalyticsRow> = by_source_map.into_values().collect();
-        by_source.sort_by(|a, b| b.sessions.cmp(&a.sessions).then(a.source_id.cmp(&b.source_id)));
+        by_source.sort_by(|a, b| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then(a.source_id.cmp(&b.source_id))
+        });
         summary.by_source = by_source;
 
         let mut top_tools: Vec<ToolCountRow> = tool_map.into_values().collect();
@@ -1951,11 +1965,15 @@ fn parse_http_url(raw: &str, allow_remote: bool) -> anyhow::Result<ParsedHttpUrl
         let p = if port_str.is_empty() {
             80
         } else {
-            port_str.parse::<u16>().context("invalid port in embedder URL")?
+            port_str
+                .parse::<u16>()
+                .context("invalid port in embedder URL")?
         };
         (format!("[{h}]"), p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str.parse::<u16>().context("invalid port in embedder URL")?;
+        let p = p_str
+            .parse::<u16>()
+            .context("invalid port in embedder URL")?;
         (h.to_string(), p)
     } else {
         (authority.to_string(), 80)
@@ -2069,7 +2087,11 @@ impl LocalHttpEmbedder {
         self
     }
 
-    fn post_chunk(&self, parsed: &ParsedHttpUrl, texts: &[&str]) -> anyhow::Result<(u16, Vec<Vec<f32>>)> {
+    fn post_chunk(
+        &self,
+        parsed: &ParsedHttpUrl,
+        texts: &[&str],
+    ) -> anyhow::Result<(u16, Vec<Vec<f32>>)> {
         use std::io::{Read as _, Write as _};
         use std::net::{TcpStream, ToSocketAddrs as _};
 
@@ -2114,13 +2136,16 @@ impl LocalHttpEmbedder {
         if !(200..300).contains(&status_code) {
             return Ok((status_code, Vec::new()));
         }
-        let body_bytes = if hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let body_bytes = if hdr
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
             decode_chunked_http(&raw[hdr_end + 4..])?
         } else {
             raw[hdr_end + 4..].to_vec()
         };
-        let val: serde_json::Value = serde_json::from_slice(&body_bytes)
-            .context("parsing JSON response from embedder")?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&body_bytes).context("parsing JSON response from embedder")?;
         let parse_vec = |nums: &[serde_json::Value]| -> anyhow::Result<Vec<f32>> {
             let mut v = Vec::with_capacity(nums.len());
             for n in nums {
@@ -2530,7 +2555,12 @@ mod tests {
         );
     }
 
-    fn touch_fixture(session_id: &str, step_id: &str, path: &str, ts: Option<&str>) -> FileTouchRecord {
+    fn touch_fixture(
+        session_id: &str,
+        step_id: &str,
+        path: &str,
+        ts: Option<&str>,
+    ) -> FileTouchRecord {
         FileTouchRecord {
             call_id: Some(format!("c-{step_id}")),
             step_id: Some(step_id.to_string()),
@@ -2581,8 +2611,18 @@ mod tests {
     #[test]
     fn merge_file_history_touches_dedups_and_sorts_descending() {
         let t_old = touch_fixture("s1", "st1", "/var/repo/a.rs", Some("2026-12-01T10:00:00Z"));
-        let t_new = touch_fixture("s2", "st2", "/private/var/repo/a.rs", Some("2026-12-03T10:00:00Z"));
-        let t_dup = touch_fixture("s2", "st2", "/private/var/repo/a.rs", Some("2026-12-03T10:00:00Z"));
+        let t_new = touch_fixture(
+            "s2",
+            "st2",
+            "/private/var/repo/a.rs",
+            Some("2026-12-03T10:00:00Z"),
+        );
+        let t_dup = touch_fixture(
+            "s2",
+            "st2",
+            "/private/var/repo/a.rs",
+            Some("2026-12-03T10:00:00Z"),
+        );
         let t_none = touch_fixture("s3", "st3", "/var/repo/a.rs", None);
 
         let merged = merge_file_history_touches(vec![t_old, t_none], vec![t_new, t_dup], 3);

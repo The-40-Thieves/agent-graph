@@ -3,13 +3,14 @@ use agent_graph_core::host::{
     BuiltinRedactionPolicy, ConfigRootRegistry, Ed25519Signer, Embedder, HostContext,
     NoopRedactionPolicy, PackRequest, RegisteredRoot, build_signed_pack,
 };
-use agent_graph_core::search::{build_or_refresh_search_index, default_search_index_path};
 use agent_graph_core::manifest::{
     FileEntry, MANIFEST_VERSION, Manifest, build_plan_with_options, load_manifest, manifest_key,
     write_manifest,
 };
 use agent_graph_core::mcp_service::{BudgetOptions, GetSessionRequest, McpService};
-use agent_graph_core::model::{DERIVATION_VERSION, Emit, SessionRow, StepRow, TextMode, ToolCallRow};
+use agent_graph_core::model::{
+    DERIVATION_VERSION, Emit, SessionRow, StepRow, TextMode, ToolCallRow,
+};
 use agent_graph_core::ops::{
     apply_repair_plan, compute_health, exclude_agent, include_agent, load_ops_config,
     maybe_spawn_stale_refresh, run_doctor, run_selftest, write_repair_plan,
@@ -18,6 +19,7 @@ use agent_graph_core::paths::path_key;
 use agent_graph_core::redact::{
     RedactionMode, SecretRotationBuilder, enforce_emit_redaction, write_rotation_report,
 };
+use agent_graph_core::search::{build_or_refresh_search_index, default_search_index_path};
 use agent_graph_core::store::{
     current_fingerprint, load_full, read_counts, read_store_meta, write_store_meta,
 };
@@ -105,14 +107,38 @@ fn explicit_redaction_mode_persists_and_rotation_report_has_zero_raw_secrets() {
 
     let mut off_emit = emit.clone();
     enforce_emit_redaction(&mut off_emit, RedactionMode::Off);
-    assert!(off_emit.sessions[0].title.as_deref().unwrap().contains(&bearer_secret));
+    assert!(
+        off_emit.sessions[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .contains(&bearer_secret)
+    );
     assert!(!off_emit.secret_findings.is_empty());
 
     enforce_emit_redaction(&mut emit, RedactionMode::Full);
-    assert!(!emit.sessions[0].title.as_deref().unwrap().contains(&bearer_secret));
+    assert!(
+        !emit.sessions[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .contains(&bearer_secret)
+    );
     assert!(!emit.steps[0].text.as_deref().unwrap().contains(&aws_secret));
-    assert!(!emit.steps[0].text.as_deref().unwrap().contains(&bearer_secret));
-    assert!(!emit.tool_calls[0].arg_preview.as_deref().unwrap().contains(&bearer_secret));
+    assert!(
+        !emit.steps[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains(&bearer_secret)
+    );
+    assert!(
+        !emit.tool_calls[0]
+            .arg_preview
+            .as_deref()
+            .unwrap()
+            .contains(&bearer_secret)
+    );
 
     let mut rot = SecretRotationBuilder::default();
     rot.record(
@@ -138,7 +164,10 @@ fn explicit_redaction_mode_persists_and_rotation_report_has_zero_raw_secrets() {
     write_store_meta(&db_path, &meta).unwrap();
 
     let read_back = read_store_meta(&db_path).unwrap();
-    assert_eq!(read_back.get("redaction_mode").map(String::as_str), Some("full"));
+    assert_eq!(
+        read_back.get("redaction_mode").map(String::as_str),
+        Some("full")
+    );
 
     let man = Manifest {
         version: MANIFEST_VERSION,
@@ -305,7 +334,11 @@ fn export_and_pack_redaction_is_independent_of_storage_policy() {
         include_markdown: Some(true),
         budget: BudgetOptions::default(),
     });
-    assert!(serde_json::to_string(&slice_off).unwrap().contains(&raw_secret));
+    assert!(
+        serde_json::to_string(&slice_off)
+            .unwrap()
+            .contains(&raw_secret)
+    );
 }
 
 #[test]
@@ -358,7 +391,8 @@ fn exclude_agent_skips_scans_without_deleting_files_and_supports_keep_or_purge()
     )
     .unwrap();
 
-    let claude_emit = parse_agent_file(AGENT_CLAUDE, &claude_file, TextMode::TieredRedacted).unwrap();
+    let claude_emit =
+        parse_agent_file(AGENT_CLAUDE, &claude_file, TextMode::TieredRedacted).unwrap();
     let codex_emit = parse_agent_file(AGENT_CODEX, &codex_file, TextMode::TieredRedacted).unwrap();
     let db_path = out_dir.join("agentgraph.duckdb");
     let counts = load_full(&db_path, &[claude_emit, codex_emit], false).unwrap();
@@ -650,7 +684,11 @@ fn legacy_manifest_missing_redaction_mode_triggers_full_privacy_rebuild() {
         "files": {}
     });
     let man_path = out_dir.join("manifest.json");
-    std::fs::write(&man_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+    std::fs::write(
+        &man_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
 
     let loaded = load_manifest(&man_path).unwrap();
     assert_eq!(loaded.redaction_mode, "legacy-unverified");

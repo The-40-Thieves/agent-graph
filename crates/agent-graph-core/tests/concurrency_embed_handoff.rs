@@ -76,7 +76,12 @@ fn duckdb_incremental_and_full_swap_succeed_under_transient_readonly_contention(
     std::fs::create_dir_all(&out_dir).unwrap();
     let db_path = out_dir.join("agentgraph.duckdb");
 
-    load_full(&db_path, &[make_simple_emit("sess-1", "alpha checkpoint")], false).unwrap();
+    load_full(
+        &db_path,
+        &[make_simple_emit("sess-1", "alpha checkpoint")],
+        false,
+    )
+    .unwrap();
     assert_eq!(read_counts(&db_path).unwrap().sessions, 1);
 
     // Hold a ReadOnly handle briefly on a background thread while load_incremental runs.
@@ -136,7 +141,9 @@ fn duckdb_incremental_and_full_swap_succeed_under_transient_readonly_contention(
     for entry in std::fs::read_dir(&out_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         assert!(
-            !name.contains(".staging-") && !name.contains(".inc-staging-") && !name.contains(".bak-"),
+            !name.contains(".staging-")
+                && !name.contains(".inc-staging-")
+                && !name.contains(".bak-"),
             "unexpected leftover staging/backup file: {name}"
         );
     }
@@ -181,10 +188,7 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
                     let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
                     let req_json: serde_json::Value =
                         serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
-                    let inputs = req_json["input"]
-                        .as_array()
-                        .map(|a| a.len())
-                        .unwrap_or(0);
+                    let inputs = req_json["input"].as_array().map(|a| a.len()).unwrap_or(0);
                     seen_calls_c.fetch_add(1, Ordering::Relaxed);
 
                     if fail_first_c.swap(false, Ordering::AcqRel) {
@@ -242,7 +246,8 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
     assert_eq!(emb_v1.dimension(), 4);
 
     let index_path = default_search_index_path(&db_path);
-    let stats1 = build_or_refresh_search_index(&db_path, &index_path, Some(&emb_v1), false).unwrap();
+    let stats1 =
+        build_or_refresh_search_index(&db_path, &index_path, Some(&emb_v1), false).unwrap();
     assert!(stats1.rebuilt);
     assert_eq!(stats1.embedder_model, "mock-emb-v1");
     assert_eq!(stats1.embedder_dim, 4);
@@ -260,7 +265,8 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
     let emb_v2 = LocalHttpEmbedder::new(&endpoint, "mock-emb-v2")
         .unwrap()
         .with_max_batch_size(2);
-    let stats3 = build_or_refresh_search_index(&db_path, &index_path, Some(&emb_v2), false).unwrap();
+    let stats3 =
+        build_or_refresh_search_index(&db_path, &index_path, Some(&emb_v2), false).unwrap();
     assert!(stats3.rebuilt);
     assert_eq!(stats3.embedder_model, "mock-emb-v2");
     assert!(stats3.embedder_model_changed);
@@ -334,7 +340,9 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
                 kind: "message".to_string(),
                 ts: Some(ts),
                 text_len: "Identified integer truncation in apply_tax; rerun pending.".len() as i64,
-                text: Some("Identified integer truncation in apply_tax; rerun pending.".to_string()),
+                text: Some(
+                    "Identified integer truncation in apply_tax; rerun pending.".to_string(),
+                ),
                 usage: None,
             },
         ],
@@ -431,7 +439,10 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
     let json_raw = std::fs::read_to_string(pkt_path).unwrap();
     for blob in [&md_raw, &json_raw] {
         assert!(!blob.contains(&secret), "raw secret leaked in handoff!");
-        assert!(!blob.contains("devuser"), "home username leaked in handoff!");
+        assert!(
+            !blob.contains("devuser"),
+            "home username leaked in handoff!"
+        );
         assert!(blob.contains("Round half-even in billing"));
         assert!(blob.contains("checked_mul"));
     }
@@ -446,7 +457,12 @@ fn duckdb_writer_lock_serializes_concurrent_incremental_writers_and_handoff_uses
     std::fs::create_dir_all(&out_dir).unwrap();
     let db_path = out_dir.join("agentgraph.duckdb");
 
-    load_full(&db_path, &[make_simple_emit("sess-base", "base row")], false).unwrap();
+    load_full(
+        &db_path,
+        &[make_simple_emit("sess-base", "base row")],
+        false,
+    )
+    .unwrap();
 
     // Two concurrent incremental writers race on the same DB: writer lock must serialize them so
     // NEITHER writer discards the other's committed session.
@@ -509,7 +525,12 @@ fn duckdb_writer_lock_serializes_concurrent_incremental_writers_and_handoff_uses
             ("st-2", 2, "user", "Middle question 2"),
             ("st-3", 3, "assistant", "Middle answer 3"),
             ("st-4", 4, "user", "Latest question 4"),
-            ("st-5", 5, "assistant", "Latest current state: all tax tests pass"),
+            (
+                "st-5",
+                5,
+                "assistant",
+                "Latest current state: all tax tests pass",
+            ),
         ]
         .into_iter()
         .map(|(id, seq, role, txt)| StepRow {
@@ -548,8 +569,14 @@ fn duckdb_writer_lock_serializes_concurrent_incremental_writers_and_handoff_uses
     )
     .unwrap();
     let pkt = pkt_res.handoff_packet.unwrap();
-    assert!(pkt.objective.contains("Initial objective: build tax engine"));
-    assert!(pkt.current_state.contains("Latest current state: all tax tests pass"));
+    assert!(
+        pkt.objective
+            .contains("Initial objective: build tax engine")
+    );
+    assert!(
+        pkt.current_state
+            .contains("Latest current state: all tax tests pass")
+    );
     let seqs: Vec<i64> = pkt.recent_turns.iter().map(|t| t.seq).collect();
     assert_eq!(seqs, vec![4, 5]);
 }

@@ -97,11 +97,15 @@ pub fn parse_claude_desktop(path: &Path, text_mode: TextMode) -> std::io::Result
     let cli_session_id = value_to_opt_str(obj.get("cliSessionId"));
     let title = value_to_opt_str(obj.get("title"));
     let model = value_to_opt_str(obj.get("model"));
-    let raw_cwd = value_to_opt_str(obj.get("cwd")).or_else(|| value_to_opt_str(obj.get("originCwd")));
+    let raw_cwd =
+        value_to_opt_str(obj.get("cwd")).or_else(|| value_to_opt_str(obj.get("originCwd")));
     let project = raw_cwd.as_deref().and_then(|c| normalize_path(Some(c)));
     let project_key = project.as_deref().map(path_key);
     let created_at = parse_ts(obj.get("createdAt"));
-    let ended_at = parse_ts(obj.get("lastActivityAt").or_else(|| obj.get("lastFocusedAt")));
+    let ended_at = parse_ts(
+        obj.get("lastActivityAt")
+            .or_else(|| obj.get("lastFocusedAt")),
+    );
     let is_archived = obj.get("isArchived").and_then(Value::as_bool) == Some(true);
 
     let git_branch = obj

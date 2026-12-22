@@ -59,7 +59,11 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     assert!(rep1.claude_settings_updated);
     assert!(rep1.claude_backup_path.is_some());
     assert_eq!(rep1.scripts_written.len(), 3);
-    assert!(rep1.claude_hooks.iter().all(|h| h.installed && h.script_exists));
+    assert!(
+        rep1.claude_hooks
+            .iter()
+            .all(|h| h.installed && h.script_exists)
+    );
 
     // Re-running install must be a no-op with zero duplicate entries.
     let rep2 = install_hooks(&env, &opts).unwrap();
@@ -71,7 +75,11 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
     let mut mid: Value =
         serde_json::from_str(&std::fs::read_to_string(&env.claude_settings_path).unwrap()).unwrap();
     mid["extraFlag"] = json!(true);
-    std::fs::write(&env.claude_settings_path, serde_json::to_string(&mid).unwrap()).unwrap();
+    std::fs::write(
+        &env.claude_settings_path,
+        serde_json::to_string(&mid).unwrap(),
+    )
+    .unwrap();
     let rep3 = install_hooks(&env, &opts).unwrap();
     assert!(rep3.claude_settings_updated);
     assert!(rep3.claude_backup_path.is_none());
@@ -81,19 +89,53 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
         serde_json::from_str(&std::fs::read_to_string(&env.claude_settings_path).unwrap()).unwrap();
     assert_eq!(after_install["model"], json!("claude-sonnet-4-6"));
     assert_eq!(after_install["permissions"], json!({"allow": ["Read"]}));
-    assert_eq!(after_install["mcpServers"], json!({"local": {"command": "echo"}}));
-    assert_eq!(after_install["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
-    assert_eq!(after_install["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
     assert_eq!(
-        after_install["hooks"]["SessionStart"][0]["hooks"].as_array().unwrap().len(),
+        after_install["mcpServers"],
+        json!({"local": {"command": "echo"}})
+    );
+    assert_eq!(
+        after_install["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        after_install["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
-    assert_eq!(after_install["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
-    assert_eq!(after_install["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after_install["hooks"]["SessionStart"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        after_install["hooks"]["PreCompact"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        after_install["hooks"]["SessionEnd"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let st = hooks_status(&env).unwrap();
     assert!(st.claude_settings_exists);
-    assert!(st.claude_hooks.iter().all(|h| h.installed && h.script_exists));
+    assert!(
+        st.claude_hooks
+            .iter()
+            .all(|h| h.installed && h.script_exists)
+    );
 
     let un_opts = HooksUninstallOptions {
         uninstall_claude: true,
@@ -110,7 +152,10 @@ fn claude_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
         serde_json::from_str(&std::fs::read_to_string(&env.claude_settings_path).unwrap()).unwrap();
     assert_eq!(after_un["model"], json!("claude-sonnet-4-6"));
     assert_eq!(after_un["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
-    assert_eq!(after_un["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after_un["hooks"]["SessionStart"].as_array().unwrap().len(),
+        1
+    );
     assert_eq!(
         after_un["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         json!("echo user-start")
@@ -178,12 +223,16 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
     assert_eq!(sched.backend, "systemd_user");
     assert_eq!(sched.files.len(), 4);
     let svc_body = std::fs::read_to_string(
-        linux_env.systemd_user_dir().join("agent-graph-refresh.service"),
+        linux_env
+            .systemd_user_dir()
+            .join("agent-graph-refresh.service"),
     )
     .unwrap();
     assert!(svc_body.contains("%%dir"));
     let timer_body = std::fs::read_to_string(
-        linux_env.systemd_user_dir().join("agent-graph-refresh.timer"),
+        linux_env
+            .systemd_user_dir()
+            .join("agent-graph-refresh.timer"),
     )
     .unwrap();
     assert!(timer_body.contains("OnUnitActiveSec=20min"));
@@ -204,10 +253,30 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
         },
     )
     .unwrap();
-    assert!(!linux_rep_no_nightly.scheduler.unwrap().nightly_verify_installed);
-    assert!(!linux_env.systemd_user_dir().join("agent-graph-nightly-verify.service").exists());
-    assert!(!linux_env.systemd_user_dir().join("agent-graph-nightly-verify.timer").exists());
-    assert!(!hooks_status(&linux_env).unwrap().scheduler.nightly_verify_installed);
+    assert!(
+        !linux_rep_no_nightly
+            .scheduler
+            .unwrap()
+            .nightly_verify_installed
+    );
+    assert!(
+        !linux_env
+            .systemd_user_dir()
+            .join("agent-graph-nightly-verify.service")
+            .exists()
+    );
+    assert!(
+        !linux_env
+            .systemd_user_dir()
+            .join("agent-graph-nightly-verify.timer")
+            .exists()
+    );
+    assert!(
+        !hooks_status(&linux_env)
+            .unwrap()
+            .scheduler
+            .nightly_verify_installed
+    );
 
     let un_linux = uninstall_hooks(
         &linux_env,
@@ -259,8 +328,18 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
         },
     )
     .unwrap();
-    assert!(!mac_env.launch_agents_dir().join("com.agent-graph.nightly-verify.plist").exists());
-    assert!(!hooks_status(&mac_env).unwrap().scheduler.nightly_verify_installed);
+    assert!(
+        !mac_env
+            .launch_agents_dir()
+            .join("com.agent-graph.nightly-verify.plist")
+            .exists()
+    );
+    assert!(
+        !hooks_status(&mac_env)
+            .unwrap()
+            .scheduler
+            .nightly_verify_installed
+    );
 
     // 3. Windows Task Scheduler runner + interval bounds checks
     let win_dir = tmp.path().join("win's path");
@@ -298,8 +377,8 @@ fn cross_os_schedulers_generate_and_uninstall_cleanly() {
     )
     .unwrap();
     assert!(win_rep.scheduler.unwrap().installed);
-    let ps_runner = std::fs::read_to_string(win_env.hooks_dir().join("scheduled-refresh.ps1"))
-        .unwrap();
+    let ps_runner =
+        std::fs::read_to_string(win_env.hooks_dir().join("scheduled-refresh.ps1")).unwrap();
     assert!(ps_runner.contains("win''s path"));
 }
 

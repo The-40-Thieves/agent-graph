@@ -184,7 +184,9 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
     assert_eq!(c2.sessions, 3);
     let merged2 = merge_files(&loaded_man.files, &parsed2, &plan2, "2026-12-08T00:01:00Z");
     assert_eq!(
-        merged2.get(&manifest_key(&delete_me)).and_then(|e| e.pruned),
+        merged2
+            .get(&manifest_key(&delete_me))
+            .and_then(|e| e.pruned),
         Some(true)
     );
 
@@ -234,7 +236,11 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
     )
     .unwrap();
     let pruned_default: i64 = ro
-        .query_row("SELECT count(*) FROM sessions WHERE source_pruned = FALSE", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE source_pruned = FALSE",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(pruned_default, 3);
 }
@@ -267,7 +273,10 @@ fn full_stream_loader_aborts_cleanly_and_batches_match_full_load() {
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().contains("staging"))
         .collect();
-    assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging files: {leftovers:?}"
+    );
 
     // Multi-batch streaming finish() must produce the same counts as single-batch load_full.
     let mut loader = FullStreamLoader::new(&db_path, false).unwrap();
@@ -300,14 +309,20 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
         &out,
         "codex",
         &p1,
-        &e1.sessions.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>(),
+        &e1.sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect::<Vec<_>>(),
     )
     .unwrap();
     capture_file(
         &out,
         "codex",
         &p2,
-        &e2.sessions.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>(),
+        &e2.sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect::<Vec<_>>(),
     )
     .unwrap();
 
@@ -320,7 +335,11 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
     let gaps = compute_gaps(&out, &roots, None).unwrap();
     let k1 = manifest_key(&p1);
     assert_eq!(
-        gaps.items.iter().find(|i| i.source_key == k1).unwrap().state,
+        gaps.items
+            .iter()
+            .find(|i| i.source_key == k1)
+            .unwrap()
+            .state,
         GapState::SourcePruned
     );
 
@@ -345,5 +364,8 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
     let db_rebuilt = out.join("rebuilt.duckdb");
     load_full(&db_rebuilt, &archived_emits, false).unwrap();
     let diffs = identical(&db_orig, &db_rebuilt);
-    assert!(diffs.is_empty(), "archive rebuild differed from orig: {diffs:?}");
+    assert!(
+        diffs.is_empty(),
+        "archive rebuild differed from orig: {diffs:?}"
+    );
 }

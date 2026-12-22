@@ -100,7 +100,10 @@ impl ProvenanceConfig {
         });
         let s = crate::model::py_json_dumps(&payload);
         hasher.update(s.as_bytes());
-        format!("{:x}", hasher.finalize()).chars().take(16).collect()
+        format!("{:x}", hasher.finalize())
+            .chars()
+            .take(16)
+            .collect()
     }
 
     /// Map a raw path using longest-prefix `path_mappings` for `(source_id, agent)`.
@@ -329,16 +332,13 @@ fn detect_git_file_worktree(norm_path: &str) -> Option<(String, String)> {
             continue;
         };
         let repo_root_raw = &gitdir_norm[..repo_idx];
-        let repo_root = normalize_path(Some(repo_root_raw))
-            .unwrap_or_else(|| repo_root_raw.to_string());
+        let repo_root =
+            normalize_path(Some(repo_root_raw)).unwrap_or_else(|| repo_root_raw.to_string());
         let wt_norm = normalize_path(Some(&ancestor.to_string_lossy()))?;
-        let rel = orig
-            .strip_prefix(ancestor)
-            .ok()
-            .and_then(|r| {
-                let s = r.to_string_lossy().replace('\\', "/");
-                if s.is_empty() { None } else { Some(s) }
-            });
+        let rel = orig.strip_prefix(ancestor).ok().and_then(|r| {
+            let s = r.to_string_lossy().replace('\\', "/");
+            if s.is_empty() { None } else { Some(s) }
+        });
         let mapped = match rel {
             Some(r) => format!("{repo_root}/{r}"),
             None => repo_root.clone(),
@@ -541,11 +541,7 @@ pub fn apply_provenance(
 /// Apply provenance tags when pulling from an upstream/aggregated DB: preserve any
 /// existing canonical non-local `source_id` already present on rows from third-party machines
 /// while stamping legacy/local rows with `pull_source_id`.
-pub fn apply_provenance_for_pull(
-    emit: &mut Emit,
-    cfg: &ProvenanceConfig,
-    pull_source_id: &str,
-) {
+pub fn apply_provenance_for_pull(emit: &mut Emit, cfg: &ProvenanceConfig, pull_source_id: &str) {
     apply_provenance_impl(emit, cfg, pull_source_id, "remote", true);
 }
 
@@ -560,12 +556,14 @@ fn apply_provenance_impl(
     let mut source_by_session: BTreeMap<String, String> = BTreeMap::new();
     for s in &mut emit.sessions {
         let keep_existing = preserve_existing_source
-            && s.source_id
-                .as_deref()
-                .is_some_and(|orig| !orig.is_empty() && orig != "local" && orig != default_source_id);
+            && s.source_id.as_deref().is_some_and(|orig| {
+                !orig.is_empty() && orig != "local" && orig != default_source_id
+            });
 
         let eff_source_id = if keep_existing {
-            s.source_id.clone().unwrap_or_else(|| default_source_id.to_string())
+            s.source_id
+                .clone()
+                .unwrap_or_else(|| default_source_id.to_string())
         } else {
             default_source_id.to_string()
         };
@@ -594,8 +592,7 @@ fn apply_provenance_impl(
                     s.project = Some(mapped_cur);
                 }
             } else if let Some(ref cur_proj) = s.project {
-                let mapped_cur =
-                    cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), cur_proj);
+                let mapped_cur = cfg.resolve_logical_path(&eff_source_id, Some(&s.agent), cur_proj);
                 s.project_key = Some(path_key(&mapped_cur));
                 s.project = Some(mapped_cur);
             }
@@ -1145,8 +1142,12 @@ fn run_command_with_timeout(
         }
     };
 
-    let stdout = out_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
     Ok(std::process::Output {
         status,
         stdout,
@@ -1415,8 +1416,7 @@ pub fn redact_ducklake_uri(raw: &str) -> String {
 
     let (base, _) = crate::redact::redact(raw);
     let user_pass = RE_USER_PASS.get_or_init(|| {
-        Regex::new(r"(://[^:/\s@]+:)([^@/\s]+)(@)")
-            .expect("valid user:pass uri redaction regex")
+        Regex::new(r"(://[^:/\s@]+:)([^@/\s]+)(@)").expect("valid user:pass uri redaction regex")
     });
     let after_up = user_pass.replace_all(&base, "${1}<REDACTED>${3}");
     let kv_pass = RE_KV_PASS.get_or_init(|| {
@@ -1634,7 +1634,9 @@ fn count_local_push_scope(
     };
     let sessions_sql = format!("SELECT count(*)::BIGINT FROM sessions {where_sessions}");
     let sessions_count: i64 = if !where_sessions.is_empty() {
-        con.query_row(&sessions_sql, [source_id_filter.unwrap_or("")], |r| r.get(0))?
+        con.query_row(&sessions_sql, [source_id_filter.unwrap_or("")], |r| {
+            r.get(0)
+        })?
     } else {
         if let Some(filter) = source_id_filter
             && filter != "local"
@@ -2059,7 +2061,15 @@ impl RemoteQueryClient for SshRemoteClient {
             .join(" ");
         let connect = format!("ConnectTimeout={}", self.connect_timeout_secs);
         let out = run_ssh_query(
-            &["-o", "BatchMode=yes", "-o", &connect, "--", remote.ssh_target.trim(), &remote_cmd],
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                &connect,
+                "--",
+                remote.ssh_target.trim(),
+                &remote_cmd,
+            ],
             Duration::from_secs(self.connect_timeout_secs).saturating_add(SSH_QUERY_TIMEOUT),
             SSH_QUERY_MAX_OUTPUT,
         )
@@ -2115,7 +2125,15 @@ impl RemoteQueryClient for SshRemoteClient {
             .join(" ");
         let connect = format!("ConnectTimeout={}", self.connect_timeout_secs);
         let out = run_ssh_query(
-            &["-o", "BatchMode=yes", "-o", &connect, "--", remote.ssh_target.trim(), &remote_cmd],
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                &connect,
+                "--",
+                remote.ssh_target.trim(),
+                &remote_cmd,
+            ],
             Duration::from_secs(self.connect_timeout_secs).saturating_add(SSH_QUERY_TIMEOUT),
             SSH_QUERY_MAX_OUTPUT,
         )
@@ -2162,7 +2180,9 @@ fn run_ssh_query(
         let overflow = Arc::clone(&overflow);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.take(max_stdout.saturating_add(1)).read_to_end(&mut buf);
+            let _ = pipe
+                .take(max_stdout.saturating_add(1))
+                .read_to_end(&mut buf);
             if buf.len() as u64 > max_stdout {
                 overflow.store(true, Ordering::Relaxed);
             }
@@ -2192,7 +2212,10 @@ fn run_ssh_query(
             if over {
                 anyhow::bail!("ssh printed more than {max_stdout} bytes; stopped it");
             }
-            anyhow::bail!("ssh did not finish within {}s; stopped it", timeout.as_secs());
+            anyhow::bail!(
+                "ssh did not finish within {}s; stopped it",
+                timeout.as_secs()
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -2201,7 +2224,11 @@ fn run_ssh_query(
     if stdout.len() as u64 > max_stdout {
         anyhow::bail!("ssh printed more than {max_stdout} bytes");
     }
-    Ok(std::process::Output { status, stdout, stderr })
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Merge local `file_history` with remote fallbacks via `client`, returning partial results
@@ -2468,7 +2495,9 @@ pub fn read_source_stats(
     let mut by_source = Vec::new();
     {
         let mut stmt = con.prepare(&sql)?;
-        let src_val = source_filter.map(|s| DuckValue::Text(s.to_string())).unwrap_or(DuckValue::Null);
+        let src_val = source_filter
+            .map(|s| DuckValue::Text(s.to_string()))
+            .unwrap_or(DuckValue::Null);
         let mut rows = stmt.query([src_val.clone(), src_val])?;
         while let Some(r) = rows.next()? {
             let csv: Option<String> = r.get(5)?;
@@ -2508,7 +2537,9 @@ pub fn read_source_stats(
              LIMIT 90"
         );
         let mut stmt = con.prepare(&tl_sql)?;
-        let src_val = source_filter.map(|s| DuckValue::Text(s.to_string())).unwrap_or(DuckValue::Null);
+        let src_val = source_filter
+            .map(|s| DuckValue::Text(s.to_string()))
+            .unwrap_or(DuckValue::Null);
         let mut rows = stmt.query([src_val.clone(), src_val])?;
         while let Some(r) = rows.next()? {
             timeline.push(SourceTimelineRow {

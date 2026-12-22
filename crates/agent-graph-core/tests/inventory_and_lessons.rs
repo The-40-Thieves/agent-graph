@@ -26,7 +26,11 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
     let tmp = tempdir().unwrap();
     let shared_root = tmp.path().join("agents_skills");
     let claude_root = tmp.path().join("claude_skills");
-    let plugin_cache = tmp.path().join("plugins_cache").join("my-plug").join("1.2.0");
+    let plugin_cache = tmp
+        .path()
+        .join("plugins_cache")
+        .join("my-plug")
+        .join("1.2.0");
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -195,7 +199,10 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
         roots: vec![
             ("shared".to_string(), shared_root),
             (AGENT_CLAUDE.to_string(), claude_root),
-            (AGENT_CODEX.to_string(), alpha_dir.parent().unwrap().to_path_buf()),
+            (
+                AGENT_CODEX.to_string(),
+                alpha_dir.parent().unwrap().to_path_buf(),
+            ),
         ],
         installed_plugins_json: Some(plugins_json),
         gemini_plugins_dir: None,
@@ -234,8 +241,11 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
     let top = query_top_skill_counts(&db_path, None, 10).unwrap();
     assert_eq!(top.len(), 3);
 
-    let future_since = (now + ChronoDuration::days(1)).format("%Y-%m-%d %H:%M:%S").to_string();
-    let empty_window = query_top_skill_counts_filtered(&db_path, None, Some(&future_since), None, 10).unwrap();
+    let future_since = (now + ChronoDuration::days(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let empty_window =
+        query_top_skill_counts_filtered(&db_path, None, Some(&future_since), None, 10).unwrap();
     assert!(empty_window.is_empty());
 }
 
@@ -257,7 +267,11 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
         format!("# Rules\nNever hardcode {raw_secret}. Use UniqueInstrRuleToken.\n"),
     )
     .unwrap();
-    std::fs::write(proj_dir.join("AGENTS.md"), "# Agent rules\nAlways verify FTS5.\n").unwrap();
+    std::fs::write(
+        proj_dir.join("AGENTS.md"),
+        "# Agent rules\nAlways verify FTS5.\n",
+    )
+    .unwrap();
     std::fs::write(
         proj_dir.join(".github").join("copilot-instructions.md"),
         "# Copilot\nKeep tests deterministic.\n",
@@ -266,11 +280,18 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
 
     // Canonicalize project to compute the Claude encoded folder slug cleanly
     let canon_proj = std::fs::canonicalize(&proj_dir).unwrap();
-    let proj_norm = normalize_path(Some(&canon_proj.to_string_lossy().replace(r"\\?\", ""))).unwrap();
+    let proj_norm =
+        normalize_path(Some(&canon_proj.to_string_lossy().replace(r"\\?\", ""))).unwrap();
     let proj_key = path_key(&proj_norm);
     let encoded_slug: String = proj_norm
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let claude_mem_dir = claude_projects.join(encoded_slug).join("memory");
     std::fs::create_dir_all(&claude_mem_dir).unwrap();
@@ -344,23 +365,21 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
                 workspace_original: None,
             },
         ],
-        steps: vec![
-            StepRow {
-                step_id: "st-tr-1".to_string(),
-                session_id: "sess-instr-edit".to_string(),
-                agent: AGENT_CLAUDE.to_string(),
-                seq: 1,
-                prev_step_id: None,
-                native_id: None,
-                replay: false,
-                role: "assistant".to_string(),
-                kind: "message".to_string(),
-                ts: Some(now),
-                text_len: 24,
-                text: Some("TranscriptOnlyPhraseABC".to_string()),
-                usage: None,
-            },
-        ],
+        steps: vec![StepRow {
+            step_id: "st-tr-1".to_string(),
+            session_id: "sess-instr-edit".to_string(),
+            agent: AGENT_CLAUDE.to_string(),
+            seq: 1,
+            prev_step_id: None,
+            native_id: None,
+            replay: false,
+            role: "assistant".to_string(),
+            kind: "message".to_string(),
+            ts: Some(now),
+            text_len: 24,
+            text: Some("TranscriptOnlyPhraseABC".to_string()),
+            usage: None,
+        }],
         file_touches: vec![
             FileTouchRow {
                 call_id: None,
@@ -411,7 +430,10 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
         .iter()
         .find(|i| i.path.ends_with("CLAUDE.md"))
         .unwrap();
-    assert_eq!(cl_entry.last_changed_session_id.as_deref(), Some("sess-instr-edit"));
+    assert_eq!(
+        cl_entry.last_changed_session_id.as_deref(),
+        Some("sess-instr-edit")
+    );
     assert!(!cl_entry.preview.contains(&raw_secret));
     assert!(cl_entry.preview.contains("[REDACTED:bearer]"));
 
@@ -445,7 +467,11 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
     .unwrap();
     assert_eq!(mem_res.hits.len(), 1);
     assert_eq!(mem_res.hits[0].content_kind, "memory");
-    assert!(!serde_json::to_string(&mem_res).unwrap().contains(&raw_secret));
+    assert!(
+        !serde_json::to_string(&mem_res)
+            .unwrap()
+            .contains(&raw_secret)
+    );
 
     let cx_hit = search_index(
         &db_path,
@@ -499,7 +525,12 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
     assert!(only_mem.hits.is_empty());
 
     // Live file edit/delete without changing DuckDB must invalidate freshness and refresh sidecar on force=false
-    assert!(is_index_fresh_with_memory_config(&idx_path, &db_path, None, Some(&mem_cfg)));
+    assert!(is_index_fresh_with_memory_config(
+        &idx_path,
+        &db_path,
+        None,
+        Some(&mem_cfg)
+    ));
     std::fs::write(
         &claude_md,
         "# Rules\nUpdatedLiveInstrRuleToken replaces old text.\n",
@@ -514,7 +545,12 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
             .join("rollout-2026-12-08-cx99.md"),
     )
     .unwrap();
-    assert!(!is_index_fresh_with_memory_config(&idx_path, &db_path, None, Some(&mem_cfg)));
+    assert!(!is_index_fresh_with_memory_config(
+        &idx_path,
+        &db_path,
+        None,
+        Some(&mem_cfg)
+    ));
     let refreshed = build_or_refresh_search_index_with_memory_config(
         &db_path,
         &idx_path,
@@ -585,10 +621,22 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
     {
         std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
         let _ = Command::new("git")
-            .args(["-C", &repo_dir.display().to_string(), "config", "user.email", "ci@example.com"])
+            .args([
+                "-C",
+                &repo_dir.display().to_string(),
+                "config",
+                "user.email",
+                "ci@example.com",
+            ])
             .status();
         let _ = Command::new("git")
-            .args(["-C", &repo_dir.display().to_string(), "config", "user.name", "CI"])
+            .args([
+                "-C",
+                &repo_dir.display().to_string(),
+                "config",
+                "user.name",
+                "CI",
+            ])
             .status();
         let _ = Command::new("git")
             .args(["-C", &repo_dir.display().to_string(), "add", "lib.rs"])
@@ -726,11 +774,9 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
     assert!(raw_jsonl.contains("experiential"));
     assert!(!raw_jsonl.contains("should not be mined"));
 
-    let submit = submit_candidates_to_plur(
-        &out_jsonl,
-        Some(&tmp.path().join("nonexistent-plur-bin")),
-    )
-    .unwrap();
+    let submit =
+        submit_candidates_to_plur(&out_jsonl, Some(&tmp.path().join("nonexistent-plur-bin")))
+            .unwrap();
     assert!(!submit.submitted);
     assert_eq!(submit.method, "deferred_file");
     assert_eq!(submit.candidate_count, written);
@@ -756,7 +802,13 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
     );
     assert!(
         Command::new("git")
-            .args(["-C", &repo_dir.display().to_string(), "commit", "-m", &pem_msg])
+            .args([
+                "-C",
+                &repo_dir.display().to_string(),
+                "commit",
+                "-m",
+                &pem_msg
+            ])
             .status()
             .unwrap()
             .success()
@@ -781,16 +833,53 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
         vec!["config", "user.email", "dev@example.com"],
         vec!["config", "user.name", "Dev"],
     ] {
-        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "a.rs"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: alpha timeout pool fix"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "a.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "revert: alpha timeout pool fix"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     std::fs::write(repo_dir.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "b.rs"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: beta noisy retry loop"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "b.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "revert: beta noisy retry loop"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let db_path = out_dir.join("agentgraph.duckdb");
     let cfg = LessonsMineConfig {
@@ -827,8 +916,20 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
     )
     .unwrap();
     assert_eq!(verified_rec.state, LessonLifecycleState::Verified);
-    assert!(!verified_rec.note.as_deref().unwrap_or_default().contains(&secret));
-    assert!(verified_rec.note.as_deref().unwrap_or_default().contains("REDACTED"));
+    assert!(
+        !verified_rec
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&secret)
+    );
+    assert!(
+        verified_rec
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("REDACTED")
+    );
 
     // Deprecate beta
     set_lesson_state(
@@ -860,14 +961,21 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
     assert_eq!(persisted[0].candidate_id, alpha.candidate_id);
 
     // Unrelated project filter does NOT pull alpha in
-    let other_proj = apply_lesson_lifecycle(&out_dir, Vec::new(), Some("/tmp/unrelated-repo"), false).unwrap();
+    let other_proj =
+        apply_lesson_lifecycle(&out_dir, Vec::new(), Some("/tmp/unrelated-repo"), false).unwrap();
     assert!(other_proj.is_empty());
 
     // include_deprecated = true shows verified first, then deprecated
     let all_with_dep = apply_lesson_lifecycle(&out_dir, mined.candidates, None, true).unwrap();
     assert_eq!(all_with_dep.len(), 2);
-    assert_eq!(all_with_dep[0].lifecycle_state, LessonLifecycleState::Verified);
-    assert_eq!(all_with_dep[1].lifecycle_state, LessonLifecycleState::Deprecated);
+    assert_eq!(
+        all_with_dep[0].lifecycle_state,
+        LessonLifecycleState::Verified
+    );
+    assert_eq!(
+        all_with_dep[1].lifecycle_state,
+        LessonLifecycleState::Deprecated
+    );
 
     // Projectless verified lesson does NOT leak into a repo-scoped filter, only unfiltered views,
     // and passing Some("") explicitly clears prior note/actor.
@@ -891,20 +999,30 @@ fn lesson_lifecycle_state_persistence_ranking_redaction_and_corrupt_guard() {
     .unwrap();
     assert!(cleared.note.is_none());
     assert!(cleared.actor.is_none());
-    let repo_filtered = apply_lesson_lifecycle(&out_dir, Vec::new(), Some("/tmp/unrelated-repo"), false).unwrap();
+    let repo_filtered =
+        apply_lesson_lifecycle(&out_dir, Vec::new(), Some("/tmp/unrelated-repo"), false).unwrap();
     assert!(
-        !repo_filtered.iter().any(|c| c.candidate_id == "global-no-proj"),
+        !repo_filtered
+            .iter()
+            .any(|c| c.candidate_id == "global-no-proj"),
         "projectless verified lesson leaked into repo-filtered view: {repo_filtered:?}"
     );
     let unfiltered = apply_lesson_lifecycle(&out_dir, Vec::new(), None, false).unwrap();
-    assert!(unfiltered.iter().any(|c| c.candidate_id == "global-no-proj"));
+    assert!(
+        unfiltered
+            .iter()
+            .any(|c| c.candidate_id == "global-no-proj")
+    );
 
     // Corrupt lessons-state.json errors cleanly instead of silently clobbering
     let state_file = lesson_state_path(&out_dir);
     std::fs::write(&state_file, "{not-valid-json").unwrap();
     let corrupt_err = load_lesson_states(&out_dir);
     assert!(corrupt_err.is_err());
-    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "{not-valid-json");
+    assert_eq!(
+        std::fs::read_to_string(&state_file).unwrap(),
+        "{not-valid-json"
+    );
 }
 
 #[test]
@@ -920,15 +1038,40 @@ fn budgeted_task_brief_respects_token_limits_priority_and_live_git_context() {
         vec!["config", "user.email", "dev@example.com"],
         vec!["config", "user.name", "Dev"],
     ] {
-        let st = Command::new("git").arg("-C").arg(&repo_dir).args(args).status().unwrap();
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap();
         assert!(st.success());
     }
     std::fs::write(repo_dir.join("main.rs"), "pub fn main() {}\n").unwrap();
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["add", "main.rs"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&repo_dir).args(["commit", "-m", "revert: fix billing connection pool"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["add", "main.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["commit", "-m", "revert: fix billing connection pool"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // Dirty modified file in working tree + secret in task string
-    std::fs::write(repo_dir.join("main.rs"), "pub fn main() { println!(\"hi\"); }\n").unwrap();
+    std::fs::write(
+        repo_dir.join("main.rs"),
+        "pub fn main() { println!(\"hi\"); }\n",
+    )
+    .unwrap();
     let db_path = out_dir.join("agentgraph.duckdb");
     let mined = mine_lessons(
         &db_path,

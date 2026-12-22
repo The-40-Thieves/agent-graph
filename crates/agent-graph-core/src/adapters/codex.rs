@@ -2,8 +2,8 @@
 //! `thread_history_*.sqlite`, `state_*.sqlite`, and `sqlite/codex.db`).
 
 use super::{
-    AGENT_CODEX, ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text,
-    clamp_chars, epoch_num_to_naive, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
+    AGENT_CODEX, ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text, clamp_chars,
+    epoch_num_to_naive, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
     sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
 };
 use crate::model::{
@@ -107,7 +107,10 @@ fn extract_codex_usage(payload: &Map<String, Value>) -> Option<TokenUsage> {
     let usage = payload
         .get("info")
         .and_then(Value::as_object)
-        .and_then(|info| info.get("last_token_usage").or_else(|| info.get("total_token_usage")))
+        .and_then(|info| {
+            info.get("last_token_usage")
+                .or_else(|| info.get("total_token_usage"))
+        })
         .and_then(Value::as_object)?;
     let input = usage.get("input_tokens").and_then(Value::as_i64);
     let output = usage.get("output_tokens").and_then(Value::as_i64);
@@ -211,9 +214,7 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         }
 
         let native_key = value_to_opt_str(rec.get("ordinal"));
-        let replay = native_key
-            .as_ref()
-            .is_some_and(|k| native_seen.contains(k));
+        let replay = native_key.as_ref().is_some_and(|k| native_seen.contains(k));
         let step_id = format!("{session_id}:{seq}");
 
         let inner = payload
@@ -562,16 +563,52 @@ fn load_single_codex_state_meta(db_path: &Path) -> HashMap<String, CodexThreadMe
     if cols.contains("id") {
         let sel = [
             "id",
-            if cols.contains("title") { "title" } else { "NULL" },
+            if cols.contains("title") {
+                "title"
+            } else {
+                "NULL"
+            },
             if cols.contains("cwd") { "cwd" } else { "NULL" },
-            if cols.contains("git_branch") { "git_branch" } else { "NULL" },
-            if cols.contains("model") { "model" } else { "NULL" },
-            if cols.contains("cli_version") { "cli_version" } else { "NULL" },
-            if cols.contains("rollout_path") { "rollout_path" } else { "NULL" },
-            if cols.contains("first_user_message") { "first_user_message" } else { "NULL" },
-            if cols.contains("created_at") { "created_at" } else { "NULL" },
-            if cols.contains("updated_at") { "updated_at" } else { "NULL" },
-            if cols.contains("archived") { "archived" } else { "0" },
+            if cols.contains("git_branch") {
+                "git_branch"
+            } else {
+                "NULL"
+            },
+            if cols.contains("model") {
+                "model"
+            } else {
+                "NULL"
+            },
+            if cols.contains("cli_version") {
+                "cli_version"
+            } else {
+                "NULL"
+            },
+            if cols.contains("rollout_path") {
+                "rollout_path"
+            } else {
+                "NULL"
+            },
+            if cols.contains("first_user_message") {
+                "first_user_message"
+            } else {
+                "NULL"
+            },
+            if cols.contains("created_at") {
+                "created_at"
+            } else {
+                "NULL"
+            },
+            if cols.contains("updated_at") {
+                "updated_at"
+            } else {
+                "NULL"
+            },
+            if cols.contains("archived") {
+                "archived"
+            } else {
+                "0"
+            },
         ];
         let sql = format!("SELECT {} FROM threads", sel.join(", "));
         if let Ok(mut stmt) = db.conn.prepare(&sql)
@@ -656,7 +693,9 @@ fn collect_history_thread_ids(codex_root: Option<&Path>) -> HashSet<String> {
             && name.starts_with("thread_history_")
             && name.ends_with(".sqlite")
             && let Ok(db) = ReadOnlySqlite::open(&p)
-            && let Ok(mut stmt) = db.conn.prepare("SELECT DISTINCT thread_id FROM thread_items")
+            && let Ok(mut stmt) = db
+                .conn
+                .prepare("SELECT DISTINCT thread_id FROM thread_items")
             && let Ok(mut rows) = stmt.query([])
         {
             while let Ok(Some(r)) = rows.next() {
@@ -772,7 +811,8 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
             let (role, raw_text, failed) = match row.item_type.as_str() {
                 "userMessage" => (
                     "user",
-                    obj.map(|o| blocks_text(o.get("content"))).unwrap_or_default(),
+                    obj.map(|o| blocks_text(o.get("content")))
+                        .unwrap_or_default(),
                     false,
                 ),
                 "agentMessage" => (
@@ -828,7 +868,11 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
                         .filter(|v| !v.is_null())
                         .map(py_json_dumps)
                         .unwrap_or_default();
-                    let txt = if !err_txt.is_empty() { err_txt.clone() } else { res_txt };
+                    let txt = if !err_txt.is_empty() {
+                        err_txt.clone()
+                    } else {
+                        res_txt
+                    };
                     let is_err = !err_txt.is_empty()
                         || obj
                             .and_then(|o| o.get("status"))
@@ -950,7 +994,9 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
                         &mut sub_emit,
                     );
                     let call_id = format!("{step_id}:{n_tools}");
-                    let has_err = obj.and_then(|o| o.get("error")).is_some_and(|e| !e.is_null());
+                    let has_err = obj
+                        .and_then(|o| o.get("error"))
+                        .is_some_and(|e| !e.is_null());
                     let ok = if has_err {
                         Some(false)
                     } else {
@@ -1020,7 +1066,8 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
                         arg_preview: None,
                     });
                     n_tools += 1;
-                    if let Some(changes) = obj.and_then(|o| o.get("changes")).and_then(Value::as_array)
+                    if let Some(changes) =
+                        obj.and_then(|o| o.get("changes")).and_then(Value::as_array)
                     {
                         for ch in changes {
                             let p = ch.get("path").and_then(Value::as_str);
@@ -1146,7 +1193,10 @@ fn parse_codex_state_db(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
     let mut ordered_ids: Vec<String> = state_meta.keys().cloned().collect();
     ordered_ids.sort();
     for tid in ordered_ids {
-        if rollout_ids.contains(&tid) || history_ids.contains(&tid) || newer_state_ids.contains(&tid) {
+        if rollout_ids.contains(&tid)
+            || history_ids.contains(&tid)
+            || newer_state_ids.contains(&tid)
+        {
             continue;
         }
         let meta = &state_meta[&tid];
@@ -1238,13 +1288,37 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
     }
     let sel = [
         "thread_id",
-        if cols.contains("display_title") { "display_title" } else { "NULL" },
+        if cols.contains("display_title") {
+            "display_title"
+        } else {
+            "NULL"
+        },
         if cols.contains("cwd") { "cwd" } else { "NULL" },
-        if cols.contains("git_branch") { "git_branch" } else { "NULL" },
-        if cols.contains("model_provider") { "model_provider" } else { "NULL" },
-        if cols.contains("source_created_at") { "source_created_at" } else { "NULL" },
-        if cols.contains("source_updated_at") { "source_updated_at" } else { "NULL" },
-        if cols.contains("missing_candidate") { "missing_candidate" } else { "1" },
+        if cols.contains("git_branch") {
+            "git_branch"
+        } else {
+            "NULL"
+        },
+        if cols.contains("model_provider") {
+            "model_provider"
+        } else {
+            "NULL"
+        },
+        if cols.contains("source_created_at") {
+            "source_created_at"
+        } else {
+            "NULL"
+        },
+        if cols.contains("source_updated_at") {
+            "source_updated_at"
+        } else {
+            "NULL"
+        },
+        if cols.contains("missing_candidate") {
+            "missing_candidate"
+        } else {
+            "1"
+        },
     ];
     let order_by = if cols.contains("source_created_at") {
         "source_created_at, thread_id"
@@ -1267,7 +1341,8 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
         let Ok(tid) = r.get::<_, String>(0) else {
             continue;
         };
-        if rollout_ids.contains(&tid) || history_ids.contains(&tid) || state_meta.contains_key(&tid) {
+        if rollout_ids.contains(&tid) || history_ids.contains(&tid) || state_meta.contains_key(&tid)
+        {
             continue;
         }
         let title = sql_val_to_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null));

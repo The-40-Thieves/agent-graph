@@ -43,8 +43,10 @@ struct HeldWriterLock {
 const LEGACY_LOCK_OS_HOLDER: &str = "held-with-os-lock";
 
 fn claimed_by_os_lock_holder(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .is_ok_and(|text| text.lines().any(|line| line.trim() == LEGACY_LOCK_OS_HOLDER))
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim() == LEGACY_LOCK_OS_HOLDER)
+    })
 }
 
 /// How often a held legacy lock file is touched, well inside [`LEGACY_LOCK_STALE`].
@@ -134,7 +136,9 @@ pub struct DbWriterLockGuard {
 
 impl std::fmt::Debug for DbWriterLockGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DbWriterLockGuard").field("lock_path", &self.lock_path).finish()
+        f.debug_struct("DbWriterLockGuard")
+            .field("lock_path", &self.lock_path)
+            .finish()
     }
 }
 
@@ -160,7 +164,11 @@ fn sibling_lock_path(db_path: &Path, suffix: &str) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut name = std::ffi::OsString::from(".");
-    name.push(db_path.file_name().unwrap_or_else(|| "agentgraph.duckdb".as_ref()));
+    name.push(
+        db_path
+            .file_name()
+            .unwrap_or_else(|| "agentgraph.duckdb".as_ref()),
+    );
     name.push(suffix);
     parent.join(name)
 }
@@ -284,7 +292,9 @@ pub(crate) fn is_transient_db_lock_error(msg: &str) -> bool {
 /// A refresh holds DuckDB's write lock only while it loads parsed batches, so a reader waits
 /// out that phase: up to about 5 s in all before it gives up.
 pub fn open_duckdb_readonly_resilient(db_path: &Path) -> anyhow::Result<Connection> {
-    const BACKOFFS_MS: [u64; 13] = [15, 30, 60, 100, 150, 200, 250, 350, 500, 750, 800, 900, 1000];
+    const BACKOFFS_MS: [u64; 13] = [
+        15, 30, 60, 100, 150, 200, 250, 350, 500, 750, 800, 900, 1000,
+    ];
     let mut last_err: Option<anyhow::Error> = None;
     for (idx, delay) in BACKOFFS_MS.iter().enumerate() {
         let cfg = Config::default().access_mode(AccessMode::ReadOnly)?;
@@ -293,10 +303,10 @@ pub fn open_duckdb_readonly_resilient(db_path: &Path) -> anyhow::Result<Connecti
             Err(err) => {
                 let msg = format!("{err:#}");
                 let transient = is_transient_db_lock_error(&msg);
-                last_err = Some(anyhow::Error::new(err).context(format!(
-                    "opening {} read-only",
-                    db_path.display()
-                )));
+                last_err = Some(
+                    anyhow::Error::new(err)
+                        .context(format!("opening {} read-only", db_path.display())),
+                );
                 if !transient || idx + 1 >= BACKOFFS_MS.len() {
                     break;
                 }
@@ -522,8 +532,8 @@ fn decode_swap_marker(bytes: &[u8]) -> PathBuf {
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut f = std::fs::File::create(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .with_context(|| format!("writing {}", path.display()))
@@ -629,7 +639,11 @@ pub fn recover_missing_db(db_path: &Path) -> anyhow::Result<Option<PathBuf>> {
     let src_wal = wal_path(&src);
     if src_wal.is_file() {
         std::fs::rename(&src_wal, wal_path(db_path)).with_context(|| {
-            format!("restoring {} beside {}", src_wal.display(), db_path.display())
+            format!(
+                "restoring {} beside {}",
+                src_wal.display(),
+                db_path.display()
+            )
         })?;
     }
     std::fs::rename(&src, db_path)
@@ -696,7 +710,9 @@ fn opt_bool_value(v: Option<bool>) -> DuckValue {
 
 /// Column map matching Python's `_COLUMNS` (for `schema_v1 = true`) or the extended v2 layout.
 #[must_use]
-pub fn schema_columns(schema_v1: bool) -> BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
+pub fn schema_columns(
+    schema_v1: bool,
+) -> BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
     let mut sessions = BTreeMap::from([
         ("session_id", "VARCHAR"),
         ("thread_id", "VARCHAR"),
@@ -1179,10 +1195,7 @@ fn append_tool_calls(con: &Connection, emits: &[Emit]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn append_tool_call_row(
-    app: &mut duckdb::Appender<'_>,
-    r: &ToolCallRow,
-) -> anyhow::Result<()> {
+fn append_tool_call_row(app: &mut duckdb::Appender<'_>, r: &ToolCallRow) -> anyhow::Result<()> {
     let vals = [
         DuckValue::Text(r.call_id.clone()),
         opt_str_value(r.native_call_id.as_deref()),
@@ -1300,9 +1313,8 @@ pub fn write_store_meta(db_path: &Path, entries: &BTreeMap<String, String>) -> a
     con.execute_batch(
         "CREATE TABLE IF NOT EXISTS agent_graph_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
     )?;
-    let mut stmt = con.prepare(
-        "INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES (?, ?)",
-    )?;
+    let mut stmt =
+        con.prepare("INSERT OR REPLACE INTO agent_graph_meta (key, value) VALUES (?, ?)")?;
     for (k, v) in entries {
         stmt.execute([k.as_str(), v.as_str()])?;
     }
@@ -1585,7 +1597,10 @@ impl FullStreamLoader {
                 }
             }
         }
-        let con = self.con.as_ref().context("staging connection already closed")?;
+        let con = self
+            .con
+            .as_ref()
+            .context("staging connection already closed")?;
         append_sessions(con, emits, self.schema_v1, !self.schema_v1)?;
         append_steps(
             con,
@@ -1712,10 +1727,10 @@ fn open_incremental_target(db_path: &Path) -> anyhow::Result<(Connection, Option
             make_db_private(&st_path);
             Ok((st_con, Some(st_path)))
         }
-        Err(err) => {
-            Err(anyhow::Error::new(err)
-                .context(format!("opening {} for incremental refresh", db_path.display())))
-        }
+        Err(err) => Err(anyhow::Error::new(err).context(format!(
+            "opening {} for incremental refresh",
+            db_path.display()
+        ))),
     }
 }
 
@@ -1858,10 +1873,7 @@ impl IncrementalStreamLoader {
         restored_sessions: &[String],
     ) -> anyhow::Result<TableCounts> {
         self.ensure_open()?;
-        let con = self
-            .con
-            .take()
-            .context("incremental connection closed")?;
+        let con = self.con.take().context("incremental connection closed")?;
         if !self.schema_v1 {
             apply_pruned_updates(&con, newly_pruned_sessions, restored_sessions)?;
         }
@@ -2189,7 +2201,9 @@ pub fn history_at_risk_sources_for_source(
             };
             let mut s = con.prepare(sql)?;
             let rows = s
-                .query_map([sid], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .query_map([sid], |r| {
+                    Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
@@ -2198,7 +2212,9 @@ pub fn history_at_risk_sources_for_source(
                 "SELECT DISTINCT agent, source_path FROM sessions WHERE source_path IS NOT NULL",
             )?;
             let rows = s
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?))))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }
@@ -2243,7 +2259,10 @@ pub fn print_report(db_path: &Path) -> anyhow::Result<()> {
             if cols.is_none() {
                 cols = Some(
                     (0..col_count)
-                        .map(|i| s.column_name(i).map_or_else(|_| String::new(), Clone::clone))
+                        .map(|i| {
+                            s.column_name(i)
+                                .map_or_else(|_| String::new(), Clone::clone)
+                        })
                         .collect(),
                 );
             }
@@ -2448,7 +2467,10 @@ mod tests {
 
         let prev = last_good_db_path(&db);
         assert_eq!(read(&db), "new");
-        assert!(!wal_path(&db).exists(), "the old WAL must not meet the new database");
+        assert!(
+            !wal_path(&db).exists(),
+            "the old WAL must not meet the new database"
+        );
         assert_eq!(read(&prev), "old");
         assert_eq!(read(&wal_path(&prev)), "old-wal");
         assert!(!staging.exists());
@@ -2459,7 +2481,10 @@ mod tests {
         replace_db_file_resilient(&staging, &db).unwrap();
         assert_eq!(read(&db), "newer");
         assert_eq!(read(&prev), "new");
-        assert!(!wal_path(&prev).exists(), "a stale WAL must not follow the next copy");
+        assert!(
+            !wal_path(&prev).exists(),
+            "a stale WAL must not follow the next copy"
+        );
     }
 
     #[test]
@@ -2535,9 +2560,15 @@ mod tests {
         assert_eq!(read(&db), "old");
         assert_eq!(read(&wal_path(&db)), "old-wal");
         assert!(!wal_path(&prev).exists());
-        assert!(!staging.exists(), "the unswapped staging database is dropped");
+        assert!(
+            !staging.exists(),
+            "the unswapped staging database is dropped"
+        );
         assert!(!swap_marker_path(&db).exists());
-        assert!(!recover_interrupted_swap(&db).unwrap(), "nothing left to recover");
+        assert!(
+            !recover_interrupted_swap(&db).unwrap(),
+            "nothing left to recover"
+        );
     }
 
     #[test]
@@ -2554,7 +2585,10 @@ mod tests {
 
         assert!(recover_interrupted_swap(&db).unwrap());
         assert_eq!(read(&db), "new");
-        assert!(!wal_path(&db).exists(), "the old WAL must not meet the new database");
+        assert!(
+            !wal_path(&db).exists(),
+            "the old WAL must not meet the new database"
+        );
         assert_eq!(read(&wal_path(&prev)), "old-wal");
         assert!(!swap_marker_path(&db).exists());
     }
@@ -2572,7 +2606,10 @@ mod tests {
         let missing = tmp.path().join("missing.duckdb");
         std::fs::write(wal_path(&db), "new-wal").unwrap();
         replace_db_file_resilient(&missing, &db).unwrap_err();
-        assert!(!swap_marker_path(&db).exists(), "a failed swap that restored its WAL");
+        assert!(
+            !swap_marker_path(&db).exists(),
+            "a failed swap that restored its WAL"
+        );
         assert_eq!(read(&wal_path(&db)), "new-wal");
     }
 
@@ -2592,7 +2629,11 @@ mod tests {
         let staging = tmp.path().join("staging.duckdb");
         std::fs::write(&staging, "new").unwrap();
         replace_db_file_resilient(&staging, &db).unwrap_err();
-        assert_eq!(read(&wal_path(&prev)), "old-wal", "the moved WAL is never deleted");
+        assert_eq!(
+            read(&wal_path(&prev)),
+            "old-wal",
+            "the moved WAL is never deleted"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2621,7 +2662,10 @@ mod tests {
     #[test]
     fn swap_markers_round_trip_the_staging_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join("dir with spaces").join("st\u{e9}ging.duckdb");
+        let staging = tmp
+            .path()
+            .join("dir with spaces")
+            .join("st\u{e9}ging.duckdb");
         assert_eq!(decode_swap_marker(&encode_swap_marker(&staging)), staging);
     }
 
@@ -2668,7 +2712,10 @@ mod tests {
 
         replace_db_file_resilient(&staging, &db).unwrap();
         assert_eq!(read(&db), "new");
-        assert!(!wal_path(&db).exists(), "the orphan WAL never meets the new database");
+        assert!(
+            !wal_path(&db).exists(),
+            "the orphan WAL never meets the new database"
+        );
         assert_eq!(read(&prev), "old");
         assert_eq!(read(&wal_path(&prev)), "old-wal");
     }
@@ -2717,8 +2764,14 @@ mod tests {
         );
         drop(outer);
         assert!(!lock_held_elsewhere(&db));
-        assert!(writer_lock_path(&db).is_file(), "the OS lock file is never deleted");
-        assert!(!legacy_writer_lock_path(&db).exists(), "the legacy lock file is released");
+        assert!(
+            writer_lock_path(&db).is_file(),
+            "the OS lock file is never deleted"
+        );
+        assert!(
+            !legacy_writer_lock_path(&db).exists(),
+            "the legacy lock file is released"
+        );
     }
 
     #[test]
@@ -2732,7 +2785,10 @@ mod tests {
         other.set_modified(long_ago).unwrap();
 
         let err = DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap_err();
-        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("another agent-graph process"),
+            "{err:#}"
+        );
         drop(other);
         DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
     }
@@ -2745,7 +2801,8 @@ mod tests {
         // and that release would have broken it at this age too.
         let legacy = legacy_writer_lock_path(&db);
         let file = std::fs::File::create(&legacy).unwrap();
-        file.set_modified(std::time::SystemTime::now() - LEGACY_LOCK_STALE * 2).unwrap();
+        file.set_modified(std::time::SystemTime::now() - LEGACY_LOCK_STALE * 2)
+            .unwrap();
         drop(file);
         DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap();
     }
@@ -2757,8 +2814,14 @@ mod tests {
         // An older release holds its lock by owning this file, and takes no OS lock.
         std::fs::write(legacy_writer_lock_path(&db), "pid=4242\n").unwrap();
         let err = DbWriterLockGuard::acquire_waiting(&db, Duration::from_millis(100)).unwrap_err();
-        assert!(format!("{err:#}").contains("older agent-graph process"), "{err:#}");
-        assert!(!lock_held_elsewhere(&db), "a writer that gave up releases the OS lock");
+        assert!(
+            format!("{err:#}").contains("older agent-graph process"),
+            "{err:#}"
+        );
+        assert!(
+            !lock_held_elsewhere(&db),
+            "a writer that gave up releases the OS lock"
+        );
 
         // That release deletes its file when it finishes.
         std::fs::remove_file(legacy_writer_lock_path(&db)).unwrap();
@@ -2795,7 +2858,10 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert!(blocked.is_err(), "a guard on one thread does not admit another");
+        assert!(
+            blocked.is_err(),
+            "a guard on one thread does not admit another"
+        );
         drop(held);
         let other_db = db.clone();
         std::thread::spawn(move || DbWriterLockGuard::acquire(&other_db).map(drop))
@@ -2814,7 +2880,10 @@ mod tests {
         let started = Instant::now();
         let err = write_store_meta(&db, &BTreeMap::from([("k".to_string(), "v".to_string())]))
             .unwrap_err();
-        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("another agent-graph process"),
+            "{err:#}"
+        );
         assert!(started.elapsed() >= WRITER_LOCK_WAIT);
         assert!(!db.exists(), "nothing was written");
     }
@@ -2831,7 +2900,10 @@ mod tests {
             .open(legacy_writer_lock_path(&db))
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(legacy_writer_active(&db), "fresh, so it is not broken by age");
+        assert!(
+            legacy_writer_active(&db),
+            "fresh, so it is not broken by age"
+        );
         drop(held);
         OpenOptions::new()
             .write(true)
@@ -2849,7 +2921,10 @@ mod tests {
         other.lock().unwrap();
         let backup = tmp.path().join("backup.duckdb");
         let err = backup_db_with_wal(&db, &backup).unwrap_err();
-        assert!(format!("{err:#}").contains("another agent-graph process"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("another agent-graph process"),
+            "{err:#}"
+        );
         assert!(!backup.exists(), "nothing was copied");
     }
 
@@ -2882,7 +2957,10 @@ mod tests {
         backup_db_with_wal(&db, &backup).unwrap_err();
         assert_eq!(read(&backup), "old");
         assert_eq!(read(&wal_path(&backup)), "old-wal");
-        assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+        assert!(
+            !with_suffix(&backup, ".partial").exists(),
+            "the staged copy is removed"
+        );
     }
 
     #[test]
@@ -2899,9 +2977,16 @@ mod tests {
         std::fs::write(&db, "new").unwrap();
 
         backup_db_with_wal(&db, &backup).unwrap_err();
-        assert_eq!(read(&backup), "old", "the database was not replaced beside the old WAL");
+        assert_eq!(
+            read(&backup),
+            "old",
+            "the database was not replaced beside the old WAL"
+        );
         assert_eq!(read(&wal_path(&backup)), "old-wal");
-        assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+        assert!(
+            !with_suffix(&backup, ".partial").exists(),
+            "the staged copy is removed"
+        );
     }
 
     #[test]
@@ -2917,9 +3002,16 @@ mod tests {
         std::fs::write(wal_path(&db), "new-wal").unwrap();
 
         backup_db_with_wal(&db, &backup).unwrap_err();
-        assert_eq!(read(&wal_path(&backup)), "old-wal", "the old WAL is back in place");
+        assert_eq!(
+            read(&wal_path(&backup)),
+            "old-wal",
+            "the old WAL is back in place"
+        );
         assert!(!with_suffix(&wal_path(&backup), ".old").exists());
-        assert!(!with_suffix(&backup, ".partial").exists(), "the staged copy is removed");
+        assert!(
+            !with_suffix(&backup, ".partial").exists(),
+            "the staged copy is removed"
+        );
     }
 
     #[test]

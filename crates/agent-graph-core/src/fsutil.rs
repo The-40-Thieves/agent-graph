@@ -26,7 +26,8 @@ pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
         }
     }
     #[cfg(not(unix))]
-    std::fs::create_dir_all(dir).with_context(|| format!("creating directory {}", dir.display()))?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating directory {}", dir.display()))?;
     Ok(())
 }
 
@@ -105,7 +106,6 @@ pub(crate) fn create_private_file(path: &Path) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
-
 /// Make a rename or new file in `dir` survive a power loss. Windows (NTFS) journals directory
 /// metadata itself and cannot open a directory as a plain file, so there it does nothing.
 pub(crate) fn sync_dir(dir: &Path) -> anyhow::Result<()> {
@@ -134,8 +134,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     tmp.write_all(bytes)
         .and_then(|()| tmp.as_file().sync_all())
         .with_context(|| format!("writing a temp file for {}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::Error::new(e.error).context(format!("replacing {}", path.display())))?;
+    tmp.persist(path).map_err(|e| {
+        anyhow::Error::new(e.error).context(format!("replacing {}", path.display()))
+    })?;
     sync_dir(parent)
 }
 
@@ -162,15 +163,17 @@ pub(crate) fn keep_backup(path: &Path, backup: &Path) -> anyhow::Result<()> {
                 return Ok(());
             }
             Err(err) => {
-                return Err(anyhow::Error::new(err)
-                    .context(format!("copying {} to {}", path.display(), tmp.display())));
+                return Err(anyhow::Error::new(err).context(format!(
+                    "copying {} to {}",
+                    path.display(),
+                    tmp.display()
+                )));
             }
         }
     }
     // `rename` replaces an existing backup on every platform (MoveFileExW with
     // MOVEFILE_REPLACE_EXISTING on Windows).
-    std::fs::rename(&tmp, backup)
-        .with_context(|| format!("replacing {}", backup.display()))?;
+    std::fs::rename(&tmp, backup).with_context(|| format!("replacing {}", backup.display()))?;
     tmp.keep().ok();
     sync_dir(parent)
 }
@@ -252,7 +255,10 @@ mod tests {
 
         keep_backup(&path, &backup).unwrap();
         std::fs::write(&target, "new").unwrap();
-        assert!(!backup.is_symlink(), "the backup holds the contents, not the link");
+        assert!(
+            !backup.is_symlink(),
+            "the backup holds the contents, not the link"
+        );
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old");
     }
 

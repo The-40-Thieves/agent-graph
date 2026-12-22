@@ -34,7 +34,10 @@ pub fn iter_grok(root: &Path) -> Vec<PathBuf> {
         let p = entry.path();
         if p.is_file()
             && let Some(name) = p.file_name().and_then(|n| n.to_str())
-            && matches!(name, "updates.jsonl" | "chat_history.jsonl" | "summary.json")
+            && matches!(
+                name,
+                "updates.jsonl" | "chat_history.jsonl" | "summary.json"
+            )
             && let Some(parent) = p.parent()
         {
             dirs.insert(parent.to_path_buf());
@@ -46,7 +49,11 @@ pub fn iter_grok(root: &Path) -> Vec<PathBuf> {
         let upd = dir.join("updates.jsonl");
         let chat = dir.join("chat_history.jsonl");
         let sum = dir.join("summary.json");
-        if upd.is_file() && std::fs::metadata(&upd).map(|m| m.len() > 0).unwrap_or(false) {
+        if upd.is_file()
+            && std::fs::metadata(&upd)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
             chosen.push(upd);
         } else if chat.is_file() {
             chosen.push(chat);
@@ -117,7 +124,10 @@ fn extract_content_text(val: Option<&Value>) -> String {
             .iter()
             .filter_map(|item| match item {
                 Value::String(s) => Some(s.clone()),
-                Value::Object(m) => m.get("text").and_then(Value::as_str).map(ToString::to_string),
+                Value::Object(m) => m
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -298,9 +308,10 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         &mut seq,
                         &mut prev_step_id,
                     );
-                    let raw_tool = value_to_opt_str(upd.get("title").or_else(|| upd.get("toolName")))
-                        .or_else(|| value_to_opt_str(upd.get("kind")))
-                        .unwrap_or_else(|| "tool".to_string());
+                    let raw_tool =
+                        value_to_opt_str(upd.get("title").or_else(|| upd.get("toolName")))
+                            .or_else(|| value_to_opt_str(upd.get("kind")))
+                            .unwrap_or_else(|| "tool".to_string());
                     let status = upd.get("status").and_then(Value::as_str);
                     let failed = status.is_some_and(|s| s == "failed" || s == "error");
                     let body = extract_content_text(upd.get("content"));
@@ -416,8 +427,8 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         &mut seq,
                         &mut prev_step_id,
                     );
-                    let summary = value_to_opt_str(upd.get("event_name"))
-                        .unwrap_or_else(|| kind.to_string());
+                    let summary =
+                        value_to_opt_str(upd.get("event_name")).unwrap_or_else(|| kind.to_string());
                     let step_id = format!("{session_id}:{seq}");
                     let (stored, len) =
                         apply_text_policy(Some(&summary), text_mode, "event", false, emit);

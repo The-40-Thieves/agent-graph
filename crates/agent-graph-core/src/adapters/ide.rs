@@ -22,7 +22,15 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const MAX_ZED_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-const SKIP_DIRS: &[&str] = &["Cache", "CachedData", "node_modules", ".git", "target", ".venv", "dist"];
+const SKIP_DIRS: &[&str] = &[
+    "Cache",
+    "CachedData",
+    "node_modules",
+    ".git",
+    "target",
+    ".venv",
+    "dist",
+];
 
 fn is_skip_entry(entry: &walkdir::DirEntry) -> bool {
     entry
@@ -34,7 +42,10 @@ fn is_skip_entry(entry: &walkdir::DirEntry) -> bool {
 fn short_path_hash(path: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
-    format!("{:x}", hasher.finalize()).chars().take(12).collect()
+    format!("{:x}", hasher.finalize())
+        .chars()
+        .take(12)
+        .collect()
 }
 
 fn opt_redacted_title(raw: Option<&str>, mode: TextMode, emit: &mut Emit) -> Option<String> {
@@ -60,7 +71,10 @@ fn decode_file_uri(raw: &str) -> Option<String> {
     if let Some(rest) = trimmed.strip_prefix("file:///") {
         let decoded = percent_decode_str(rest).decode_utf8_lossy();
         let candidate = if decoded.as_bytes().get(1) == Some(&b':')
-            && decoded.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && decoded
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
         {
             decoded.into_owned()
         } else {
@@ -71,7 +85,10 @@ fn decode_file_uri(raw: &str) -> Option<String> {
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let decoded = percent_decode_str(rest).decode_utf8_lossy();
         let norm = if decoded.starts_with('/')
-            && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+            && decoded
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_alphabetic)
             && decoded.as_bytes().get(2) == Some(&b':')
         {
             &decoded[1..]
@@ -81,7 +98,10 @@ fn decode_file_uri(raw: &str) -> Option<String> {
         return normalize_path(Some(norm));
     }
     let candidate = if trimmed.starts_with('/')
-        && trimmed.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
         && trimmed.as_bytes().get(2) == Some(&b':')
     {
         &trimmed[1..]
@@ -104,7 +124,9 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<Stri
 const MAX_VSCODE_PATCH_ARRAY_LEN: usize = 65_536;
 
 fn apply_vscode_array_delta(arr: &mut Vec<Value>, val: &Value, insert_idx: Option<usize>) {
-    let items: &[Value] = val.as_array().map_or(std::slice::from_ref(val), Vec::as_slice);
+    let items: &[Value] = val
+        .as_array()
+        .map_or(std::slice::from_ref(val), Vec::as_slice);
     if arr.len().saturating_add(items.len()) > MAX_VSCODE_PATCH_ARRAY_LEN {
         return;
     }
@@ -134,7 +156,9 @@ fn apply_vscode_patch(
     for seg in &k_path[..k_path.len() - 1] {
         match (cur, seg) {
             (Value::Object(map), Value::String(key)) => {
-                cur = map.entry(key.clone()).or_insert_with(|| Value::Object(Default::default()));
+                cur = map
+                    .entry(key.clone())
+                    .or_insert_with(|| Value::Object(Default::default()));
             }
             (Value::Array(arr), Value::Number(num)) => {
                 let Some(idx) = num.as_u64().and_then(|u| usize::try_from(u).ok()) else {
@@ -152,7 +176,9 @@ fn apply_vscode_patch(
     match (cur, last) {
         (Value::Object(map), Value::String(key)) => {
             if kind == 2 {
-                let entry = map.entry(key.clone()).or_insert_with(|| Value::Array(Vec::new()));
+                let entry = map
+                    .entry(key.clone())
+                    .or_insert_with(|| Value::Array(Vec::new()));
                 if !entry.is_array() {
                     *entry = Value::Array(Vec::new());
                 }
@@ -203,7 +229,11 @@ fn extract_opt_i64(obj: Option<&Value>, keys: &[&str]) -> Option<i64> {
 fn extract_opt_f64(obj: Option<&Value>, keys: &[&str]) -> Option<f64> {
     let map = obj?.as_object()?;
     for key in keys {
-        if let Some(n) = map.get(*key).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        if let Some(n) = map
+            .get(*key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
             return Some(n);
         }
     }
@@ -298,7 +328,11 @@ fn record_tool_call(
         );
     }
     if let Some(raw_text) = preview_src {
-        let how_src = if tool_class == "shell" { "shell" } else { "prose" };
+        let how_src = if tool_class == "shell" {
+            "shell"
+        } else {
+            "prose"
+        };
         for (found, op, how) in mine_paths(Some(raw_text), class_op(tool_class), 15, how_src) {
             add_touch(
                 emit,
@@ -612,10 +646,8 @@ pub fn parse_vscode_copilot(path: &Path, text_mode: TextMode) -> std::io::Result
             let meta = req.get("result").and_then(|r| r.get("metadata"));
             let usage = {
                 let in_t = extract_opt_i64(meta, &["promptTokens", "inputTokens", "input_tokens"]);
-                let out_t = extract_opt_i64(
-                    meta,
-                    &["outputTokens", "completionTokens", "output_tokens"],
-                );
+                let out_t =
+                    extract_opt_i64(meta, &["outputTokens", "completionTokens", "output_tokens"]);
                 if in_t.is_some() || out_t.is_some() {
                     Some(TokenUsage {
                         input_tokens: in_t,
@@ -794,7 +826,10 @@ pub fn iter_cline(root: &Path) -> Vec<PathBuf> {
 
 fn cline_variant(path: &Path) -> String {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("roo-cline") || lower.contains("rooveterinaryinc") || lower.contains("roo-code") {
+    if lower.contains("roo-cline")
+        || lower.contains("rooveterinaryinc")
+        || lower.contains("roo-code")
+    {
         "roo-code".to_string()
     } else if lower.contains("kilocode") || lower.contains("kilo-code") {
         "kilo-code".to_string()
@@ -881,7 +916,8 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         .and_then(Value::as_str)
                         .and_then(|txt| serde_json::from_str::<Value>(txt).ok());
                     let in_t = extract_opt_i64(parsed_info.as_ref(), &["tokensIn", "inputTokens"]);
-                    let out_t = extract_opt_i64(parsed_info.as_ref(), &["tokensOut", "outputTokens"]);
+                    let out_t =
+                        extract_opt_i64(parsed_info.as_ref(), &["tokensOut", "outputTokens"]);
                     let cw_t = extract_opt_i64(parsed_info.as_ref(), &["cacheWrites"]);
                     let cr_t = extract_opt_i64(parsed_info.as_ref(), &["cacheReads"]);
                     let cost_usd = extract_opt_f64(parsed_info.as_ref(), &["cost"]);
@@ -1075,8 +1111,13 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 }
                 if !res_txt.trim().is_empty() {
                     let res_step_id = format!("{session_id}:{seq}");
-                    let (stored, len) =
-                        apply_text_policy(Some(&res_txt), text_mode, "tool", !computed_ok, &mut emit);
+                    let (stored, len) = apply_text_policy(
+                        Some(&res_txt),
+                        text_mode,
+                        "tool",
+                        !computed_ok,
+                        &mut emit,
+                    );
                     emit.steps.push(StepRow {
                         step_id: res_step_id.clone(),
                         session_id: session_id.clone(),
@@ -1174,9 +1215,9 @@ pub fn iter_windsurf(root: &Path) -> Vec<PathBuf> {
             continue;
         }
         let in_cascade = p.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("cascade") || s.eq_ignore_ascii_case("conversations"))
+            c.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("cascade") || s.eq_ignore_ascii_case("conversations")
+            })
         });
         let direct = p.parent().is_some_and(|d| d == root);
         if (in_cascade || direct) && seen.insert(p.to_path_buf()) {
@@ -1250,7 +1291,9 @@ pub fn parse_windsurf(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             Ok(Value::Array(arr)) => {
                 for it in arr {
                     if let Some(m) = it.as_object() {
-                        if let Some(cid) = extract_str(m.get("cascadeId").or_else(|| m.get("sessionId"))) {
+                        if let Some(cid) =
+                            extract_str(m.get("cascadeId").or_else(|| m.get("sessionId")))
+                        {
                             raw_id = cid;
                         }
                         if title_raw.is_none() {
@@ -1328,10 +1371,13 @@ pub fn parse_windsurf(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
 
         let tool_name = extract_str(rec.get("toolName").or_else(|| rec.get("tool")));
         if let Some(tname) = tool_name {
-            let args = rec.get("args").or_else(|| rec.get("input")).or_else(|| rec.get("arguments"));
-            let preview = args
-                .map(py_json_dumps)
-                .or_else(|| extract_str(rec.get("filePath")).or_else(|| extract_str(rec.get("path"))));
+            let args = rec
+                .get("args")
+                .or_else(|| rec.get("input"))
+                .or_else(|| rec.get("arguments"));
+            let preview = args.map(py_json_dumps).or_else(|| {
+                extract_str(rec.get("filePath")).or_else(|| extract_str(rec.get("path")))
+            });
             let ok = rec.get("ok").and_then(Value::as_bool).or_else(|| {
                 rec.get("status")
                     .and_then(Value::as_str)
@@ -1504,7 +1550,11 @@ pub fn parse_aider(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         }
     }
 
-    if blocks.is_empty() || blocks.iter().all(|b| b.lines.iter().all(|l| l.trim().is_empty())) {
+    if blocks.is_empty()
+        || blocks
+            .iter()
+            .all(|b| b.lines.iter().all(|l| l.trim().is_empty()))
+    {
         return Ok(emit);
     }
 
@@ -1836,8 +1886,7 @@ fn decode_zed_payload(data: &[u8], data_type: Option<&str>) -> std::io::Result<V
         data.to_vec()
     };
     let text = String::from_utf8_lossy(&raw_bytes);
-    serde_json::from_str(&text)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    serde_json::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn ingest_zed_thread_obj(
@@ -1914,7 +1963,9 @@ fn ingest_zed_thread_obj(
                 for part in arr {
                     if let Some(s) = part.as_str() {
                         text_parts.push(s.to_string());
-                    } else if let Some(s) = extract_str(part.get("Text").or_else(|| part.get("text"))) {
+                    } else if let Some(s) =
+                        extract_str(part.get("Text").or_else(|| part.get("text")))
+                    {
                         text_parts.push(s);
                     } else if let Some(tu) = part.get("ToolUse").or_else(|| {
                         if part.get("type").and_then(Value::as_str) == Some("tool_use") {
@@ -1923,7 +1974,8 @@ fn ingest_zed_thread_obj(
                             None
                         }
                     }) {
-                        let name = extract_str(tu.get("name")).unwrap_or_else(|| "tool".to_string());
+                        let name =
+                            extract_str(tu.get("name")).unwrap_or_else(|| "tool".to_string());
                         let cid = extract_str(tu.get("id"));
                         let input = tu.get("input").cloned();
                         tools.push((name, cid, input));
@@ -2046,9 +2098,8 @@ pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         } else {
             "NULL"
         };
-        let sql = format!(
-            "SELECT id, {sum_expr}, {upd_expr}, {dt_expr}, data FROM threads ORDER BY id"
-        );
+        let sql =
+            format!("SELECT id, {sum_expr}, {upd_expr}, {dt_expr}, data FROM threads ORDER BY id");
         let mut stmt = ro
             .conn
             .prepare(&sql)
@@ -2118,8 +2169,13 @@ pub fn parse_zed(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     match serde_json::from_str::<Value>(&raw_str) {
         Ok(obj) if obj.is_object() => {
             let stem = strip_transcript_ext(path);
-            let raw_id = extract_str(obj.get("id"))
-                .unwrap_or_else(|| if stem.is_empty() { short_path_hash(path) } else { stem });
+            let raw_id = extract_str(obj.get("id")).unwrap_or_else(|| {
+                if stem.is_empty() {
+                    short_path_hash(path)
+                } else {
+                    stem
+                }
+            });
             ingest_zed_thread_obj(&mut emit, raw_id, path, None, None, &obj, text_mode);
         }
         _ => emit.bad_lines += 1,

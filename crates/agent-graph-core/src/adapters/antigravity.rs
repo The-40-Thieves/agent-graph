@@ -131,7 +131,8 @@ fn read_sibling_ag_metadata(session_dir: &Path, session_id: &str, hints: &mut Ag
         session_dir.join(".system_generated").join("metadata.json"),
     ];
     for meta_path in candidates {
-        let Ok(raw) = super::read_capped_to_string(&meta_path, super::MAX_SIDECAR_FILE_BYTES) else {
+        let Ok(raw) = super::read_capped_to_string(&meta_path, super::MAX_SIDECAR_FILE_BYTES)
+        else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -326,12 +327,10 @@ pub fn iter_antigravity(root: &Path) -> Vec<PathBuf> {
             .map(|e| e.path())
             .filter(|p| {
                 p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| {
-                            n.get(..11)
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("antigravity"))
-                        })
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.get(..11)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("antigravity"))
+                    })
             })
             .collect();
         sort_paths(&mut variants);
@@ -444,9 +443,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         }
 
         let native_key = value_to_opt_str(rec.get("step_index"));
-        let replay = native_key
-            .as_ref()
-            .is_some_and(|k| native_seen.contains(k));
+        let replay = native_key.as_ref().is_some_and(|k| native_seen.contains(k));
         let is_tool = is_ag_tool(&kind);
         let ok = if is_tool {
             rec.get("status")
@@ -916,7 +913,10 @@ mod tests {
             TextMode::TieredRedacted,
         )
         .unwrap();
-        assert_eq!(leaf_emit.sessions[0].thread_id.as_deref(), Some("sess-root-a"));
+        assert_eq!(
+            leaf_emit.sessions[0].thread_id.as_deref(),
+            Some("sess-root-a")
+        );
     }
 
     #[test]
@@ -934,7 +934,10 @@ mod tests {
         std::fs::write(&transcript, format!("{rec}\n")).unwrap();
 
         let emit = parse_antigravity(&transcript, TextMode::TieredRedacted).unwrap();
-        assert_eq!(emit.sessions[0].thread_id.as_deref(), Some("sess-casual-4444"));
+        assert_eq!(
+            emit.sessions[0].thread_id.as_deref(),
+            Some("sess-casual-4444")
+        );
     }
 
     #[test]
@@ -954,14 +957,14 @@ mod tests {
             serde_json::json!({"step_index":0,"source":"USER","type":"USER_INPUT","status":"DONE",
                 "created_at":"2026-12-17T10:00:00Z","content":"write some notes"}),
             serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
-                "created_at":"2026-12-17T10:00:01Z",
-                "tool_calls":[
-                    {"name":"write_file","args":{"Path":"/tmp/demo/notes.md","Content":"x","Overwrite":false}},
-                    {"name":"run_command","args":{"CommandLine":"cat /tmp/demo/notes.md","WaitMsBeforeAsync":0}},
-                    {"name":"read_file","args":{"Path":"/tmp/demo/readme.md"}},
-                    {"name":"edit_file","args":{"Edits":[{"Path":"/tmp/demo/lib.rs","Old":"a","New":"b"}]}},
-                    {"name":"call_mcp_tool","args":{"ServerName":"x","ToolName":"y"}}
-                ]}),
+            "created_at":"2026-12-17T10:00:01Z",
+            "tool_calls":[
+                {"name":"write_file","args":{"Path":"/tmp/demo/notes.md","Content":"x","Overwrite":false}},
+                {"name":"run_command","args":{"CommandLine":"cat /tmp/demo/notes.md","WaitMsBeforeAsync":0}},
+                {"name":"read_file","args":{"Path":"/tmp/demo/readme.md"}},
+                {"name":"edit_file","args":{"Edits":[{"Path":"/tmp/demo/lib.rs","Old":"a","New":"b"}]}},
+                {"name":"call_mcp_tool","args":{"ServerName":"x","ToolName":"y"}}
+            ]}),
             serde_json::json!({"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE",
                 "created_at":"2026-12-17T10:00:02Z","content":"ok"}),
         ];
@@ -988,7 +991,10 @@ mod tests {
             ]
         );
         assert!(emit.tool_calls.iter().all(|c| c.step_id.ends_with(":1")));
-        assert!(emit.tool_calls.iter().all(|c| c.arg_preview.is_none()), "--text none");
+        assert!(
+            emit.tool_calls.iter().all(|c| c.arg_preview.is_none()),
+            "--text none"
+        );
         assert_eq!(emit.sessions[0].n_tool_calls, 5);
 
         let touch = |p: &str| {
@@ -1026,7 +1032,10 @@ mod tests {
         for mode in [TextMode::TieredRedacted, TextMode::CompatPreview] {
             let emit = parse_antigravity(&path, mode).unwrap();
             let preview = emit.tool_calls[0].arg_preview.as_deref().unwrap();
-            assert!(!preview.contains("sk-ant"), "{mode:?} kept a fragment: {preview}");
+            assert!(
+                !preview.contains("sk-ant"),
+                "{mode:?} kept a fragment: {preview}"
+            );
             assert!(!preview.contains("QQQ"), "{mode:?} kept a fragment");
         }
     }

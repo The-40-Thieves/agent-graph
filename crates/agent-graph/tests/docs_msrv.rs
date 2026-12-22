@@ -4,7 +4,11 @@
 fn declared_rust_version(manifest: &str) -> Option<&str> {
     manifest.lines().find_map(|line| {
         let value = line.split('#').next()?.trim();
-        let value = value.strip_prefix("rust-version")?.trim_start().strip_prefix('=')?.trim();
+        let value = value
+            .strip_prefix("rust-version")?
+            .trim_start()
+            .strip_prefix('=')?
+            .trim();
         value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
@@ -14,7 +18,10 @@ fn declared_rust_version(manifest: &str) -> Option<&str> {
 
 #[test]
 fn rust_version_is_read_past_a_trailing_comment() {
-    assert_eq!(declared_rust_version("rust-version = \"1.89\" # MSRV"), Some("1.89"));
+    assert_eq!(
+        declared_rust_version("rust-version = \"1.89\" # MSRV"),
+        Some("1.89")
+    );
     assert_eq!(declared_rust_version("rust-version='1.89'"), Some("1.89"));
     assert_eq!(declared_rust_version("# rust-version = \"1.0\""), None);
 }

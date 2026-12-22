@@ -34,7 +34,11 @@ impl Embedder for MockSynonymEmbedder {
             .iter()
             .map(|t| {
                 let l = t.to_lowercase();
-                let auth = if l.contains("auth") || l.contains("jwt") || l.contains("credential") || l.contains("oauth") {
+                let auth = if l.contains("auth")
+                    || l.contains("jwt")
+                    || l.contains("credential")
+                    || l.contains("oauth")
+                {
                     1.0
                 } else {
                     0.02
@@ -361,7 +365,10 @@ fn test_bm25_syntax_fuzzy_and_highlighting() {
     assert_eq!(resp.hits.len(), 1);
     assert_eq!(resp.hits[0].session_id, "s-wal-new");
     let snip = resp.hits[0].snippet.as_deref().unwrap();
-    assert!(snip.contains("<mark>"), "expected highlighted mark in {snip}");
+    assert!(
+        snip.contains("<mark>"),
+        "expected highlighted mark in {snip}"
+    );
 
     // Special code path punctuation never triggers FTS5 syntax errors
     let code_resp = search_index(
@@ -413,7 +420,11 @@ fn test_exact_mode_deep_failed_tools_tool_names_and_skills() {
     assert_eq!(deep.hits.len(), 1);
     assert_eq!(deep.hits[0].session_id, "s-wal-old");
     assert!(deep.hits[0].has_failed_tool);
-    assert!(deep.hits[0].matched_in.contains(&"failed_tool_output".to_string()));
+    assert!(
+        deep.hits[0]
+            .matched_in
+            .contains(&"failed_tool_output".to_string())
+    );
 
     // Case-sensitive flag excludes lowercase query when stored text is UPPERCASE
     let cs = search_index(
@@ -441,7 +452,11 @@ fn test_exact_mode_deep_failed_tools_tool_names_and_skills() {
     )
     .unwrap();
     assert_eq!(tool_hit.hits.len(), 1);
-    assert!(tool_hit.hits[0].matched_in.contains(&"tool_name".to_string()));
+    assert!(
+        tool_hit.hits[0]
+            .matched_in
+            .contains(&"tool_name".to_string())
+    );
 
     let skill_hit = search_index(
         &db_path,
@@ -455,7 +470,11 @@ fn test_exact_mode_deep_failed_tools_tool_names_and_skills() {
     .unwrap();
     assert_eq!(skill_hit.hits.len(), 1);
     assert_eq!(skill_hit.hits[0].session_id, "s-oauth");
-    assert!(skill_hit.hits[0].matched_in.contains(&"skill_name".to_string()));
+    assert!(
+        skill_hit.hits[0]
+            .matched_in
+            .contains(&"skill_name".to_string())
+    );
 }
 
 #[test]
@@ -501,7 +520,9 @@ fn test_hybrid_rrf_semantic_and_noop_fail_open() {
     assert!(hyb.hits[0].semantic_score.is_some());
 
     // LocalHttpEmbedder rejects non-loopback SSRF URL by default
-    assert!(LocalHttpEmbedder::new("http://example.com:11434/api/embed", "embeddinggemma").is_err());
+    assert!(
+        LocalHttpEmbedder::new("http://example.com:11434/api/embed", "embeddinggemma").is_err()
+    );
     assert!(LocalHttpEmbedder::new("http://127.0.0.1:11434/api/embed", "embeddinggemma").is_ok());
 }
 
@@ -549,15 +570,24 @@ fn test_aggregations_chaining_file_scoped_and_related_sessions() {
         &SearchQuery {
             query: "check OR checkpoint OR verification".to_string(),
             mode: "bm25".to_string(),
-            file_path: Some("E:/Projects/agent-graph/crates/agent-graph-core/src/adapters/mod.rs".to_string()),
+            file_path: Some(
+                "E:/Projects/agent-graph/crates/agent-graph-core/src/adapters/mod.rs".to_string(),
+            ),
             include_inferred: false,
             ..Default::default()
         },
         None,
     )
     .unwrap();
-    let obs_sids: HashSet<&str> = obs_file.hits.iter().map(|h| h.session_id.as_str()).collect();
-    assert!(!obs_sids.contains("s-oauth"), "inferred file touch must be excluded by default");
+    let obs_sids: HashSet<&str> = obs_file
+        .hits
+        .iter()
+        .map(|h| h.session_id.as_str())
+        .collect();
+    assert!(
+        !obs_sids.contains("s-oauth"),
+        "inferred file touch must be excluded by default"
+    );
 
     // Related sessions prefers shared observed files + same project + same day over unrelated
     let rel = find_related_sessions(
@@ -571,7 +601,12 @@ fn test_aggregations_chaining_file_scoped_and_related_sessions() {
     .unwrap();
     assert_eq!(rel[0].session_id, "s-wal-old");
     assert!(!rel[0].shared_files.is_empty());
-    assert!(rel[0].reasons.iter().any(|r| r.starts_with("shared_files(")));
+    assert!(
+        rel[0]
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("shared_files("))
+    );
     assert!(!rel.iter().any(|r| r.session_id == "s-unrelated"));
 }
 
@@ -657,7 +692,11 @@ fn test_codex_adapter_failed_function_call_output_found_by_failed_tools_only() {
         None,
     )
     .unwrap();
-    assert_eq!(resp.hits.len(), 1, "expected failed function_call_output step, got {resp:?}");
+    assert_eq!(
+        resp.hits.len(),
+        1,
+        "expected failed function_call_output step, got {resp:?}"
+    );
     assert!(resp.hits[0].has_failed_tool);
     assert!(
         resp.hits[0]

@@ -98,19 +98,62 @@ fn read_opencode_sessions_from_table(
     };
     let sel = [
         "id",
-        if cols.contains("parent_id") { "parent_id" } else { "NULL" },
-        if cols.contains("title") { "title" } else { "NULL" },
+        if cols.contains("parent_id") {
+            "parent_id"
+        } else {
+            "NULL"
+        },
+        if cols.contains("title") {
+            "title"
+        } else {
+            "NULL"
+        },
         dir_expr,
-        if cols.contains("model") { "model" } else { "NULL" },
-        if cols.contains("time_created") { "time_created" } else { "NULL" },
-        if cols.contains("time_updated") { "time_updated" } else { "NULL" },
-        if cols.contains("time_archived") { "time_archived" } else { "NULL" },
-        if cols.contains("tokens_input") { "tokens_input" } else { "NULL" },
-        if cols.contains("tokens_output") { "tokens_output" } else { "NULL" },
-        if cols.contains("tokens_cache_read") { "tokens_cache_read" } else { "NULL" },
-        if cols.contains("tokens_cache_write") { "tokens_cache_write" } else { "NULL" },
+        if cols.contains("model") {
+            "model"
+        } else {
+            "NULL"
+        },
+        if cols.contains("time_created") {
+            "time_created"
+        } else {
+            "NULL"
+        },
+        if cols.contains("time_updated") {
+            "time_updated"
+        } else {
+            "NULL"
+        },
+        if cols.contains("time_archived") {
+            "time_archived"
+        } else {
+            "NULL"
+        },
+        if cols.contains("tokens_input") {
+            "tokens_input"
+        } else {
+            "NULL"
+        },
+        if cols.contains("tokens_output") {
+            "tokens_output"
+        } else {
+            "NULL"
+        },
+        if cols.contains("tokens_cache_read") {
+            "tokens_cache_read"
+        } else {
+            "NULL"
+        },
+        if cols.contains("tokens_cache_write") {
+            "tokens_cache_write"
+        } else {
+            "NULL"
+        },
     ];
-    let sql = format!("SELECT {} FROM \"{table}\" ORDER BY time_created, id", sel.join(", "));
+    let sql = format!(
+        "SELECT {} FROM \"{table}\" ORDER BY time_created, id",
+        sel.join(", ")
+    );
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return;
     };
@@ -127,11 +170,26 @@ fn read_opencode_sessions_from_table(
         let model = sql_opt_str(&r.get::<_, SqlValue>(4).unwrap_or(SqlValue::Null));
         let started_at = sql_opt_ts(&r.get::<_, SqlValue>(5).unwrap_or(SqlValue::Null));
         let ended_at = sql_opt_ts(&r.get::<_, SqlValue>(6).unwrap_or(SqlValue::Null));
-        let archived = !matches!(r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null), SqlValue::Null);
-        let inp = r.get::<_, Option<i64>>(8).unwrap_or(None).filter(|&v| v > 0);
-        let outp = r.get::<_, Option<i64>>(9).unwrap_or(None).filter(|&v| v > 0);
-        let cr = r.get::<_, Option<i64>>(10).unwrap_or(None).filter(|&v| v > 0);
-        let cw = r.get::<_, Option<i64>>(11).unwrap_or(None).filter(|&v| v > 0);
+        let archived = !matches!(
+            r.get::<_, SqlValue>(7).unwrap_or(SqlValue::Null),
+            SqlValue::Null
+        );
+        let inp = r
+            .get::<_, Option<i64>>(8)
+            .unwrap_or(None)
+            .filter(|&v| v > 0);
+        let outp = r
+            .get::<_, Option<i64>>(9)
+            .unwrap_or(None)
+            .filter(|&v| v > 0);
+        let cr = r
+            .get::<_, Option<i64>>(10)
+            .unwrap_or(None)
+            .filter(|&v| v > 0);
+        let cw = r
+            .get::<_, Option<i64>>(11)
+            .unwrap_or(None)
+            .filter(|&v| v > 0);
         let usage = if inp.is_some() || outp.is_some() || cr.is_some() || cw.is_some() {
             Some(TokenUsage {
                 input_tokens: inp,
@@ -173,10 +231,26 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
         if !mcols.contains("session_id") || !mcols.contains("data") {
             continue;
         }
-        let ord = if mcols.contains("seq") { "seq, rowid" } else { "time_created, rowid" };
-        let type_col = if mcols.contains("type") { "type" } else { "'message'" };
-        let id_col = if mcols.contains("id") { "id" } else { "cast(rowid as text)" };
-        let ts_col = if mcols.contains("time_created") { "time_created" } else { "NULL" };
+        let ord = if mcols.contains("seq") {
+            "seq, rowid"
+        } else {
+            "time_created, rowid"
+        };
+        let type_col = if mcols.contains("type") {
+            "type"
+        } else {
+            "'message'"
+        };
+        let id_col = if mcols.contains("id") {
+            "id"
+        } else {
+            "cast(rowid as text)"
+        };
+        let ts_col = if mcols.contains("time_created") {
+            "time_created"
+        } else {
+            "NULL"
+        };
         let sql = format!(
             "SELECT session_id, {id_col}, {type_col}, {ts_col}, data FROM \"{mtable}\" ORDER BY session_id, {ord}"
         );
@@ -189,17 +263,21 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 };
                 let mid = sql_opt_str(&r.get::<_, SqlValue>(1).unwrap_or(SqlValue::Null))
                     .unwrap_or_default();
-                let mtype = r.get::<_, String>(2).unwrap_or_else(|_| "message".to_string());
+                let mtype = r
+                    .get::<_, String>(2)
+                    .unwrap_or_else(|_| "message".to_string());
                 let ts = sql_opt_ts(&r.get::<_, SqlValue>(3).unwrap_or(SqlValue::Null));
                 let raw: String = r.get(4).unwrap_or_default();
                 let data = match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Object(m)) => m,
                     _ => Map::new(),
                 };
-                msgs_by_sess
-                    .entry(sid)
-                    .or_default()
-                    .push(OpenCodeMsg { id: mid, msg_type: mtype, data, ts });
+                msgs_by_sess.entry(sid).or_default().push(OpenCodeMsg {
+                    id: mid,
+                    msg_type: mtype,
+                    data,
+                    ts,
+                });
             }
         }
     }
@@ -210,9 +288,21 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
         if !pcols.contains("message_id") || !pcols.contains("data") {
             continue;
         }
-        let ord = if pcols.contains("ordinal") { "ordinal, rowid" } else { "time_created, rowid" };
-        let type_col = if pcols.contains("type") { "type" } else { "'text'" };
-        let cid_col = if pcols.contains("call_id") { "call_id" } else { "NULL" };
+        let ord = if pcols.contains("ordinal") {
+            "ordinal, rowid"
+        } else {
+            "time_created, rowid"
+        };
+        let type_col = if pcols.contains("type") {
+            "type"
+        } else {
+            "'text'"
+        };
+        let cid_col = if pcols.contains("call_id") {
+            "call_id"
+        } else {
+            "NULL"
+        };
         let sql = format!(
             "SELECT message_id, {type_col}, {cid_col}, data FROM \"{ptable}\" ORDER BY message_id, {ord}"
         );
@@ -230,10 +320,11 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                     Ok(Value::Object(m)) => m,
                     _ => Map::new(),
                 };
-                parts_by_msg
-                    .entry(mid)
-                    .or_default()
-                    .push(OpenCodePart { part_type: ptype, call_id: cid, data });
+                parts_by_msg.entry(mid).or_default().push(OpenCodePart {
+                    part_type: ptype,
+                    call_id: cid,
+                    data,
+                });
             }
         }
     }
@@ -253,7 +344,11 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 .data
                 .get("role")
                 .and_then(Value::as_str)
-                .unwrap_or(if m.msg_type.is_empty() { "event" } else { m.msg_type.as_str() })
+                .unwrap_or(if m.msg_type.is_empty() {
+                    "event"
+                } else {
+                    m.msg_type.as_str()
+                })
                 .to_string();
             let parts = parts_by_msg.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
             let mut texts = Vec::new();
@@ -318,7 +413,11 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                     let args_str = py_json_dumps(input_val);
                     let args_slice = take_chars(&args_str, 200_000);
                     let (preview, _) = apply_text_policy(
-                        if args_slice.is_empty() { None } else { Some(args_slice) },
+                        if args_slice.is_empty() {
+                            None
+                        } else {
+                            Some(args_slice)
+                        },
                         text_mode,
                         "tool",
                         false,
@@ -492,11 +591,18 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
         .unwrap_or_else(|| "session".to_string());
     let session_id = format!("copilot:{raw_id}");
 
-    let ws_kv = super::read_capped_to_string(&dir.join("workspace.yaml"), super::MAX_SIDECAR_FILE_BYTES)
-        .map(|t| parse_simple_yaml_kv(&t))
-        .unwrap_or_default();
-    let mut cwd = ws_kv.get("cwd").cloned().or_else(|| ws_kv.get("workspace").cloned());
-    let mut git_branch = ws_kv.get("git_branch").cloned().or_else(|| ws_kv.get("branch").cloned());
+    let ws_kv =
+        super::read_capped_to_string(&dir.join("workspace.yaml"), super::MAX_SIDECAR_FILE_BYTES)
+            .map(|t| parse_simple_yaml_kv(&t))
+            .unwrap_or_default();
+    let mut cwd = ws_kv
+        .get("cwd")
+        .cloned()
+        .or_else(|| ws_kv.get("workspace").cloned());
+    let mut git_branch = ws_kv
+        .get("git_branch")
+        .cloned()
+        .or_else(|| ws_kv.get("branch").cloned());
     let mut title = ws_kv.get("summary").cloned();
     let mut model: Option<String> = None;
     let mut version: Option<String> = None;
@@ -575,13 +681,12 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
                             other => py_json_dumps(other),
                         })
                         .unwrap_or_default();
-                    let ok_flag = data
-                        .and_then(|d| d.get("success"))
-                        .and_then(Value::as_bool);
+                    let ok_flag = data.and_then(|d| d.get("success")).and_then(Value::as_bool);
                     if let Some(cid) = data.and_then(|d| value_to_opt_str(d.get("toolCallId")))
                         && let Some(&idx) = call_index.get(&cid)
                     {
-                        emit.tool_calls[idx].ok = ok_flag.or_else(|| Some(!looks_failed_text(Some(&out_txt))));
+                        emit.tool_calls[idx].ok =
+                            ok_flag.or_else(|| Some(!looks_failed_text(Some(&out_txt))));
                     }
                     let is_fail = ok_flag == Some(false) || looks_failed_text(Some(&out_txt));
                     ("tool", out_txt, is_fail)
@@ -627,7 +732,11 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
                 let args_str = py_json_dumps(args_val);
                 let args_slice = take_chars(&args_str, 200_000);
                 let (preview, _) = apply_text_policy(
-                    if args_slice.is_empty() { None } else { Some(args_slice) },
+                    if args_slice.is_empty() {
+                        None
+                    } else {
+                        Some(args_slice)
+                    },
                     text_mode,
                     "tool",
                     false,
@@ -764,7 +873,8 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
             let chats_dir = path.parent()?;
             let proj_root_file = chats_dir.parent()?.join(".project_root");
             let content =
-                super::read_capped_to_string(&proj_root_file, super::MAX_SIDECAR_FILE_BYTES).ok()?;
+                super::read_capped_to_string(&proj_root_file, super::MAX_SIDECAR_FILE_BYTES)
+                    .ok()?;
             content
                 .lines()
                 .map(str::trim)
@@ -787,7 +897,13 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                 .get("type")
                 .or_else(|| m.get("role"))
                 .and_then(Value::as_str)
-                .map(|r| if r == "gemini" || r == "model" { "assistant" } else { r })
+                .map(|r| {
+                    if r == "gemini" || r == "model" {
+                        "assistant"
+                    } else {
+                        r
+                    }
+                })
                 .unwrap_or("event")
                 .to_string();
             if model.is_none() {
@@ -806,14 +922,17 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                 false,
                 &mut emit,
             );
-            let usage = m.get("tokens").and_then(Value::as_object).map(|u| TokenUsage {
-                input_tokens: u.get("input").and_then(Value::as_i64),
-                output_tokens: u.get("output").and_then(Value::as_i64),
-                cache_write_tokens: None,
-                cache_read_tokens: u.get("cached").and_then(Value::as_i64),
-                cost_usd: None,
-                cost_source: None,
-            });
+            let usage = m
+                .get("tokens")
+                .and_then(Value::as_object)
+                .map(|u| TokenUsage {
+                    input_tokens: u.get("input").and_then(Value::as_i64),
+                    output_tokens: u.get("output").and_then(Value::as_i64),
+                    cache_write_tokens: None,
+                    cache_read_tokens: u.get("cached").and_then(Value::as_i64),
+                    cost_usd: None,
+                    cost_source: None,
+                });
             emit.steps.push(StepRow {
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
@@ -844,7 +963,11 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                     let args_str = py_json_dumps(args_val);
                     let args_slice = take_chars(&args_str, 200_000);
                     let (preview, _) = apply_text_policy(
-                        if args_slice.is_empty() { None } else { Some(args_slice) },
+                        if args_slice.is_empty() {
+                            None
+                        } else {
+                            Some(args_slice)
+                        },
                         text_mode,
                         "tool",
                         false,
@@ -860,7 +983,10 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                         tool_class: tclass.to_string(),
                         raw_tool,
                         ts,
-                        ok: tc.get("status").and_then(Value::as_str).map(|s| s == "success"),
+                        ok: tc
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "success"),
                         nested: false,
                         arg_digest: digest(Some(args_slice), 16),
                         arg_preview: preview,
@@ -1055,7 +1181,8 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
                 last_ts = Some(t);
             }
             if thread_id.is_none() {
-                thread_id = value_to_opt_str(rec.get("sessionId").or_else(|| rec.get("session_id")));
+                thread_id =
+                    value_to_opt_str(rec.get("sessionId").or_else(|| rec.get("session_id")));
             }
             if cwd.is_none() {
                 cwd = value_to_opt_str(rec.get("cwd"));
@@ -1110,11 +1237,18 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
                         .unwrap_or("tool")
                         .to_string();
                     let tclass = classify_tool(Some(&raw_tool));
-                    let args_val = func.get("arguments").or_else(|| tc.get("input")).unwrap_or(&Value::Null);
+                    let args_val = func
+                        .get("arguments")
+                        .or_else(|| tc.get("input"))
+                        .unwrap_or(&Value::Null);
                     let args_str = py_json_dumps(args_val);
                     let args_slice = take_chars(&args_str, 200_000);
                     let (preview, _) = apply_text_policy(
-                        if args_slice.is_empty() { None } else { Some(args_slice) },
+                        if args_slice.is_empty() {
+                            None
+                        } else {
+                            Some(args_slice)
+                        },
                         text_mode,
                         "tool",
                         false,

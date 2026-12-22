@@ -144,7 +144,11 @@ pub fn load_or_create_signing_key(out_dir: &Path) -> anyhow::Result<Ed25519Signe
         Err(e) if key_path.is_file() => read_signing_key(&key_path)
             .with_context(|| format!("another process created {} first", key_path.display()))
             .map_err(|err| err.context(e.error)),
-        Err(e) => Err(anyhow::anyhow!("persisting {}: {}", key_path.display(), e.error)),
+        Err(e) => Err(anyhow::anyhow!(
+            "persisting {}: {}",
+            key_path.display(),
+            e.error
+        )),
     }
 }
 
@@ -233,7 +237,9 @@ pub fn verify_git_note_for_commit(
     trusted_pubkeys_b64: &[String],
 ) -> NoteSignatureStatus {
     if payload.attestation.is_some()
-        && !payload.commit_sha.eq_ignore_ascii_case(expected_commit_sha.trim())
+        && !payload
+            .commit_sha
+            .eq_ignore_ascii_case(expected_commit_sha.trim())
     {
         return NoteSignatureStatus::InvalidSignature;
     }
@@ -295,7 +301,16 @@ fn write_git_note(repo: &Path, commit_sha: &str, payload: &GitNotePayload) -> an
     let note_arg = tmp.path().display().to_string();
     Ok(run_git(
         repo,
-        &["notes", "--ref", GIT_NOTES_REF, "add", "-f", "-F", &note_arg, commit_sha],
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-F",
+            &note_arg,
+            commit_sha,
+        ],
     )?
     .is_some())
 }
@@ -458,8 +473,9 @@ fn write_hook_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
         .and_then(|()| tmp.as_file().sync_all())
         .with_context(|| format!("writing {}", path.display()))?;
     make_hook_executable(tmp.path());
-    tmp.persist(path)
-        .map_err(|e| anyhow::Error::new(e.error).context(format!("replacing {}", path.display())))?;
+    tmp.persist(path).map_err(|e| {
+        anyhow::Error::new(e.error).context(format!("replacing {}", path.display()))
+    })?;
     Ok(())
 }
 
@@ -501,9 +517,7 @@ fn absolutize_hook_path_str(cwd: &Path, path: &Path) -> String {
     }
     let clean: PathBuf = comps.iter().collect();
     let s = clean.display().to_string();
-    s.strip_prefix(r"\\?\")
-        .unwrap_or(&s)
-        .replace('\\', "/")
+    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
 }
 
 /// Install fail-open `post-commit` and `post-rewrite` hook blocks into `repo`.
@@ -529,7 +543,12 @@ pub fn install_git_hooks(
     let resolved_out_dir = out_dir.map(|d| PathBuf::from(absolutize_hook_path_str(&cwd, d)));
     let out_flag = resolved_out_dir
         .as_ref()
-        .map(|d| format!(" --out {}", shell_quote_single(&d.display().to_string().replace('\\', "/"))))
+        .map(|d| {
+            format!(
+                " --out {}",
+                shell_quote_single(&d.display().to_string().replace('\\', "/"))
+            )
+        })
         .unwrap_or_default();
     let sign_flag = if sign { " --sign" } else { "" };
 
@@ -697,9 +716,8 @@ fn unquote_git_path(raw: &str) -> String {
                         && (b'0'..=b'7').contains(&bytes[i + 2])
                         && (b'0'..=b'7').contains(&bytes[i + 3]) =>
                 {
-                    let val = ((next - b'0') << 6)
-                        | ((bytes[i + 2] - b'0') << 3)
-                        | (bytes[i + 3] - b'0');
+                    let val =
+                        ((next - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
                     out.push(val);
                     i += 4;
                 }
@@ -876,7 +894,11 @@ fn load_live_candidate_sessions(
         let pkey = r.get::<_, String>(3)?.to_ascii_lowercase();
         let s_str: Option<String> = r.get(4)?;
         let e_str: Option<String> = r.get(5)?;
-        let Some(sa) = s_str.as_deref().and_then(parse_naive_ts_str).or_else(|| e_str.as_deref().and_then(parse_naive_ts_str)) else {
+        let Some(sa) = s_str
+            .as_deref()
+            .and_then(parse_naive_ts_str)
+            .or_else(|| e_str.as_deref().and_then(parse_naive_ts_str))
+        else {
             continue;
         };
         let Some(ea) = e_str.as_deref().and_then(parse_naive_ts_str).or(Some(sa)) else {
@@ -893,8 +915,12 @@ fn load_live_candidate_sessions(
         }
         let repo_matches = pkey == repo_key
             || (!pkey.is_empty() && pkey.starts_with(&format!("{repo_key}/")))
-            || (!pkey.is_empty() && !repo_tail.is_empty() && pkey.ends_with(&format!("/{repo_tail}")))
-            || keys.iter().any(|mk| mk.starts_with(&format!("{repo_key}/")));
+            || (!pkey.is_empty()
+                && !repo_tail.is_empty()
+                && pkey.ends_with(&format!("/{repo_tail}")))
+            || keys
+                .iter()
+                .any(|mk| mk.starts_with(&format!("{repo_key}/")));
         if !repo_matches {
             continue;
         }
@@ -999,7 +1025,8 @@ pub fn handle_post_commit(
         let full_key = format!("{repo_key}/{rel_low}");
 
         // Gather mutable file pools for sessions whose touched files overlap rel_path.
-        let mut matching_pools: Vec<(&LiveCandidateSession, HashMap<String, usize>, bool)> = Vec::new();
+        let mut matching_pools: Vec<(&LiveCandidateSession, HashMap<String, usize>, bool)> =
+            Vec::new();
         for (cand, ev) in &evidences {
             let touched = cand.modified_keys.contains(&full_key)
                 || (cand.project_key == repo_key
@@ -1077,7 +1104,9 @@ pub fn handle_post_commit(
                     .any(|mk| mk.ends_with(&format!("/{rel_low}")))
         });
         if overlaps {
-            session_counts.entry(cand.session_id.clone()).or_insert((0, 0));
+            session_counts
+                .entry(cand.session_id.clone())
+                .or_insert((0, 0));
         }
     }
 
@@ -1177,7 +1206,10 @@ pub fn handle_post_rewrite(
         let o = old_sha.trim();
         let n = new_sha.trim();
         if !o.is_empty() && !n.is_empty() {
-            grouped.entry(n.to_string()).or_default().push(o.to_string());
+            grouped
+                .entry(n.to_string())
+                .or_default()
+                .push(o.to_string());
         }
     }
 
@@ -1285,7 +1317,11 @@ pub fn handle_post_rewrite(
                 }
                 remapped.extend(collapse_line_attributions(rel_path, &per_line));
             }
-            if remapped.is_empty() { carried_ranges } else { remapped }
+            if remapped.is_empty() {
+                carried_ranges
+            } else {
+                remapped
+            }
         } else {
             carried_ranges
         };
@@ -1430,12 +1466,13 @@ pub fn blame_file(
     args.push("--".to_string());
     args.push(rel_norm.clone());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let porcelain = run_git(&top, &arg_refs)?
-        .with_context(|| format!("git blame failed for '{rel_norm}'"))?;
+    let porcelain =
+        run_git(&top, &arg_refs)?.with_context(|| format!("git blame failed for '{rel_norm}'"))?;
 
     let db_con = match db_path {
         Some(p) if p.is_file() => {
-            Connection::open_with_flags(p, Config::default().access_mode(AccessMode::ReadOnly)?).ok()
+            Connection::open_with_flags(p, Config::default().access_mode(AccessMode::ReadOnly)?)
+                .ok()
         }
         _ => None,
     };
@@ -1458,64 +1495,80 @@ pub fn blame_file(
                 .or_insert_with(|| read_git_note(&top, &cur_sha).ok().flatten())
                 .clone();
 
-            let (sig_status, mut author_kind, mut agent, mut model, mut session_id, mut prompt_preview) =
-                if let Some(ref p) = note {
-                    let st = verify_git_note_for_commit(p, &cur_sha, trusted_pubkeys_b64);
-                    let matched_range = p.line_ranges.iter().find(|r| {
-                        (r.path == cur_orig_file || r.path == rel_norm)
-                            && orig_line >= r.start_line
-                            && orig_line <= r.end_line
-                    });
-                    if let Some(r) = matched_range {
-                        let s_meta = r
-                            .session_id
-                            .as_deref()
-                            .and_then(|sid| p.sessions.iter().find(|s| s.session_id == sid));
+            let (
+                sig_status,
+                mut author_kind,
+                mut agent,
+                mut model,
+                mut session_id,
+                mut prompt_preview,
+            ) = if let Some(ref p) = note {
+                let st = verify_git_note_for_commit(p, &cur_sha, trusted_pubkeys_b64);
+                let matched_range = p.line_ranges.iter().find(|r| {
+                    (r.path == cur_orig_file || r.path == rel_norm)
+                        && orig_line >= r.start_line
+                        && orig_line <= r.end_line
+                });
+                if let Some(r) = matched_range {
+                    let s_meta = r
+                        .session_id
+                        .as_deref()
+                        .and_then(|sid| p.sessions.iter().find(|s| s.session_id == sid));
+                    (
+                        st,
+                        r.author_kind.clone(),
+                        r.agent.clone().or_else(|| s_meta.map(|s| s.agent.clone())),
+                        r.model
+                            .clone()
+                            .or_else(|| s_meta.and_then(|s| s.model.clone())),
+                        r.session_id.clone(),
+                        s_meta.and_then(|s| s.prompt_preview.clone()),
+                    )
+                } else if let Some(s) = p.sessions.first() {
+                    let total_al: i64 = p
+                        .sessions
+                        .iter()
+                        .map(|entry| entry.agent_lines.max(0))
+                        .sum();
+                    let total_hl: i64 = p
+                        .sessions
+                        .iter()
+                        .map(|entry| entry.human_lines.max(0))
+                        .sum();
+                    let kind = if total_al > 0 && total_hl == 0 {
+                        "agent"
+                    } else if total_al == 0 {
+                        "human"
+                    } else {
+                        "unknown"
+                    };
+                    if kind == "human" {
+                        (st, "human".to_string(), None, None, None, None)
+                    } else if p.sessions.len() == 1 {
                         (
                             st,
-                            r.author_kind.clone(),
-                            r.agent.clone().or_else(|| s_meta.map(|s| s.agent.clone())),
-                            r.model.clone().or_else(|| s_meta.and_then(|s| s.model.clone())),
-                            r.session_id.clone(),
-                            s_meta.and_then(|s| s.prompt_preview.clone()),
+                            kind.to_string(),
+                            Some(s.agent.clone()),
+                            s.model.clone(),
+                            Some(s.session_id.clone()),
+                            s.prompt_preview.clone(),
                         )
-                    } else if let Some(s) = p.sessions.first() {
-                        let total_al: i64 = p.sessions.iter().map(|entry| entry.agent_lines.max(0)).sum();
-                        let total_hl: i64 = p.sessions.iter().map(|entry| entry.human_lines.max(0)).sum();
-                        let kind = if total_al > 0 && total_hl == 0 {
-                            "agent"
-                        } else if total_al == 0 {
-                            "human"
-                        } else {
-                            "unknown"
-                        };
-                        if kind == "human" {
-                            (st, "human".to_string(), None, None, None, None)
-                        } else if p.sessions.len() == 1 {
-                            (
-                                st,
-                                kind.to_string(),
-                                Some(s.agent.clone()),
-                                s.model.clone(),
-                                Some(s.session_id.clone()),
-                                s.prompt_preview.clone(),
-                            )
-                        } else {
-                            (st, kind.to_string(), None, None, None, None)
-                        }
                     } else {
-                        (st, "human".to_string(), None, None, None, None)
+                        (st, kind.to_string(), None, None, None, None)
                     }
                 } else {
-                    (
-                        NoteSignatureStatus::Unsigned,
-                        "human".to_string(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                };
+                    (st, "human".to_string(), None, None, None, None)
+                }
+            } else {
+                (
+                    NoteSignatureStatus::Unsigned,
+                    "human".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
 
             if note.is_none()
                 && let Some(ref con) = db_con
@@ -1569,14 +1622,20 @@ pub fn blame_file(
             if let Some(sha) = parts.next() {
                 cur_sha = sha.to_string();
                 orig_line = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                final_line = parts.next().and_then(|s| s.parse().ok()).unwrap_or(orig_line);
+                final_line = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(orig_line);
             }
         }
     }
 
     let agent_lines = entries.iter().filter(|e| e.author_kind == "agent").count();
     let human_lines = entries.iter().filter(|e| e.author_kind == "human").count();
-    let unknown_lines = entries.iter().filter(|e| e.author_kind == "unknown").count();
+    let unknown_lines = entries
+        .iter()
+        .filter(|e| e.author_kind == "unknown")
+        .count();
 
     Ok(BlameReport {
         repo_root: canon_norm(&top).0,
@@ -1633,8 +1692,7 @@ fn compile_globs(patterns: &[String]) -> anyhow::Result<Option<GlobSet>> {
     }
     let mut b = GlobSetBuilder::new();
     for pat in patterns {
-        let g = Glob::new(pat.trim())
-            .with_context(|| format!("invalid path glob '{pat}'"))?;
+        let g = Glob::new(pat.trim()).with_context(|| format!("invalid path glob '{pat}'"))?;
         b.add(g);
     }
     Ok(Some(b.build()?))
@@ -1714,7 +1772,11 @@ pub fn verify_pr_range(
         let files = commit_changed_files_nul(&top, sha)?;
 
         let protected_hit: Vec<String> = match &protected_set {
-            Some(gs) => files.iter().filter(|f| gs.is_match(f.as_str())).cloned().collect(),
+            Some(gs) => files
+                .iter()
+                .filter(|f| gs.is_match(f.as_str()))
+                .cloned()
+                .collect(),
             None => Vec::new(),
         };
 
@@ -1768,11 +1830,17 @@ pub fn verify_pr_range(
             NoteSignatureStatus::Unsigned => unsigned_commits += 1,
             NoteSignatureStatus::InvalidSignature => {
                 invalid_signatures += 1;
-                violations.push(format!("commit {} failed Ed25519 signature verification", &sha[..sha.len().min(8)]));
+                violations.push(format!(
+                    "commit {} failed Ed25519 signature verification",
+                    &sha[..sha.len().min(8)]
+                ));
             }
             NoteSignatureStatus::UntrustedKey => {
                 untrusted_keys += 1;
-                violations.push(format!("commit {} signed by untrusted Ed25519 key", &sha[..sha.len().min(8)]));
+                violations.push(format!(
+                    "commit {} signed by untrusted Ed25519 key",
+                    &sha[..sha.len().min(8)]
+                ));
             }
         }
         if !protected_hit.is_empty() && sig_status != NoteSignatureStatus::Verified {

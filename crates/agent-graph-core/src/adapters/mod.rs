@@ -49,7 +49,11 @@ pub fn read_capped_to_string(path: &Path, max_bytes: usize) -> std::io::Result<S
     String::from_utf8(read_capped_bytes(path, max_bytes)?).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("file {} is not valid UTF-8: {}", path.display(), err.utf8_error()),
+            format!(
+                "file {} is not valid UTF-8: {}",
+                path.display(),
+                err.utf8_error()
+            ),
         )
     })
 }
@@ -442,7 +446,9 @@ impl ReadOnlySqlite {
         if let Ok(conn) = Connection::open_with_flags(path, flags) {
             let _ = conn.busy_timeout(Duration::from_millis(2_000));
             if conn
-                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
                 .is_ok()
             {
                 return Ok(Self { _tmp: None, conn });
@@ -466,7 +472,9 @@ impl ReadOnlySqlite {
         let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&dst, rw_flags)
             .or_else(|_| Connection::open_with_flags(&dst, flags))
-            .map_err(|e| std::io::Error::other(format!("opening sqlite {}: {e}", path.display())))?;
+            .map_err(|e| {
+                std::io::Error::other(format!("opening sqlite {}: {e}", path.display()))
+            })?;
         let _ = conn.busy_timeout(Duration::from_millis(2_000));
         Ok(Self {
             _tmp: Some(tmp),
@@ -596,9 +604,9 @@ pub fn materialize_sqlite_backup(src: &Path, dest: &Path) -> std::io::Result<()>
     let out_str = stage_out.to_string_lossy().into_owned();
 
     // Try atomic live VACUUM INTO next so concurrent writers cannot produce a torn copy.
-    let live_ok = ReadOnlySqlite::open(src)
-        .ok()
-        .is_some_and(|ro| ro.conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file());
+    let live_ok = ReadOnlySqlite::open(src).ok().is_some_and(|ro| {
+        ro.conn.execute("VACUUM INTO ?1", [&out_str]).is_ok() && stage_out.is_file()
+    });
 
     let vacuum_ok = if live_ok {
         true
@@ -643,10 +651,7 @@ pub fn materialize_sqlite_backup(src: &Path, dest: &Path) -> std::io::Result<()>
 /// Inspect existing column names on a SQLite table safely.
 #[must_use]
 pub fn sqlite_table_columns(conn: &Connection, table: &str) -> HashSet<String> {
-    if !table
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return HashSet::new();
     }
     let mut cols = HashSet::new();
@@ -781,9 +786,14 @@ mod read_cap_tests {
     fn read(input: &[u8], max_line: usize) -> (Emit, Vec<String>) {
         let mut emit = Emit::default();
         let mut seen = Vec::new();
-        read_jsonl_capped(Cursor::new(input.to_vec()), max_line, &mut emit, |_, map| {
-            seen.push(map["k"].as_str().unwrap_or_default().to_string());
-        })
+        read_jsonl_capped(
+            Cursor::new(input.to_vec()),
+            max_line,
+            &mut emit,
+            |_, map| {
+                seen.push(map["k"].as_str().unwrap_or_default().to_string());
+            },
+        )
         .unwrap();
         (emit, seen)
     }

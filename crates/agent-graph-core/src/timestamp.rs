@@ -118,6 +118,9 @@ mod tests {
     #[test]
     fn converts_offset_to_utc() {
         let dt = parse_ts_str("2026-10-31T04:14:49.5-04:00").unwrap();
-        assert_eq!(dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(), "2026-10-31T08:14:49.500");
+        assert_eq!(
+            dt.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
+            "2026-10-31T08:14:49.500"
+        );
     }
 }

@@ -149,12 +149,16 @@ fn an_expired_item_is_pruned_even_when_its_bytes_come_back() {
 
     // Age the first item past the retention window.
     let meta_path = quarantine_dir(out.path()).join(&old.id).join("meta.json");
-    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
     meta["quarantined_at"] = serde_json::Value::from("2020-01-01T00:00:00+00:00");
     fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
 
     let again = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
-    assert_ne!(again.id, old.id, "the expired item is pruned, not handed back");
+    assert_ne!(
+        again.id, old.id,
+        "the expired item is pruned, not handed back"
+    );
     assert!(!quarantine_dir(out.path()).join(&old.id).exists());
     let left = list_quarantine(out.path()).unwrap();
     assert_eq!(left.len(), 2);
@@ -169,12 +173,16 @@ fn seeing_the_same_bytes_again_renews_the_stamp() {
     fs::write(&x, b"bad x\n").unwrap();
     let first = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
     let meta_path = quarantine_dir(out.path()).join(&first.id).join("meta.json");
-    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
     meta["quarantined_at"] = serde_json::Value::from("2026-01-01T00:00:00+00:00");
     fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
 
     let again = quarantine_file(out.path(), &x, "input", "malformed").unwrap();
     assert_eq!(again.id, first.id);
     assert_ne!(again.quarantined_at, "2026-01-01T00:00:00+00:00");
-    assert_eq!(list_quarantine(out.path()).unwrap()[0].quarantined_at, again.quarantined_at);
+    assert_eq!(
+        list_quarantine(out.path()).unwrap()[0].quarantined_at,
+        again.quarantined_at
+    );
 }

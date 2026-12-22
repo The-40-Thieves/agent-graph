@@ -1,9 +1,9 @@
 use agent_graph_core::adapters::parse_agent_file;
 use agent_graph_core::host::{
     CallerIdentity, ConfigRootRegistry, Ed25519Signer, HostContext, Identity, LocalDuckDbStore,
-    LocalIdentity, LocalWriterIdentity, NoopEmbedder, NoopSigner, PackRequest, ProvenanceSigner, RedactionOutcome,
-    RedactionPolicy, RegisteredRoot, ResolvedRootPath, RootRegistryAcl, SignatureEnvelope,
-    StaticKeyIdentity, StaticKeySpec, build_signed_pack, verify_evidence_pack,
+    LocalIdentity, LocalWriterIdentity, NoopEmbedder, NoopSigner, PackRequest, ProvenanceSigner,
+    RedactionOutcome, RedactionPolicy, RegisteredRoot, ResolvedRootPath, RootRegistryAcl,
+    SignatureEnvelope, StaticKeyIdentity, StaticKeySpec, build_signed_pack, verify_evidence_pack,
 };
 use agent_graph_core::paths::normalize_path;
 use agent_graph_core::store::load_full;
@@ -130,7 +130,11 @@ fn standalone_defaults_pass_conformance_without_external_host() {
     let synthetic_bearer = "synthetic_test_bearer_token_12345";
     std::fs::write(
         &raw_transcript,
-        make_codex_fixture("s1", &repo_norm, &format!("Bearer {synthetic_bearer} fixed lib")),
+        make_codex_fixture(
+            "s1",
+            &repo_norm,
+            &format!("Bearer {synthetic_bearer} fixed lib"),
+        ),
     )
     .unwrap();
     let emit: Emit = parse_agent_file("codex", &raw_transcript, TextMode::TieredRedacted).unwrap();
@@ -201,7 +205,10 @@ fn standalone_defaults_pass_conformance_without_external_host() {
     }
     .resolve_caller(None)
     .unwrap();
-    assert_eq!((named.subject.as_str(), named.scopes.as_slice()), ("worker", &["read".to_string()][..]));
+    assert_eq!(
+        (named.subject.as_str(), named.scopes.as_slice()),
+        ("worker", &["read".to_string()][..])
+    );
     let _ = NoopSigner;
 }
 

@@ -132,12 +132,19 @@ fn test_codex_zst_archive_and_sqlite_history_recovery() {
 
     let hist = emits
         .iter()
-        .find(|e| e.sessions.iter().any(|s| s.session_id == "codex-history:t-pruned-hist"))
+        .find(|e| {
+            e.sessions
+                .iter()
+                .any(|s| s.session_id == "codex-history:t-pruned-hist")
+        })
         .unwrap();
     assert_eq!(hist.file_touches[0].path, "/repo/hist/src/main.rs");
     assert_eq!(hist.file_touches[0].collection_method, "tool_arg");
     assert_eq!(
-        agent_graph_core::paths::normalize_path(Some(r"\\?\C:\Users\alice\Documents\Codex\file.rs")).as_deref(),
+        agent_graph_core::paths::normalize_path(Some(
+            r"\\?\C:\Users\alice\Documents\Codex\file.rs"
+        ))
+        .as_deref(),
         Some("C:/Users/alice/Documents/Codex/file.rs")
     );
 }
@@ -211,7 +218,10 @@ fn test_hermes_grok_muse_droid_and_claude_desktop_connectors() {
     .unwrap();
     let ge = extract_all("grok", &tmp.path().join("grok"));
     assert_eq!(ge.len(), 2);
-    let gu = ge.iter().find(|e| e.sessions[0].session_id == "grok:g-upd").unwrap();
+    let gu = ge
+        .iter()
+        .find(|e| e.sessions[0].session_id == "grok:g-upd")
+        .unwrap();
     assert_eq!(gu.steps[0].text.as_deref(), Some("Hello"));
     assert_eq!(gu.tool_calls[0].ok, Some(true));
     assert_eq!(gu.file_touches[0].collection_method, "tool_arg");
@@ -242,7 +252,10 @@ fn test_hermes_grok_muse_droid_and_claude_desktop_connectors() {
     use chrono::Datelike;
     assert_eq!(me[0].sessions[0].started_at.unwrap().year(), 2026);
     let sub_s = me.iter().find(|e| e.sessions[0].is_subagent).unwrap();
-    assert_eq!(sub_s.sessions[0].parent_session_id.as_deref(), Some("muse:m-main"));
+    assert_eq!(
+        sub_s.sessions[0].parent_session_id.as_deref(),
+        Some("muse:m-main")
+    );
     all_emits.extend(me);
 
     // 4. Factory Droid
@@ -269,7 +282,9 @@ fn test_hermes_grok_muse_droid_and_claude_desktop_connectors() {
     all_emits.extend(de);
 
     // 5. Claude Desktop sidecars
-    let cd_dir = tmp.path().join("claude-desktop/claude-code-sessions/org1/ws1");
+    let cd_dir = tmp
+        .path()
+        .join("claude-desktop/claude-code-sessions/org1/ws1");
     std::fs::create_dir_all(&cd_dir).unwrap();
     std::fs::write(
         cd_dir.join("local_abc.json"),
@@ -279,7 +294,10 @@ fn test_hermes_grok_muse_droid_and_claude_desktop_connectors() {
     let cde = extract_all("claude_desktop", &tmp.path().join("claude-desktop"));
     assert_eq!(cde[0].sessions[0].thread_id.as_deref(), Some("cli-999"));
     assert!(cde[0].sessions[0].source_pruned);
-    assert_eq!(cde[0].sessions[0].git_branch.as_deref(), Some("feat/sidecar"));
+    assert_eq!(
+        cde[0].sessions[0].git_branch.as_deref(),
+        Some("feat/sidecar")
+    );
     all_emits.extend(cde);
 
     // Load all into DuckDB and verify schema uniqueness + zero dangling edges.
@@ -328,7 +346,11 @@ fn test_extra_connectors_and_chat_exports_with_invariants() {
     let cop2 = tmp.path().join("copilot/session-state/c-ws");
     std::fs::create_dir_all(&cop1).unwrap();
     std::fs::create_dir_all(&cop2).unwrap();
-    std::fs::write(cop1.join("workspace.yaml"), "cwd: /work/cop1\nbranch: main\n").unwrap();
+    std::fs::write(
+        cop1.join("workspace.yaml"),
+        "cwd: /work/cop1\nbranch: main\n",
+    )
+    .unwrap();
     std::fs::write(
         cop1.join("events.jsonl"),
         "{\"type\":\"user.message\",\"id\":\"1\",\"timestamp\":\"2026-12-08T10:00:00Z\",\"data\":{\"content\":\"status check\"}}\n",
@@ -421,7 +443,11 @@ fn test_extra_connectors_and_chat_exports_with_invariants() {
     let mut cids = HashSet::new();
     for em in &emits {
         for s in &em.sessions {
-            assert!(sids.insert(s.session_id.clone()), "dup session {}", s.session_id);
+            assert!(
+                sids.insert(s.session_id.clone()),
+                "dup session {}",
+                s.session_id
+            );
         }
         let local_steps: HashSet<&str> = em.steps.iter().map(|s| s.step_id.as_str()).collect();
         for st in &em.steps {
@@ -446,7 +472,9 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
     use agent_graph_core::manifest::{
         FileEntry, MANIFEST_VERSION, Manifest, build_plan, manifest_key, stat_entry_for_agent,
     };
-    use agent_graph_core::mirror::{GapState, capture_file, compute_gaps, materialize_snapshot, verify_all};
+    use agent_graph_core::mirror::{
+        GapState, capture_file, compute_gaps, materialize_snapshot, verify_all,
+    };
     use std::collections::BTreeMap;
 
     let tmp = TempDir::new().unwrap();
@@ -502,7 +530,10 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
     .unwrap();
 
     let after_stat = stat_entry_for_agent(AGENT_HERMES, &db_path).unwrap();
-    assert_ne!(after_stat, before_stat, "WAL commit must advance stat_entry_for_agent");
+    assert_ne!(
+        after_stat, before_stat,
+        "WAL commit must advance stat_entry_for_agent"
+    );
 
     let plan = build_plan(
         &[AGENT_HERMES.to_string()],
@@ -515,7 +546,11 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
         1,
         None,
     );
-    assert!(!plan.full, "expected incremental plan, got: {}", plan.reason);
+    assert!(
+        !plan.full,
+        "expected incremental plan, got: {}",
+        plan.reason
+    );
     assert_eq!(plan.unchanged, 0);
     assert!(
         plan.todo_paths.contains(&manifest_key(&db_path)),
@@ -546,9 +581,19 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
     let restored_db = tmp.path().join("restored").join("state.db");
     materialize_snapshot(&out_dir, &snap2, &restored_db).unwrap();
     let parsed = parse_agent_file(AGENT_HERMES, &restored_db, TextMode::TieredRedacted).unwrap();
-    let sids: HashSet<&str> = parsed.sessions.iter().map(|s| s.session_id.as_str()).collect();
-    assert!(sids.contains("hermes:h1"), "missing h1 in restored DB: {sids:?}");
-    assert!(sids.contains("hermes:h2"), "missing WAL row h2 in restored DB: {sids:?}");
+    let sids: HashSet<&str> = parsed
+        .sessions
+        .iter()
+        .map(|s| s.session_id.as_str())
+        .collect();
+    assert!(
+        sids.contains("hermes:h1"),
+        "missing h1 in restored DB: {sids:?}"
+    );
+    assert!(
+        sids.contains("hermes:h2"),
+        "missing WAL row h2 in restored DB: {sids:?}"
+    );
 }
 
 #[test]
@@ -587,8 +632,16 @@ fn test_codex_multiple_state_dbs_and_catalog_without_source_created_at() {
         sessions.extend(em.sessions.iter().cloned());
     }
     let sids: HashSet<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
-    assert_eq!(sessions.len(), 3, "expected 3 unique sessions across state_4/state_5/catalog, got {sessions:?}");
-    assert_eq!(sids.len(), 3, "duplicate session_id emitted across Codex state DBs");
+    assert_eq!(
+        sessions.len(),
+        3,
+        "expected 3 unique sessions across state_4/state_5/catalog, got {sessions:?}"
+    );
+    assert_eq!(
+        sids.len(),
+        3,
+        "duplicate session_id emitted across Codex state DBs"
+    );
     let shared = sessions
         .iter()
         .find(|s| s.session_id == "codex-state:t-shared")
@@ -640,7 +693,8 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
     .unwrap();
 
     let before_stat = stat_entry_for_agent(AGENT_DROID, &jsonl).unwrap();
-    let (snap1, _) = capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
+    let (snap1, _) =
+        capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
     assert_eq!(snap1.sidecars.len(), 1);
     assert_eq!(snap1.sidecars[0].rel_name, "d-side.settings.json");
 
@@ -688,7 +742,11 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
         1,
         None,
     );
-    assert!(!plan.full, "expected incremental plan, got: {}", plan.reason);
+    assert!(
+        !plan.full,
+        "expected incremental plan, got: {}",
+        plan.reason
+    );
     assert_eq!(plan.unchanged, 0);
     assert!(plan.todo_paths.contains(&manifest_key(&jsonl)));
 
@@ -700,7 +758,8 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
         .unwrap();
     assert_eq!(item.state, GapState::SourceAhead);
 
-    let (snap2, _) = capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
+    let (snap2, _) =
+        capture_file(&out_dir, AGENT_DROID, &jsonl, &["droid:d-side".to_string()]).unwrap();
     verify_snapshot(&out_dir, &snap2).unwrap();
     std::fs::remove_dir_all(&root_base).unwrap();
 
@@ -805,8 +864,20 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
         .unwrap();
     assert_eq!(vs1.sessions[0].project.as_deref(), Some("/work/vscode_app"));
     assert_eq!(vs1.sessions[0].model.as_deref(), Some("copilot/gpt-5"));
-    assert!(!vs1.sessions[0].title.as_deref().unwrap().contains(&bearer_secret));
-    assert!(vs1.sessions[0].title.as_deref().unwrap().contains("[REDACTED:bearer]"));
+    assert!(
+        !vs1.sessions[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .contains(&bearer_secret)
+    );
+    assert!(
+        vs1.sessions[0]
+            .title
+            .as_deref()
+            .unwrap()
+            .contains("[REDACTED:bearer]")
+    );
     assert_eq!(vs1.redactions.get("bearer"), Some(&1));
     assert_eq!(vs1.steps[1].usage.as_ref().unwrap().input_tokens, Some(42));
     assert_eq!(vs1.tool_calls.len(), 1);
@@ -822,18 +893,23 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     );
     assert!(vs_emits.iter().any(|e| {
         e.sessions[0].session_id == "vscode-copilot:vs-chat-2"
-            && e.steps.iter().any(|s| s.text.as_deref() == Some("JSONL ping"))
+            && e.steps
+                .iter()
+                .any(|s| s.text.as_deref() == Some("JSONL ping"))
             && e.steps
                 .iter()
                 .any(|s| s.text.as_deref() == Some("leading prefix\nstreamed pong"))
-            && !e.steps
+            && !e
+                .steps
                 .iter()
                 .any(|s| s.text.as_deref().is_some_and(|t| t.contains("stale")))
     }));
     emits.extend(vs_emits);
 
     // 2. Cline + Roo Code task stores
-    let cline_task = tmp.path().join("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/task-roo-1");
+    let cline_task = tmp
+        .path()
+        .join("Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/task-roo-1");
     std::fs::create_dir_all(&cline_task).unwrap();
     std::fs::write(
         cline_task.join("task_metadata.json"),
@@ -877,8 +953,14 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
     let cl_emits = extract_all(AGENT_CLINE, &tmp.path().join("Code"));
     assert_eq!(cl_emits.len(), 1);
     assert_eq!(cl_emits[0].sessions[0].session_id, "cline:task-roo-1");
-    assert_eq!(cl_emits[0].sessions[0].cli_version.as_deref(), Some("roo-code"));
-    assert_eq!(cl_emits[0].sessions[0].model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(
+        cl_emits[0].sessions[0].cli_version.as_deref(),
+        Some("roo-code")
+    );
+    assert_eq!(
+        cl_emits[0].sessions[0].model.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
     assert_eq!(cl_emits[0].tool_calls[0].ok, Some(true));
     assert_eq!(cl_emits[0].steps[1].usage.as_ref(), None);
     assert!(
@@ -1017,7 +1099,10 @@ fn test_ide_and_cli_adapters_vscode_cline_windsurf_aider_and_zed() {
         .iter()
         .find(|e| e.sessions[0].session_id == "zed:zed-t1")
         .unwrap();
-    assert_eq!(zed_db_emit.sessions[0].model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(
+        zed_db_emit.sessions[0].model.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
     assert_eq!(zed_db_emit.tool_calls.len(), 1);
     assert!(
         zed_db_emit
@@ -1077,7 +1162,10 @@ fn test_codex_titles_follow_the_text_policy() {
     let none = titles(TextMode::None);
     assert_eq!(none.len(), 2, "{none:?}");
     for (sid, title) in &none {
-        assert_eq!(title, &None, "{sid} keeps no message text under --text none");
+        assert_eq!(
+            title, &None,
+            "{sid} keeps no message text under --text none"
+        );
     }
     for (sid, title) in titles(TextMode::TieredRedacted) {
         let title = title.unwrap_or_else(|| panic!("{sid} has a title"));

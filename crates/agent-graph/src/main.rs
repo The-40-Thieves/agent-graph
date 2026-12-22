@@ -7,8 +7,7 @@ use agent_graph_core::analytics::{
 };
 use agent_graph_core::discovery::{HostEnv, discover_all_vendors};
 use agent_graph_core::git_anchor::{
-    AnchorConfig, CommitsViewQuery, anchor_repo_commits, discover_repos_from_db,
-    query_commits_view,
+    AnchorConfig, CommitsViewQuery, anchor_repo_commits, discover_repos_from_db, query_commits_view,
 };
 use agent_graph_core::git_hooks::{
     NoteSignatureStatus, VerifyPrOptions, blame_file, handle_post_commit, handle_post_rewrite,
@@ -32,16 +31,16 @@ use agent_graph_core::inventory::{
 };
 use agent_graph_core::manifest::{
     FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
-    history_at_risk_for_source, history_at_risk_without_db, load_manifest, manifest_key, merge_files, os_path_key,
-    stat_entry_for_agent, write_manifest,
+    history_at_risk_for_source, history_at_risk_without_db, load_manifest, manifest_key,
+    merge_files, os_path_key, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{
     BudgetOptions, CardTouchesRequest, GetSessionRequest, McpService,
 };
 use agent_graph_core::mirror::{
-    MirrorIndex, SnapshotEntry, capture_file_into_index, compute_storage_footprint, list_quarantine,
-    load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune, quarantine_file,
-    save_mirror_index_and_release, verify_all,
+    MirrorIndex, SnapshotEntry, capture_file_into_index, compute_storage_footprint,
+    list_quarantine, load_mirror_index, materialize_snapshot, plan_forget, plan_mirror_prune,
+    quarantine_file, save_mirror_index_and_release, verify_all,
 };
 use agent_graph_core::ops::{
     CheckSeverity, OpsConfig, apply_repair_plan, compute_health, exclude_agent, include_agent,
@@ -68,10 +67,10 @@ use agent_graph_core::session_ops::{
     remove_bookmark, rename_annotation_sessions, transfer_session, update_session_annotation,
 };
 use agent_graph_core::store::{
-    FullStreamLoader, IncrementalStreamLoader, TableCounts, current_fingerprint,
-    DbWriterLockGuard, backup_db_with_wal, default_local_source_id, is_schema_v1, keep_pre_rebuild_copy, last_good_db_path, mark_pruned_flags, migrate_in_place,
-    partition_sessions_for_local_rebuild, print_report, recover_interrupted_swap, recover_missing_db,
-    write_store_meta,
+    DbWriterLockGuard, FullStreamLoader, IncrementalStreamLoader, TableCounts, backup_db_with_wal,
+    current_fingerprint, default_local_source_id, is_schema_v1, keep_pre_rebuild_copy,
+    last_good_db_path, mark_pruned_flags, migrate_in_place, partition_sessions_for_local_rebuild,
+    print_report, recover_interrupted_swap, recover_missing_db, write_store_meta,
 };
 use agent_graph_core::web_ui::{WebUiConfig, parse_and_validate_bind_ip, run_web_ui_blocking};
 use agent_graph_core::{DERIVATION_VERSION, Emit, TextMode};
@@ -85,7 +84,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
-#[command(name = "agent-graph", version, about = "Cross-agent transcript graph extractor and query CLI")]
+#[command(
+    name = "agent-graph",
+    version,
+    about = "Cross-agent transcript graph extractor and query CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -1323,7 +1326,11 @@ fn annotation_renames(
 
 /// Save the mirror index, then delete chunks that this run's captures replaced and nothing
 /// references, under the mirror index lock.
-fn save_mirror_and_release(out_dir: &Path, m_idx: &mut MirrorIndex, quiet: bool) -> anyhow::Result<()> {
+fn save_mirror_and_release(
+    out_dir: &Path,
+    m_idx: &mut MirrorIndex,
+    quiet: bool,
+) -> anyhow::Result<()> {
     let st = save_mirror_index_and_release(out_dir, m_idx)?;
     if st.chunks_deleted > 0 && !quiet {
         eprintln!(
@@ -1379,7 +1386,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     };
     if args.redaction.is_some()
         && redaction_mode == RedactionMode::Off
-        && matches!(text_mode, TextMode::TieredRedacted | TextMode::CompatPreview)
+        && matches!(
+            text_mode,
+            TextMode::TieredRedacted | TextMode::CompatPreview
+        )
         && args.text.is_some()
     {
         bail!(
@@ -1387,8 +1397,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
             text_mode.as_manifest_str()
         );
     }
-    if args.redaction.as_deref().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "full" | "redacted" | "on"))
-        && text_mode == TextMode::Raw
+    if args.redaction.as_deref().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "full" | "redacted" | "on"
+        )
+    }) && text_mode == TextMode::Raw
         && args.text.is_some()
     {
         bail!("conflicting flags: --redaction full cannot be combined with --text raw");
@@ -1498,8 +1512,7 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         && !plan.reason.contains("schema")
         && !is_schema_v1(&db_path).unwrap_or(true)
     {
-        let part =
-            partition_sessions_for_local_rebuild(&db_path, &local_source_id, &excluded_set)?;
+        let part = partition_sessions_for_local_rebuild(&db_path, &local_source_id, &excluded_set)?;
         if part.excluded_preserved_count > 0 || part.remote_preserved_count > 0 {
             Some(part)
         } else {
@@ -1513,15 +1526,16 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     // Those deleted from disk since the mirror captured them are read from their snapshot
     // instead, so the rebuild keeps their sessions rather than refusing or dropping them.
     // `--limit` truncates the listing on purpose, so it reads nothing extra from the mirror.
-    let mirror_fill: Vec<(String, SnapshotEntry)> = if plan.full && !args.no_mirror && args.limit.is_none() {
-        let index = load_mirror_index(&out_dir).context(
-            "a full rebuild reads transcripts missing on disk from the mirror, and its index \
+    let mirror_fill: Vec<(String, SnapshotEntry)> =
+        if plan.full && !args.no_mirror && args.limit.is_none() {
+            let index = load_mirror_index(&out_dir).context(
+                "a full rebuild reads transcripts missing on disk from the mirror, and its index \
              could not be read; repair it, or pass --no-mirror to rebuild from disk alone",
-        )?;
-        mirror_fill_candidates(&index, &plan, &excluded_set, Some(agents.as_slice()))
-    } else {
-        Vec::new()
-    };
+            )?;
+            mirror_fill_candidates(&index, &plan, &excluded_set, Some(agents.as_slice()))
+        } else {
+            Vec::new()
+        };
     let mirror_fill_paths: Vec<PathBuf> = mirror_fill
         .iter()
         .map(|(_, s)| PathBuf::from(&s.source_path))
@@ -1728,7 +1742,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                             capture_file_into_index(m_idx, &out_dir, agent, path, &sess_ids)
                         && !args.quiet
                     {
-                        eprintln!("  warning: mirror capture failed for {}: {err}", path.display());
+                        eprintln!(
+                            "  warning: mirror capture failed for {}: {err}",
+                            path.display()
+                        );
                     }
                     if let Some((size, mtime_ns)) = fresh {
                         parsed_files.insert(
@@ -1761,8 +1778,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                             batch_stale.clear();
                         } else {
                             deferred_steps += batch_steps;
-                            deferred
-                                .push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
+                            deferred.push((
+                                std::mem::take(&mut batch),
+                                std::mem::take(&mut batch_stale),
+                            ));
                             if deferred_steps >= DEFER_MAX_STEPS
                                 && let Some(loader) = inc_loader.as_mut()
                             {
@@ -1784,7 +1803,11 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                 }
             }
             if (idx + 1) % 100 == 0 || (idx + 1) == files.len() {
-                eprintln!("  {agent}: {}/{} files ({steps_c} steps)", idx + 1, files.len());
+                eprintln!(
+                    "  {agent}: {}/{} files ({steps_c} steps)",
+                    idx + 1,
+                    files.len()
+                );
             }
         }
 
@@ -1827,7 +1850,12 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                     }
                     let sess_ids: Vec<String> =
                         emit.sessions.iter().map(|s| s.session_id.clone()).collect();
-                    rot_builder.record(&emit.secret_findings, &snap.agent, &sess_ids, Some(key.as_str()));
+                    rot_builder.record(
+                        &emit.secret_findings,
+                        &snap.agent,
+                        &sess_ids,
+                        Some(key.as_str()),
+                    );
                     let pruned_at = prior_files
                         .get(key)
                         .and_then(|e| e.pruned_at.clone())
@@ -1858,8 +1886,10 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                             batch_stale.clear();
                         } else {
                             deferred_steps += batch_steps;
-                            deferred
-                                .push((std::mem::take(&mut batch), std::mem::take(&mut batch_stale)));
+                            deferred.push((
+                                std::mem::take(&mut batch),
+                                std::mem::take(&mut batch_stale),
+                            ));
                             if deferred_steps >= DEFER_MAX_STEPS
                                 && let Some(loader) = inc_loader.as_mut()
                             {
@@ -2049,7 +2079,9 @@ fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
         println!("  skipped_lines={skipped_lines}  bad_lines={bad_lines}");
     }
     if path_extraction_gaps > 0 {
-        println!("  path_extraction_gaps={path_extraction_gaps} (text whose file paths were not mined)");
+        println!(
+            "  path_extraction_gaps={path_extraction_gaps} (text whose file paths were not mined)"
+        );
     }
     if !failed_files.is_empty() {
         println!("  failed_files={}", failed_files.len());
@@ -2096,8 +2128,9 @@ fn run_migrate(args: MigrateArgs) -> anyhow::Result<ExitCode> {
         let manifest_path = parent.join("manifest.json");
         if manifest_path.exists() {
             let manifest_backup = parent.join(format!("manifest.pre-v2-{stamp}.json"));
-            std::fs::copy(&manifest_path, &manifest_backup)
-                .with_context(|| format!("creating manifest backup {}", manifest_backup.display()))?;
+            std::fs::copy(&manifest_path, &manifest_backup).with_context(|| {
+                format!("creating manifest backup {}", manifest_backup.display())
+            })?;
             println!("Manifest backup created: {}", manifest_backup.display());
 
             if let Some(mut m) = load_manifest(&manifest_path) {
@@ -2159,9 +2192,14 @@ fn mirror_fill_candidates(
 /// swap still leaves the usual last good copy.
 fn keep_pre_rebuild(db_path: &Path, quiet: bool) {
     match keep_pre_rebuild_copy(db_path) {
-        Ok(Some(kept)) if !quiet => eprintln!("  kept the database before this rebuild at {}", kept.display()),
+        Ok(Some(kept)) if !quiet => eprintln!(
+            "  kept the database before this rebuild at {}",
+            kept.display()
+        ),
         Ok(_) => {}
-        Err(err) if !quiet => eprintln!("  warning: could not keep the database before this rebuild: {err:#}"),
+        Err(err) if !quiet => {
+            eprintln!("  warning: could not keep the database before this rebuild: {err:#}")
+        }
         Err(_) => {}
     }
 }
@@ -2481,12 +2519,8 @@ fn run_refresh(args: RefreshArgs) -> anyhow::Result<ExitCode> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "embeddinggemma".to_string());
         let embedder = resolve_cli_embedder(false, None, model)?;
-        let stats = build_or_refresh_search_index(
-            &db_path,
-            &idx_path,
-            Some(&*embedder),
-            args.force_index,
-        )?;
+        let stats =
+            build_or_refresh_search_index(&db_path, &idx_path, Some(&*embedder), args.force_index)?;
         if !args.quiet {
             println!(
                 "search_index: {} (docs={}, sessions={}, rebuilt={}, {}ms)",
@@ -2512,7 +2546,11 @@ fn run_status(args: StatusArgs) -> anyhow::Result<ExitCode> {
     println!("out_dir: {}", report.out_dir);
     println!(
         "health:  {}  stale={}  age_secs={}  threshold={}s",
-        if report.healthy { "HEALTHY" } else { "NEEDS_ATTENTION" },
+        if report.healthy {
+            "HEALTHY"
+        } else {
+            "NEEDS_ATTENTION"
+        },
         report.stale,
         report
             .age_secs
@@ -2606,7 +2644,11 @@ fn run_doctor_cmd(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         println!(
             "Doctor [{}]: {}",
             report.out_dir,
-            if report.healthy { "HEALTHY" } else { "ISSUES FOUND" }
+            if report.healthy {
+                "HEALTHY"
+            } else {
+                "ISSUES FOUND"
+            }
         );
         for c in &report.checks {
             let tag = match c.severity {
@@ -2635,11 +2677,17 @@ fn run_doctor_cmd(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         }
         println!("next: {}", report.recommended_next_command);
     }
-    Ok(if report.checks.iter().any(|c| c.severity == CheckSeverity::Fail) {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(
+        if report
+            .checks
+            .iter()
+            .any(|c| c.severity == CheckSeverity::Fail)
+        {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 fn run_selftest_cmd(args: SelftestArgs) -> anyhow::Result<ExitCode> {
@@ -2873,7 +2921,9 @@ fn run_session_slice(args: SessionSliceArgs) -> anyhow::Result<ExitCode> {
             allow_subjects: Vec::new(),
             allow_inferred: true,
         };
-        ctx = ctx.with_roots(std::sync::Arc::new(ConfigRootRegistry::from_roots(vec![root])));
+        ctx = ctx.with_roots(std::sync::Arc::new(ConfigRootRegistry::from_roots(vec![
+            root,
+        ])));
     }
 
     let svc = McpService::new(ctx, Some(out_dir));
@@ -2971,11 +3021,7 @@ fn run_stats(args: StatsArgs) -> anyhow::Result<ExitCode> {
 fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let local_db = out_dir.join("agentgraph.duckdb");
-    let (cfg, _) = load_provenance_and_source(
-        &out_dir,
-        args.machines_config.as_deref(),
-        None,
-    )?;
+    let (cfg, _) = load_provenance_and_source(&out_dir, args.machines_config.as_deref(), None)?;
     let transport = SyncPullTransport::parse(&args.transport)?;
 
     let staging = tempfile::tempdir()?;
@@ -2993,12 +3039,16 @@ fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
                 .find(|r| r.source_id == *remote_id)
                 .with_context(|| format!("unknown remote '{remote_id}' in machines.json"))?;
             let pulled = pull_remote_db(spec, staging.path(), args.timeout_secs, transport)?;
-            (pulled.local_copy, Some(pulled.transport_used.as_str().to_string()))
+            (
+                pulled.local_copy,
+                Some(pulled.transport_used.as_str().to_string()),
+            )
         }
         _ => bail!("specify exactly one of --from-db <PATH> or --remote <SOURCE_ID>"),
     };
 
-    let mut report = sync_pull_additive(&local_db, &remote_db, &cfg, &args.source_id, args.dry_run)?;
+    let mut report =
+        sync_pull_additive(&local_db, &remote_db, &cfg, &args.source_id, args.dry_run)?;
     report.transport = transport_used;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3021,11 +3071,8 @@ fn run_sync_pull(args: SyncPullArgs) -> anyhow::Result<ExitCode> {
 fn run_ducklake_sync(args: DucklakeSyncArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let local_db = out_dir.join("agentgraph.duckdb");
-    let (prov_cfg, _) = load_provenance_and_source(
-        &out_dir,
-        args.machines_config.as_deref(),
-        None,
-    )?;
+    let (prov_cfg, _) =
+        load_provenance_and_source(&out_dir, args.machines_config.as_deref(), None)?;
     let direction = DuckLakeSyncDirection::parse(&args.direction)?;
     let dl_cfg = resolve_ducklake_config(
         &prov_cfg,
@@ -3036,12 +3083,9 @@ fn run_ducklake_sync(args: DucklakeSyncArgs) -> anyhow::Result<ExitCode> {
     )?;
 
     let report = match direction {
-        DuckLakeSyncDirection::Push => sync_ducklake_push(
-            &local_db,
-            &dl_cfg,
-            args.source_id.as_deref(),
-            args.dry_run,
-        )?,
+        DuckLakeSyncDirection::Push => {
+            sync_ducklake_push(&local_db, &dl_cfg, args.source_id.as_deref(), args.dry_run)?
+        }
         DuckLakeSyncDirection::Pull => sync_ducklake_pull(
             &local_db,
             &dl_cfg,
@@ -3061,10 +3105,7 @@ fn run_ducklake_sync(args: DucklakeSyncArgs) -> anyhow::Result<ExitCode> {
     } else if report.dry_run {
         println!(
             "DRY-RUN ducklake push schema='{}' local_sessions={} local_steps={} local_touches={} (catalog diff skipped offline)",
-            report.schema,
-            report.sessions_synced,
-            report.steps_synced,
-            report.file_touches_synced
+            report.schema, report.sessions_synced, report.steps_synced, report.file_touches_synced
         );
     } else {
         println!(
@@ -3118,7 +3159,11 @@ fn resolve_cli_embedder(
     embed_model: String,
 ) -> anyhow::Result<Box<dyn Embedder>> {
     let url = embed_url
-        .or_else(|| std::env::var("AGENT_GRAPH_EMBED_URL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("AGENT_GRAPH_EMBED_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| embed.then(|| "http://127.0.0.1:11434/api/embed".to_string()));
     if let Some(u) = url {
         Ok(Box::new(LocalHttpEmbedder::new(u, embed_model)?))
@@ -3138,7 +3183,11 @@ fn run_index(args: IndexArgs) -> anyhow::Result<ExitCode> {
     } else {
         println!(
             "Search index ({}): docs={}, sessions={}, file_links={}, embedded={}, model={}, dim={}, reused={}, computed={}, model_changed={}, ms={}",
-            if stats.rebuilt { "rebuilt" } else { "up-to-date" },
+            if stats.rebuilt {
+                "rebuilt"
+            } else {
+                "up-to-date"
+            },
             stats.docs,
             stats.sessions,
             stats.file_links,
@@ -3161,9 +3210,9 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
     let embedder = resolve_cli_embedder(false, args.embed_url, args.embed_model)?;
 
     if args.stale_refresh {
-        let threshold = args.stale_max_age_secs.unwrap_or_else(|| {
-            load_ops_config(&out_dir).map_or(900, |c| c.stale_threshold_secs)
-        });
+        let threshold = args
+            .stale_max_age_secs
+            .unwrap_or_else(|| load_ops_config(&out_dir).map_or(900, |c| c.stale_threshold_secs));
         let outcome = maybe_spawn_stale_refresh(&out_dir, threshold, None);
         if outcome.spawned && !args.json {
             eprintln!("note: {}", outcome.reason);
@@ -3242,7 +3291,10 @@ fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
             );
         }
         if let Some(ref aggs) = resp.aggregations {
-            println!("Aggregations (by_agent={:?}, by_source={:?})", aggs.by_agent, aggs.by_source);
+            println!(
+                "Aggregations (by_agent={:?}, by_source={:?})",
+                aggs.by_agent, aggs.by_source
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -3344,7 +3396,12 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
     if !args.unused_only && !args.missing_only && !args.pinned_only {
         println!("By agent: {:?}", report.summary.by_agent);
         println!("\nTop used skills:");
-        for s in report.installed_skills.iter().filter(|s| s.invocation_count > 0).take(20) {
+        for s in report
+            .installed_skills
+            .iter()
+            .filter(|s| s.invocation_count > 0)
+            .take(20)
+        {
             println!(
                 "  {:<28} calls={:<4} sess={:<3} agents={:?} plugin={}",
                 s.name,
@@ -3356,7 +3413,10 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
         }
     }
     if args.pinned_only || (!args.unused_only && !args.missing_only) {
-        println!("\nModel-pinned skills ({}):", report.model_pinned_skills.len());
+        println!(
+            "\nModel-pinned skills ({}):",
+            report.model_pinned_skills.len()
+        );
         for p in report.model_pinned_skills.iter().take(25) {
             println!(
                 "  {:<28} model={:<22} calls={} ({})",
@@ -3365,7 +3425,10 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
         }
     }
     if args.missing_only || (!args.unused_only && !args.pinned_only) {
-        println!("\nInvoked but missing from disk ({}):", report.missing_skills.len());
+        println!(
+            "\nInvoked but missing from disk ({}):",
+            report.missing_skills.len()
+        );
         for m in report.missing_skills.iter().take(25) {
             println!(
                 "  {:<28} calls={} sess={} agents={:?}",
@@ -3374,7 +3437,10 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
         }
     }
     if args.unused_only || (!args.missing_only && !args.pinned_only) {
-        println!("\nUnused installed skills ({}):", report.unused_skills.len());
+        println!(
+            "\nUnused installed skills ({}):",
+            report.unused_skills.len()
+        );
         for u in report.unused_skills.iter().take(30) {
             println!(
                 "  {:<28} agents={:?} plugin={}",
@@ -3384,7 +3450,10 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
             );
         }
         if report.unused_skills.len() > 30 {
-            println!("  ... and {} more (use --json for full list)", report.unused_skills.len() - 30);
+            println!(
+                "  ... and {} more (use --json for full list)",
+                report.unused_skills.len() - 30
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -3393,7 +3462,10 @@ fn run_skills_cmd(args: SkillsArgs) -> anyhow::Result<ExitCode> {
 fn run_memories_cmd(args: MemoriesArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     let db_path = out_dir.join("agentgraph.duckdb");
-    let cfg = default_memory_scan_config(db_path.is_file().then_some(db_path.as_path()), &args.projects)?;
+    let cfg = default_memory_scan_config(
+        db_path.is_file().then_some(db_path.as_path()),
+        &args.projects,
+    )?;
     let report = build_memory_inventory(db_path.is_file().then_some(db_path.as_path()), &cfg)?;
 
     if args.json {
@@ -3727,7 +3799,10 @@ fn run_analytics_cmd(args: AnalyticsCliArgs) -> anyhow::Result<ExitCode> {
         report.cost_summary.unpriced_steps,
         report.cost_summary.unpriced_tokens
     );
-    println!("Cache-hit ratio (overall): {}", report.cache_hit.overall.format_pct());
+    println!(
+        "Cache-hit ratio (overall): {}",
+        report.cache_hit.overall.format_pct()
+    );
     println!("\nPer-agent scorecard:");
     for row in &report.scorecard {
         println!(
@@ -3746,7 +3821,10 @@ fn run_analytics_cmd(args: AnalyticsCliArgs) -> anyhow::Result<ExitCode> {
     if !report.mcp_usage.is_empty() {
         println!("\nTop MCP usage:");
         for m in report.mcp_usage.iter().take(10) {
-            println!("  [{}] {}::{} calls={} err={}", m.agent, m.server, m.tool, m.calls, m.errors);
+            println!(
+                "  [{}] {}::{} calls={} err={}",
+                m.agent, m.server, m.tool, m.calls, m.errors
+            );
         }
     }
     if !report.incidents.is_empty() {
@@ -3777,7 +3855,9 @@ fn run_resume_cmd(args: ResumeArgs) -> anyhow::Result<ExitCode> {
             eprintln!(
                 "Cannot resume '{}': {}",
                 plan.session_id,
-                plan.pruned_reason.as_deref().unwrap_or("session is not resumable")
+                plan.pruned_reason
+                    .as_deref()
+                    .unwrap_or("session is not resumable")
             );
             if let Some(ref hint) = plan.fallback_hint {
                 eprintln!("Hint: {hint}");
@@ -3962,7 +4042,10 @@ fn run_bookmark_cmd(args: BookmarkArgs) -> anyhow::Result<ExitCode> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&entry)?);
             } else {
-                println!("Bookmark {} saved for {}: {}", entry.id, entry.session_id, entry.note);
+                println!(
+                    "Bookmark {} saved for {}: {}",
+                    entry.id, entry.session_id, entry.note
+                );
             }
         }
         BookmarkCommands::List {
@@ -3998,7 +4081,8 @@ fn run_bookmark_cmd(args: BookmarkArgs) -> anyhow::Result<ExitCode> {
 fn run_tag_cmd(args: TagArgs) -> anyhow::Result<ExitCode> {
     let out_dir = args.out.unwrap_or_else(default_out_dir);
     if args.list || args.session_id.is_none() {
-        let rows = list_session_annotations(&out_dir, args.tag.as_deref(), args.project.as_deref())?;
+        let rows =
+            list_session_annotations(&out_dir, args.tag.as_deref(), args.project.as_deref())?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&rows)?);
         } else {
@@ -4266,7 +4350,10 @@ fn parse_line_range_arg(spec: Option<&str>) -> anyhow::Result<(Option<u32>, Opti
     let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((None, None));
     };
-    let parts: Vec<&str> = raw.split([':', ',', '-']).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw
+        .split([':', ',', '-'])
+        .filter(|s| !s.is_empty())
+        .collect();
     match parts.as_slice() {
         [single] => {
             let line: u32 = single
@@ -4332,7 +4419,10 @@ fn run_hooks_cmd(args: HooksCliArgs) -> anyhow::Result<ExitCode> {
                 if let Some(ref sched) = report.scheduler {
                     println!(
                         "  scheduler  backend={} installed={} nightly_verify={} active={:?}",
-                        sched.backend, sched.installed, sched.nightly_verify_installed, sched.active
+                        sched.backend,
+                        sched.installed,
+                        sched.nightly_verify_installed,
+                        sched.active
                     );
                     for f in &sched.files {
                         println!("    file:    {f}");
@@ -4470,13 +4560,8 @@ fn run_git_hooks_cmd(args: GitHooksCliArgs) -> anyhow::Result<ExitCode> {
             let repo_path = repo.unwrap_or_else(|| PathBuf::from("."));
             let out_dir = out.unwrap_or_else(default_out_dir);
             let db_path = out_dir.join("agentgraph.duckdb");
-            let report = handle_post_commit(
-                &repo_path,
-                &db_path,
-                &out_dir,
-                commit.as_deref(),
-                sign,
-            )?;
+            let report =
+                handle_post_commit(&repo_path, &db_path, &out_dir, commit.as_deref(), sign)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -4579,12 +4664,20 @@ fn run_blame_cmd(args: BlameCliArgs) -> anyhow::Result<ExitCode> {
     }
     println!(
         "AI Blame {} ({} lines: agent={}, human={}, unknown={}):",
-        report.file, report.total_lines, report.agent_lines, report.human_lines, report.unknown_lines
+        report.file,
+        report.total_lines,
+        report.agent_lines,
+        report.human_lines,
+        report.unknown_lines
     );
     for entry in &report.lines {
         let short_sha = &entry.commit_sha[..entry.commit_sha.len().min(8)];
         let who = match (&entry.agent, &entry.session_id) {
-            (Some(agent), Some(sess)) => format!("{}:{agent}:{}", entry.author_kind, &sess[..sess.len().min(10)]),
+            (Some(agent), Some(sess)) => format!(
+                "{}:{agent}:{}",
+                entry.author_kind,
+                &sess[..sess.len().min(10)]
+            ),
             (Some(agent), None) => format!("{}:{agent}", entry.author_kind),
             _ => format!("{}:{}", entry.author_kind, entry.git_author),
         };

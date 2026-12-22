@@ -1,22 +1,22 @@
 use agent_graph_core::git_anchor::{
-    AttributedLineRange, GitNotePayload, GitNoteSessionEntry, GIT_NOTES_REF,
+    AttributedLineRange, GIT_NOTES_REF, GitNotePayload, GitNoteSessionEntry,
 };
 use agent_graph_core::git_hooks::sign_git_note_payload;
 use agent_graph_core::host::{
-    verify_evidence_pack, ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext,
-    Identity, LocalDuckDbStore, LocalIdentity, LocalWriterIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity,
-    StaticKeySpec,
+    ConfigRootRegistry, Ed25519Signer, EvidencePack, HostContext, Identity, LocalDuckDbStore,
+    LocalIdentity, LocalWriterIdentity, NoopEmbedder, RegisteredRoot, StaticKeyIdentity,
+    StaticKeySpec, verify_evidence_pack,
 };
-use agent_graph_core::inventory::{set_lesson_state, LessonLifecycleState};
-use agent_graph_core::manifest::{write_manifest, Manifest, MANIFEST_VERSION};
+use agent_graph_core::inventory::{LessonLifecycleState, set_lesson_state};
+use agent_graph_core::manifest::{MANIFEST_VERSION, Manifest, write_manifest};
 use agent_graph_core::mcp_service::{
-    compute_trust_tier, AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions,
-    DescribeSurfaceRequest, DiscoverRequest, FileHistoryRequest, GetMemoryRequest,
-    GetSessionRequest, GraphStatusRequest, HandoffRequest, LessonsRequest, ListProjectsRequest,
-    ListSessionsRequest, McpPackRequest, McpService, SearchRequest, TrustTier, VerifyPrRequest,
+    AnalyticsRequest, BlameRequest, BriefRequest, BudgetOptions, DescribeSurfaceRequest,
+    DiscoverRequest, FileHistoryRequest, GetMemoryRequest, GetSessionRequest, GraphStatusRequest,
+    HandoffRequest, LessonsRequest, ListProjectsRequest, ListSessionsRequest, McpPackRequest,
+    McpService, SearchRequest, TrustTier, VerifyPrRequest, compute_trust_tier,
 };
 use agent_graph_core::model::{
-    FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow, DERIVATION_VERSION,
+    DERIVATION_VERSION, FileTouchRow, SessionRow, StepRow, TokenUsage, ToolCallRow,
 };
 use agent_graph_core::paths::{normalize_path, path_key};
 use agent_graph_core::store::{current_fingerprint, load_full};
@@ -647,10 +647,12 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(around_resp.meta.redacted);
     assert!(around_resp.meta.redaction_hits >= 1);
     assert!(around_resp.meta.truncated);
-    assert!(around_resp
-        .meta
-        .truncated_fields
-        .contains(&"steps[].text".to_string()));
+    assert!(
+        around_resp
+            .meta
+            .truncated_fields
+            .contains(&"steps[].text".to_string())
+    );
     let adata = around_resp.data.as_ref().unwrap();
     let around_seqs: Vec<i64> = adata["steps"]
         .as_array()
@@ -663,10 +665,12 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert_eq!(adata["window"]["has_more_before"], true);
     assert_eq!(adata["window"]["has_more_after"], true);
     assert_eq!(adata["window"]["next_start_seq"], 6);
-    assert!(!adata["markdown"]
-        .as_str()
-        .unwrap()
-        .contains(SYNTHETIC_TOKEN_BODY));
+    assert!(
+        !adata["markdown"]
+            .as_str()
+            .unwrap()
+            .contains(SYNTHETIC_TOKEN_BODY)
+    );
 
     let cross_resp = svc.get_session(&GetSessionRequest {
         credential: alice.clone(),
@@ -769,10 +773,12 @@ fn test_all_ten_tools_and_isolation_contracts() {
     assert!(mem.meta.redacted);
     let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
     assert_eq!(marr.len(), 2);
-    assert!(!marr[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains(SYNTHETIC_TOKEN_BODY));
+    assert!(
+        !marr[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(SYNTHETIC_TOKEN_BODY)
+    );
 }
 
 #[test]
@@ -1146,9 +1152,10 @@ fn test_get_memory_blocks_symlink_escape() {
     });
     assert!(mem.ok);
     let marr = mem.data.as_ref().unwrap()["memories"].as_array().unwrap();
-    assert!(marr
-        .iter()
-        .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md"));
+    assert!(
+        marr.iter()
+            .all(|m| m["path"].as_str().unwrap() != ".claude/memory/escape.md")
+    );
 }
 
 #[test]
@@ -1225,9 +1232,10 @@ fn test_mcp_advanced_search_and_isolation() {
     let rels = rel_ok.data.as_ref().unwrap()["related_sessions"]
         .as_array()
         .unwrap();
-    assert!(rels
-        .iter()
-        .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2"));
+    assert!(
+        rels.iter()
+            .all(|r| r["session_id"].as_str().unwrap() != "sess-b-repo2")
+    );
 }
 
 #[test]
@@ -1753,7 +1761,12 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
     assert!(!verify_new.ok);
     let err = verify_new.error.as_ref().unwrap();
     assert_eq!(err.kind, "forbidden");
-    assert!(err.hint.as_deref().unwrap_or("").contains("agent-graph lessons --verify"));
+    assert!(
+        err.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent-graph lessons --verify")
+    );
 
     // alice-writer can deprecate a root-a lesson, with the note redacted
     let deprecate_new = svc.lessons(&LessonsRequest {
@@ -1764,7 +1777,11 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
         note: Some(format!("Deprecated with token {}", synthetic_secret())),
         ..Default::default()
     });
-    assert!(deprecate_new.ok, "deprecate failed: {:?}", deprecate_new.error);
+    assert!(
+        deprecate_new.ok,
+        "deprecate failed: {:?}",
+        deprecate_new.error
+    );
     assert!(deprecate_new.meta.redacted);
     let note_out = deprecate_new.data.as_ref().unwrap()["updated"]["note"]
         .as_str()
@@ -1804,15 +1821,29 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
         ..Default::default()
     });
     assert!(listed.ok, "local lessons list failed: {:?}", listed.error);
-    assert!(serde_json::to_string(&listed.data).unwrap().contains("lesson-repo-a-1"));
+    assert!(
+        serde_json::to_string(&listed.data)
+            .unwrap()
+            .contains("lesson-repo-a-1")
+    );
     let denied = read_only.lessons(&lifecycle("deprecate"));
-    assert_eq!(denied.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
+    assert_eq!(
+        denied.error.as_ref().map(|e| e.kind.as_str()),
+        Some("forbidden")
+    );
 
     let writer = local(Arc::new(LocalWriterIdentity::default()));
     let refused = writer.lessons(&lifecycle("verify"));
-    assert_eq!(refused.error.as_ref().map(|e| e.kind.as_str()), Some("forbidden"));
+    assert_eq!(
+        refused.error.as_ref().map(|e| e.kind.as_str()),
+        Some("forbidden")
+    );
     let deprecated = writer.lessons(&lifecycle("deprecate"));
-    assert!(deprecated.ok, "opted-in deprecate failed: {:?}", deprecated.error);
+    assert!(
+        deprecated.ok,
+        "opted-in deprecate failed: {:?}",
+        deprecated.error
+    );
 }
 
 #[test]
@@ -1980,24 +2011,32 @@ fn test_mcp_blame_and_verify_pr_isolation() {
     let lines = bdata["lines"].as_array().unwrap();
     assert_eq!(lines[1]["signature_status"], "verified");
     assert_eq!(lines[1]["session_id"], "sess-a-main");
-    assert!(!lines[1]["text"]
-        .as_str()
-        .unwrap()
-        .contains(SYNTHETIC_TOKEN_BODY));
-    assert!(!lines[1]["prompt_preview"]
-        .as_str()
-        .unwrap()
-        .contains(SYNTHETIC_TOKEN_BODY));
+    assert!(
+        !lines[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains(SYNTHETIC_TOKEN_BODY)
+    );
+    assert!(
+        !lines[1]["prompt_preview"]
+            .as_str()
+            .unwrap()
+            .contains(SYNTHETIC_TOKEN_BODY)
+    );
     assert_eq!(
         lines[2]["text"].as_str().unwrap(),
         "pub fn foreign_note_line() -> i32 { 3 }"
     );
-    assert!(lines[2]
-        .get("session_id")
-        .is_none_or(serde_json::Value::is_null));
-    assert!(lines[2]
-        .get("prompt_preview")
-        .is_none_or(serde_json::Value::is_null));
+    assert!(
+        lines[2]
+            .get("session_id")
+            .is_none_or(serde_json::Value::is_null)
+    );
+    assert!(
+        lines[2]
+            .get("prompt_preview")
+            .is_none_or(serde_json::Value::is_null)
+    );
 
     // blame traversal & invalid line range rejections
     let blame_trav = svc.blame(&BlameRequest {
@@ -2036,14 +2075,12 @@ fn test_mcp_blame_and_verify_pr_isolation() {
     let vp_data = vp_ok.data.as_ref().unwrap();
     assert_eq!(vp_data["passed"], true);
     assert_eq!(vp_data["verified_commits"], 2);
-    assert!(!vp_data["commits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["subject"]
+    assert!(!vp_data["commits"].as_array().unwrap().iter().any(|c| {
+        c["subject"]
             .as_str()
             .unwrap()
-            .contains(SYNTHETIC_TOKEN_BODY)));
+            .contains(SYNTHETIC_TOKEN_BODY)
+    }));
 
     // verify_pr: fails policy when untrusted key / wrong pubkey provided
     let vp_fail = svc.verify_pr(&VerifyPrRequest {

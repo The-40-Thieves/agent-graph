@@ -3,9 +3,9 @@
 //! agent-vs-human line attribution (adapted from MIT Entire CLI / Beacon patterns),
 //! and commit-backed trust tier upgrades.
 
+use crate::model::take_chars;
 use crate::paths::{normalize_path, path_key};
 use crate::redact::redact;
-use crate::model::take_chars;
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use duckdb::{AccessMode, Config, Connection, params_from_iter};
 use regex::Regex;
@@ -162,10 +162,7 @@ pub(crate) fn run_git(repo: &Path, args: &[&str]) -> anyhow::Result<Option<Strin
         .stdout
         .take()
         .map(|s| spawn_pipe_reader(s, MAX_GIT_OUTPUT_BYTES));
-    let stderr_h = child
-        .stderr
-        .take()
-        .map(|s| spawn_pipe_reader(s, 32_768));
+    let stderr_h = child.stderr.take().map(|s| spawn_pipe_reader(s, 32_768));
 
     let start = Instant::now();
     let mut done = None;
@@ -323,7 +320,9 @@ fn parse_git_commits(repo: &Path, limit: usize) -> anyhow::Result<Vec<ParsedGitC
         };
         let dt_utc = dt_fixed.naive_utc();
         let subject = redact(fields[2].trim()).0;
-        let body = fields.get(3).map_or_else(String::new, |b| b.trim().to_string());
+        let body = fields
+            .get(3)
+            .map_or_else(String::new, |b| b.trim().to_string());
 
         let mut files = Vec::new();
         for line in files_part.lines() {
@@ -530,7 +529,10 @@ pub(crate) struct SessionLineEvidence {
 
 fn norm_file_hint(raw: &str) -> String {
     let s = raw.trim().replace('\\', "/").to_ascii_lowercase();
-    s.strip_prefix("b/").unwrap_or(&s).trim_start_matches("./").to_string()
+    s.strip_prefix("b/")
+        .unwrap_or(&s)
+        .trim_start_matches("./")
+        .to_string()
 }
 
 fn parse_patch_lines_by_file(
@@ -550,7 +552,13 @@ fn parse_patch_lines_by_file(
         if let Some(rest) = trimmed
             .strip_prefix("*** Update File:")
             .or_else(|| trimmed.strip_prefix("*** Add File:"))
-            .or_else(|| if !in_hunk { trimmed.strip_prefix("+++ ") } else { None })
+            .or_else(|| {
+                if !in_hunk {
+                    trimmed.strip_prefix("+++ ")
+                } else {
+                    None
+                }
+            })
         {
             let hint = norm_file_hint(rest);
             if !hint.is_empty() && hint != "/dev/null" {
@@ -704,10 +712,8 @@ pub(crate) fn collect_file_pool(
     let mut merged = HashMap::new();
     let suffix = format!("/{rel_low}");
     for (k, map) in by_file {
-        let matched = k == fk
-            || k == rel_low
-            || (k.starts_with(repo_key) && k == fk)
-            || k.ends_with(&suffix);
+        let matched =
+            k == fk || k == rel_low || (k.starts_with(repo_key) && k == fk) || k.ends_with(&suffix);
         if matched {
             for (line, cnt) in map {
                 *merged.entry(line.clone()).or_insert(0) += *cnt;
@@ -732,7 +738,10 @@ pub(crate) fn file_evidence_truncated(
         .any(|k| k == fk || k == rel_low || k.ends_with(&suffix))
 }
 
-pub(crate) fn extract_agent_lines_for_session(con: &Connection, session_id: &str) -> SessionLineEvidence {
+pub(crate) fn extract_agent_lines_for_session(
+    con: &Connection,
+    session_id: &str,
+) -> SessionLineEvidence {
     let mut ev = SessionLineEvidence::default();
 
     let mut call_files: HashMap<String, Vec<String>> = HashMap::new();
@@ -760,11 +769,18 @@ pub(crate) fn extract_agent_lines_for_session(con: &Connection, session_id: &str
             if let (Ok(cid), Ok(arg)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
                 let mut targets = call_files.get(&cid).cloned().unwrap_or_default();
                 let arg_trimmed = arg.trim();
-                let looks_truncated =
-                    arg_trimmed.len() >= 1_990 && serde_json::from_str::<Value>(arg_trimmed).is_err();
+                let looks_truncated = arg_trimmed.len() >= 1_990
+                    && serde_json::from_str::<Value>(arg_trimmed).is_err();
 
                 if let Ok(val) = serde_json::from_str::<Value>(&arg) {
-                    for pkey in ["file_path", "path", "target_file", "TargetFile", "AbsolutePath", "file"] {
+                    for pkey in [
+                        "file_path",
+                        "path",
+                        "target_file",
+                        "TargetFile",
+                        "AbsolutePath",
+                        "file",
+                    ] {
                         if let Some(p) = val.get(pkey).and_then(Value::as_str) {
                             let np = norm_file_hint(p);
                             if !np.is_empty() && !targets.contains(&np) {
@@ -807,7 +823,12 @@ pub(crate) fn extract_agent_lines_for_session(con: &Connection, session_id: &str
                     for (k, v, field_trunc) in &fields {
                         if matches!(
                             k.as_str(),
-                            "file_path" | "path" | "target_file" | "TargetFile" | "AbsolutePath" | "file"
+                            "file_path"
+                                | "path"
+                                | "target_file"
+                                | "TargetFile"
+                                | "AbsolutePath"
+                                | "file"
                         ) {
                             let np = norm_file_hint(v);
                             if !np.is_empty() && !targets.contains(&np) {
@@ -836,7 +857,12 @@ pub(crate) fn extract_agent_lines_for_session(con: &Connection, session_id: &str
                     for (k, v, _) in &fields {
                         if matches!(
                             k.as_str(),
-                            "new_string" | "content" | "file_text" | "replacement" | "Replacement" | "code"
+                            "new_string"
+                                | "content"
+                                | "file_text"
+                                | "replacement"
+                                | "Replacement"
+                                | "code"
                         ) {
                             saw_code_field = true;
                             for t in &targets {
@@ -885,7 +911,10 @@ fn inspect_file_diff_and_attribution(
     rel_path: &str,
     agent_lines_pool: &mut HashMap<String, usize>,
 ) -> (i64, i64, Option<String>) {
-    let Ok(Some(raw_diff)) = run_git(repo, &["show", "--unified=0", "--format=", sha, "--", rel_path]) else {
+    let Ok(Some(raw_diff)) = run_git(
+        repo,
+        &["show", "--unified=0", "--format=", sha, "--", rel_path],
+    ) else {
         return (0, 0, None);
     };
     let mut agent_matched = 0_i64;
@@ -969,7 +998,10 @@ fn write_union_git_note(repo: &Path, link: &CommitLinkRow) -> anyhow::Result<boo
     let mut existing_ranges: Vec<AttributedLineRange> = Vec::new();
     let mut existing_rewrites: Vec<String> = Vec::new();
     let mut existing_schema = "agent-graph.commit-link.v1".to_string();
-    if let Some(existing_raw) = run_git(repo, &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha])? {
+    if let Some(existing_raw) = run_git(
+        repo,
+        &["notes", "--ref", GIT_NOTES_REF, "show", &link.commit_sha],
+    )? {
         let Ok(parsed) = serde_json::from_str::<GitNotePayload>(&existing_raw) else {
             // Preserve unparseable/newer note formats rather than overwriting them.
             return Ok(false);
@@ -1015,7 +1047,16 @@ fn write_union_git_note(repo: &Path, link: &CommitLinkRow) -> anyhow::Result<boo
     let note_arg = tmp.path().display().to_string();
     let ok = run_git(
         repo,
-        &["notes", "--ref", GIT_NOTES_REF, "add", "-f", "-F", &note_arg, &link.commit_sha],
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-F",
+            &note_arg,
+            &link.commit_sha,
+        ],
     )?
     .is_some();
     Ok(ok)
@@ -1070,9 +1111,13 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
             .iter()
             .filter(|s| {
                 s.project_key == repo_key
-                    || (!s.project_key.is_empty() && s.project_key.starts_with(&format!("{repo_key}/")))
-                    || (!s.project_key.is_empty() && s.project_key.ends_with(&format!("/{repo_tail}")))
-                    || s.modified_keys.iter().any(|mk| mk.starts_with(&format!("{repo_key}/")))
+                    || (!s.project_key.is_empty()
+                        && s.project_key.starts_with(&format!("{repo_key}/")))
+                    || (!s.project_key.is_empty()
+                        && s.project_key.ends_with(&format!("/{repo_tail}")))
+                    || s.modified_keys
+                        .iter()
+                        .any(|mk| mk.starts_with(&format!("{repo_key}/")))
             })
             .collect();
 
@@ -1145,15 +1190,13 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                     .max(1) as f64;
                 let jaccard = matched_files.len() as f64 / union_denom;
                 let secs_after = (commit.ts_utc - sess.ended_at).num_seconds().abs();
-                let time_score = if secs_after <= 300 {
-                    0.35
-                } else {
-                    0.15
-                };
+                let time_score = if secs_after <= 300 { 0.35 } else { 0.15 };
                 let branch_bonus = if sess.git_branch.is_some() { 0.1 } else { 0.0 };
-                let confidence = (0.35 + 0.45 * jaccard + time_score + branch_bonus).clamp(0.1, 1.0);
+                let confidence =
+                    (0.35 + 0.45 * jaccard + time_score + branch_bonus).clamp(0.1, 1.0);
 
-                let link_id = sha256_short(&format!("{repo_key}|{}|{}", commit.sha, sess.session_id));
+                let link_id =
+                    sha256_short(&format!("{repo_key}|{}|{}", commit.sha, sess.session_id));
                 let evidence = session_line_pools
                     .entry(sess.session_id.clone())
                     .or_insert_with(|| extract_agent_lines_for_session(&con, &sess.session_id));
@@ -1164,7 +1207,8 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
 
                 for (fk, cf) in &matched_files {
                     let rel_low = cf.rel_path.to_ascii_lowercase();
-                    let mut file_pool = collect_file_pool(&evidence.by_file, &repo_key, fk, &rel_low);
+                    let mut file_pool =
+                        collect_file_pool(&evidence.by_file, &repo_key, fk, &rel_low);
                     let truncated = file_evidence_truncated(evidence, fk, &rel_low);
                     let (a_lines, mut h_lines, diff_preview) = inspect_file_diff_and_attribution(
                         &top_root,
@@ -1241,7 +1285,8 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
         con.execute_batch("BEGIN TRANSACTION")?;
         if !all_links.is_empty() {
             {
-                let link_ids: BTreeSet<String> = all_links.iter().map(|l| l.link_id.clone()).collect();
+                let link_ids: BTreeSet<String> =
+                    all_links.iter().map(|l| l.link_id.clone()).collect();
                 let mut del_f = con.prepare("DELETE FROM commit_file_links WHERE link_id = ?")?;
                 let mut del_l = con.prepare("DELETE FROM commit_links WHERE link_id = ?")?;
                 for lid in &link_ids {
@@ -1252,16 +1297,15 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
             {
                 let mut app = con.appender("commit_links")?;
                 for l in &all_links {
-                    let ts_val = l
-                        .commit_ts
-                        .as_deref()
-                        .and_then(parse_naive_ts_str)
-                        .map_or(duckdb::types::Value::Null, |dt| {
+                    let ts_val = l.commit_ts.as_deref().and_then(parse_naive_ts_str).map_or(
+                        duckdb::types::Value::Null,
+                        |dt| {
                             duckdb::types::Value::Timestamp(
                                 duckdb::types::TimeUnit::Microsecond,
                                 dt.and_utc().timestamp_micros(),
                             )
-                        });
+                        },
+                    );
                     let ratio_val = match l.attribution_ratio {
                         Some(v) => duckdb::types::Value::Double(v),
                         None => duckdb::types::Value::Null,
@@ -1333,8 +1377,11 @@ pub fn anchor_repo_commits(db_path: &Path, cfg: &AnchorConfig) -> anyhow::Result
                 }
             }
             if !targets.is_empty() {
-                let mut upd_l = con.prepare("UPDATE commit_links SET status = 'reverted' WHERE link_id = ?")?;
-                let mut upd_f = con.prepare("UPDATE commit_file_links SET status = 'reverted' WHERE link_id = ?")?;
+                let mut upd_l =
+                    con.prepare("UPDATE commit_links SET status = 'reverted' WHERE link_id = ?")?;
+                let mut upd_f = con.prepare(
+                    "UPDATE commit_file_links SET status = 'reverted' WHERE link_id = ?",
+                )?;
                 for (lid, sha) in targets {
                     upd_l.execute([lid.as_str()])?;
                     upd_f.execute([lid.as_str()])?;
@@ -1365,7 +1412,9 @@ pub fn query_session_commit_badges(
     }
     let Ok(con) = Connection::open_with_flags(
         db_path,
-        Config::default().access_mode(AccessMode::ReadOnly).expect("ro"),
+        Config::default()
+            .access_mode(AccessMode::ReadOnly)
+            .expect("ro"),
     ) else {
         return out;
     };
@@ -1422,7 +1471,9 @@ pub fn query_file_touch_commit_badges(
     }
     let Ok(con) = Connection::open_with_flags(
         db_path,
-        Config::default().access_mode(AccessMode::ReadOnly).expect("ro"),
+        Config::default()
+            .access_mode(AccessMode::ReadOnly)
+            .expect("ro"),
     ) else {
         return out;
     };
@@ -1487,10 +1538,22 @@ pub fn query_commits_view(
     let lim = if q.limit == 0 { 50 } else { q.limit };
 
     let mut params = vec![
-        q.session_id.as_deref().map_or(duckdb::types::Value::Null, |s| duckdb::types::Value::Text(s.to_string())),
-        q.session_id.as_deref().map_or(duckdb::types::Value::Null, |s| duckdb::types::Value::Text(s.to_string())),
-        repo_key.as_deref().map_or(duckdb::types::Value::Null, |s| duckdb::types::Value::Text(s.to_string())),
-        repo_key.as_deref().map_or(duckdb::types::Value::Null, |s| duckdb::types::Value::Text(s.to_string())),
+        q.session_id
+            .as_deref()
+            .map_or(duckdb::types::Value::Null, |s| {
+                duckdb::types::Value::Text(s.to_string())
+            }),
+        q.session_id
+            .as_deref()
+            .map_or(duckdb::types::Value::Null, |s| {
+                duckdb::types::Value::Text(s.to_string())
+            }),
+        repo_key.as_deref().map_or(duckdb::types::Value::Null, |s| {
+            duckdb::types::Value::Text(s.to_string())
+        }),
+        repo_key.as_deref().map_or(duckdb::types::Value::Null, |s| {
+            duckdb::types::Value::Text(s.to_string())
+        }),
     ];
     let _ = &mut params;
 
@@ -1525,7 +1588,11 @@ pub fn query_commits_view(
         });
     }
 
-    let diff_col = if q.include_diffs { "diff_preview" } else { "NULL::VARCHAR" };
+    let diff_col = if q.include_diffs {
+        "diff_preview"
+    } else {
+        "NULL::VARCHAR"
+    };
     let file_sql = format!(
         "SELECT link_id, session_id, commit_sha, path, path_key, status, \
                 added_lines, deleted_lines, agent_lines, human_lines, {diff_col} \
@@ -1553,7 +1620,9 @@ pub fn query_commits_view(
             files.push(f);
         }
         if let Some(ref fk) = file_key_filter
-            && !files.iter().any(|f| f.path_key == *fk || f.path_key.ends_with(&format!("/{fk}")))
+            && !files
+                .iter()
+                .any(|f| f.path_key == *fk || f.path_key.ends_with(&format!("/{fk}")))
         {
             continue;
         }
@@ -1577,7 +1646,9 @@ pub fn discover_repos_from_db(db_path: &Path) -> Vec<PathBuf> {
     }
     let Ok(con) = Connection::open_with_flags(
         db_path,
-        Config::default().access_mode(AccessMode::ReadOnly).expect("ro"),
+        Config::default()
+            .access_mode(AccessMode::ReadOnly)
+            .expect("ro"),
     ) else {
         return Vec::new();
     };

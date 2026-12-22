@@ -134,10 +134,7 @@ fn parse_chatgpt_conv(
             .unwrap_or("event")
             .to_string();
         if model.is_none() {
-            model = value_to_opt_str(
-                msg.get("metadata")
-                    .and_then(|m| m.get("model_slug")),
-            );
+            model = value_to_opt_str(msg.get("metadata").and_then(|m| m.get("model_slug")));
         }
         let body = msg
             .get("content")

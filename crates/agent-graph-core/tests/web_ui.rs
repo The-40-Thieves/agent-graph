@@ -122,7 +122,13 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "feat: add widget renderer", "--date", "2026-12-08T10:02:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "feat: add widget renderer",
+            "--date",
+            "2026-12-08T10:02:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-08T10:02:00Z")
         .status()
         .unwrap();
@@ -301,8 +307,16 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
 
     let (st_idx, hdr_idx, body_idx) = http_get(addr, "/").await;
     assert!(st_idx.contains("200 OK"), "{st_idx}");
-    assert!(hdr_idx.to_ascii_lowercase().contains("content-security-policy:"));
-    assert!(hdr_idx.to_ascii_lowercase().contains("x-frame-options: deny"));
+    assert!(
+        hdr_idx
+            .to_ascii_lowercase()
+            .contains("content-security-policy:")
+    );
+    assert!(
+        hdr_idx
+            .to_ascii_lowercase()
+            .contains("x-frame-options: deny")
+    );
     assert!(body_idx.contains("File-History Provenance Graph"));
 
     let (st_ov, _, body_ov) = http_get(addr, "/api/overview").await;
@@ -331,12 +345,8 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     )
     .await;
     assert!(st_bad_origin.contains("403 Forbidden"), "{st_bad_origin}");
-    let (st_cross_site, _, _) = http_get_headers(
-        addr,
-        "/api/overview",
-        &[("Sec-Fetch-Site", "cross-site")],
-    )
-    .await;
+    let (st_cross_site, _, _) =
+        http_get_headers(addr, "/api/overview", &[("Sec-Fetch-Site", "cross-site")]).await;
     assert!(st_cross_site.contains("403 Forbidden"), "{st_cross_site}");
     let (st_localhost, _, _) =
         http_get_headers(addr, "/api/overview", &[("Host", "localhost:8787")]).await;
@@ -368,7 +378,10 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     // Read-only enforcement: POST must fail cleanly with 405 Method Not Allowed
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
-        .write_all(format!("POST /api/overview HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("POST /api/overview HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     let mut post_buf = Vec::new();
@@ -399,8 +412,12 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
     assert!(st_noauth.contains("401 Unauthorized"), "{st_noauth}");
     let (st_static, _, _) = http_get(tail_addr, "/").await;
     assert!(st_static.contains("200 OK"), "{st_static}");
-    let (st_xtok, _, _) =
-        http_get_headers(tail_addr, "/api/overview", &[("X-Agent-Graph-Token", &auto_tok)]).await;
+    let (st_xtok, _, _) = http_get_headers(
+        tail_addr,
+        "/api/overview",
+        &[("X-Agent-Graph-Token", &auto_tok)],
+    )
+    .await;
     assert!(st_xtok.contains("200 OK"), "{st_xtok}");
     tail_handle.abort();
 
@@ -463,7 +480,13 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "feat: commit only a/mod.rs", "--date", "2026-12-08T10:02:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "feat: commit only a/mod.rs",
+            "--date",
+            "2026-12-08T10:02:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-08T10:02:00Z")
         .status()
         .unwrap();
@@ -642,11 +665,19 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
     assert_eq!(touches.len(), 2, "expected both mod.rs touches: {fg_val}");
     let touch_a = touches
         .iter()
-        .find(|t| t["path"].as_str().is_some_and(|p| p.ends_with("/src/a/mod.rs")))
+        .find(|t| {
+            t["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/src/a/mod.rs"))
+        })
         .expect("touch for src/a/mod.rs");
     let touch_b = touches
         .iter()
-        .find(|t| t["path"].as_str().is_some_and(|p| p.ends_with("/src/b/mod.rs")))
+        .find(|t| {
+            t["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/src/b/mod.rs"))
+        })
         .expect("touch for src/b/mod.rs");
     assert!(
         touch_a["commit_sha"].as_str().is_some(),
@@ -665,7 +696,10 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
     ] {
         let (st, _, body) = http_get(addr, path).await;
         assert!(st.contains("200 OK"), "{path}: {st}");
-        assert!(!body.contains(&tag_secret), "raw secret leaked in {path}: {body}");
+        assert!(
+            !body.contains(&tag_secret),
+            "raw secret leaked in {path}: {body}"
+        );
         assert!(
             body.contains("[REDACTED:bearer]"),
             "expected [REDACTED:bearer] in {path}: {body}"
@@ -819,8 +853,12 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     let u_handle = tokio::spawn(async move {
         let _ = axum::serve(u_listener, u_app).await;
     });
-    let (st_csrf, _, _) =
-        http_get_headers(u_addr, "/api/live?once=true", &[("Origin", "https://evil.example")]).await;
+    let (st_csrf, _, _) = http_get_headers(
+        u_addr,
+        "/api/live?once=true",
+        &[("Origin", "https://evil.example")],
+    )
+    .await;
     assert!(st_csrf.contains("403 Forbidden"), "{st_csrf}");
     u_handle.abort();
 
@@ -883,7 +921,10 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         "expected SSE content-type, got: {head_live}"
     );
     assert!(body_live.contains("event: snapshot"), "{body_live}");
-    assert!(!body_live.contains(&secret), "secret leaked in SSE: {body_live}");
+    assert!(
+        !body_live.contains(&secret),
+        "secret leaked in SSE: {body_live}"
+    );
     let data_line = body_live
         .lines()
         .find_map(|l| l.strip_prefix("data:").map(str::trim))
@@ -966,9 +1007,11 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     let mut tmp_chunk = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(std::time::Duration::from_millis(250), sse_stream.read(&mut tmp_chunk))
-                .await
+        if let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            sse_stream.read(&mut tmp_chunk),
+        )
+        .await
         {
             if n == 0 {
                 break;
@@ -1081,9 +1124,11 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     sse_buf.clear();
     let step_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     while tokio::time::Instant::now() < step_deadline {
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(std::time::Duration::from_millis(250), sse_stream.read(&mut tmp_chunk))
-                .await
+        if let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            sse_stream.read(&mut tmp_chunk),
+        )
+        .await
         {
             if n == 0 {
                 break;
@@ -1095,14 +1140,21 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         }
     }
     let delta_text = String::from_utf8_lossy(&sse_buf).into_owned();
-    assert!(delta_text.contains("event: steps"), "expected delta event: {delta_text}");
+    assert!(
+        delta_text.contains("event: steps"),
+        "expected delta event: {delta_text}"
+    );
     let delta_line = delta_text
         .lines()
         .find_map(|l| l.strip_prefix("data:").map(str::trim))
         .unwrap();
     let delta_v: serde_json::Value = serde_json::from_str(delta_line).unwrap();
     let delta_items = delta_v["items"].as_array().unwrap();
-    assert_eq!(delta_items.len(), 1, "must not replay reinserted steps: {delta_items:?}");
+    assert_eq!(
+        delta_items.len(),
+        1,
+        "must not replay reinserted steps: {delta_items:?}"
+    );
     assert_eq!(delta_items[0]["step_id"].as_str(), Some("st-dl-13"));
     assert_eq!(delta_items[0]["seq"].as_i64(), Some(13));
     drop(sse_stream);
@@ -1233,7 +1285,13 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     let _ = Command::new("git")
         .arg("-C")
         .arg(&repo_dir)
-        .args(["commit", "-m", "feat: add signed widget", "--date", "2026-12-08T10:02:00Z"])
+        .args([
+            "commit",
+            "-m",
+            "feat: add signed widget",
+            "--date",
+            "2026-12-08T10:02:00Z",
+        ])
         .env("GIT_COMMITTER_DATE", "2026-12-08T10:02:00Z")
         .status()
         .unwrap();
@@ -1254,7 +1312,8 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     let file_norm = normalize_path(Some(&target.display().to_string())).unwrap();
 
     let st1_text = "cargo build failed cleanly check".to_string();
-    let st2_text = "Fixed by invoking /missing-test-skill and adding signed widget cleanly.".to_string();
+    let st2_text =
+        "Fixed by invoking /missing-test-skill and adding signed widget cleanly.".to_string();
     let emit = Emit {
         sessions: vec![SessionRow {
             session_id: "ui-views-sess".to_string(),
@@ -1458,7 +1517,11 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     // 1. HTML includes new view tabs & CSP header
     let (st_idx, hdr_idx, body_idx) = http_get(addr, "/").await;
     assert!(st_idx.contains("200 OK"), "{st_idx}");
-    assert!(hdr_idx.to_ascii_lowercase().contains("content-security-policy:"));
+    assert!(
+        hdr_idx
+            .to_ascii_lowercase()
+            .contains("content-security-policy:")
+    );
     assert!(body_idx.contains("Git Blame"));
     assert!(body_idx.contains("Lessons"));
     assert!(body_idx.contains("Skills"));
@@ -1467,12 +1530,19 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     let (st_det_untr, _, body_det_untr) = http_get(addr, "/api/sessions/ui-views-sess").await;
     assert!(st_det_untr.contains("200 OK"), "{st_det_untr}");
     let det_untr_json: serde_json::Value = serde_json::from_str(&body_det_untr).unwrap();
-    assert_eq!(det_untr_json["commits"][0]["signature_status"], "untrusted_key");
+    assert_eq!(
+        det_untr_json["commits"][0]["signature_status"],
+        "untrusted_key"
+    );
 
-    let (st_fh_untr, _, body_fh_untr) = http_get(addr, "/api/file-history?path=src/widget.rs").await;
+    let (st_fh_untr, _, body_fh_untr) =
+        http_get(addr, "/api/file-history?path=src/widget.rs").await;
     assert!(st_fh_untr.contains("200 OK"), "{st_fh_untr}");
     let fh_untr_json: serde_json::Value = serde_json::from_str(&body_fh_untr).unwrap();
-    assert_eq!(fh_untr_json["touches"][0]["commit_signature_status"], "untrusted_key");
+    assert_eq!(
+        fh_untr_json["touches"][0]["commit_signature_status"],
+        "untrusted_key"
+    );
 
     let (st_blm_nokey, _, body_blm_nokey) = http_get(addr, "/api/blame?path=src/widget.rs").await;
     assert!(st_blm_nokey.contains("200 OK"), "{st_blm_nokey}");
@@ -1512,14 +1582,20 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     // 3. GET /api/lessons + invalid state + read-only POST rejection
     let (st_lsn, _, body_lsn) = http_get(addr, "/api/lessons?state=verified").await;
     assert!(st_lsn.contains("200 OK"), "{st_lsn}: {body_lsn}");
-    assert!(!body_lsn.contains(&secret), "secret leaked in lessons: {body_lsn}");
+    assert!(
+        !body_lsn.contains(&secret),
+        "secret leaked in lessons: {body_lsn}"
+    );
     assert!(body_lsn.contains("lesson-ui-verified-1"));
     let (st_lsn_bad, _, _) = http_get(addr, "/api/lessons?state=bogus").await;
     assert!(st_lsn_bad.contains("400 Bad Request"), "{st_lsn_bad}");
 
     let mut post_stream = TcpStream::connect(addr).await.unwrap();
     post_stream
-        .write_all(format!("POST /api/lessons HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("POST /api/lessons HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     let mut post_buf = Vec::new();
@@ -1537,7 +1613,9 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     std::fs::create_dir_all(skills_root.join("pin-skill")).unwrap();
     std::fs::write(
         skills_root.join("pin-skill/SKILL.md"),
-        format!("---\nname: pin-skill\ndescription: Pin check {secret}\nmodel: claude-opus-4-5\n---\n"),
+        format!(
+            "---\nname: pin-skill\ndescription: Pin check {secret}\nmodel: claude-opus-4-5\n---\n"
+        ),
     )
     .unwrap();
     let custom_ui = UiState {
@@ -1562,7 +1640,10 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     .unwrap();
     assert_eq!(custom_sk.installed_skills.len(), 1);
     assert_eq!(custom_sk.model_pinned_skills.len(), 1);
-    assert_eq!(custom_sk.installed_skills[0].pinned_model.as_deref(), Some("claude-opus-4-5"));
+    assert_eq!(
+        custom_sk.installed_skills[0].pinned_model.as_deref(),
+        Some("claude-opus-4-5")
+    );
     assert!(
         !custom_sk.installed_skills[0]
             .description
@@ -1574,22 +1655,25 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     // 5. GET /api/blame with trusted pubkey vs wrong pubkey, secret redaction, and security guards
     let (st_blm, _, body_blm) = http_get(
         addr,
-        &format!("/api/blame?path=src/widget.rs&pubkey={}", pct_encode(&pubkey)),
+        &format!(
+            "/api/blame?path=src/widget.rs&pubkey={}",
+            pct_encode(&pubkey)
+        ),
     )
     .await;
     assert!(st_blm.contains("200 OK"), "{st_blm}: {body_blm}");
-    assert!(!body_blm.contains(&secret), "secret leaked in blame: {body_blm}");
+    assert!(
+        !body_blm.contains(&secret),
+        "secret leaked in blame: {body_blm}"
+    );
     let blm_json: serde_json::Value = serde_json::from_str(&body_blm).unwrap();
     assert_eq!(blm_json["agent_lines"], 1);
     assert_eq!(blm_json["human_lines"], 1);
     assert_eq!(blm_json["verified_lines"], 1);
     assert_eq!(blm_json["lines"][1]["session_id"], "ui-views-sess");
 
-    let (st_blm_untr, _, body_blm_untr) = http_get(
-        addr,
-        "/api/blame?path=src/widget.rs&pubkey=wrongkeybase64",
-    )
-    .await;
+    let (st_blm_untr, _, body_blm_untr) =
+        http_get(addr, "/api/blame?path=src/widget.rs&pubkey=wrongkeybase64").await;
     assert!(st_blm_untr.contains("200 OK"), "{st_blm_untr}");
     let untr_json: serde_json::Value = serde_json::from_str(&body_blm_untr).unwrap();
     assert_eq!(untr_json["untrusted_lines"], 1);
@@ -1599,8 +1683,11 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     let outside_abs = pct_encode(&outside_dir.join("secret.txt").display().to_string());
     let (st_out, _, _) = http_get(addr, &format!("/api/blame?path={outside_abs}")).await;
     assert!(st_out.contains("403 Forbidden"), "{st_out}");
-    let (st_range, _, _) =
-        http_get(addr, "/api/blame?path=src/widget.rs&start_line=5&end_line=2").await;
+    let (st_range, _, _) = http_get(
+        addr,
+        "/api/blame?path=src/widget.rs&start_line=5&end_line=2",
+    )
+    .await;
     assert!(st_range.contains("400 Bad Request"), "{st_range}");
 
     // 6. Multiline PEM redaction across partial line slices + end_line/start_line normalization + All projects git lessons
@@ -1628,8 +1715,14 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     )
     .await;
     assert!(st_pem.contains("200 OK"), "{st_pem}: {body_pem}");
-    assert!(!body_pem.contains("MIIEFAKEKEYLINE2SECRETVALUE"), "PEM line 2 leaked");
-    assert!(!body_pem.contains("MIIEFAKEKEYLINE3SECRETVALUE"), "PEM line 3 leaked");
+    assert!(
+        !body_pem.contains("MIIEFAKEKEYLINE2SECRETVALUE"),
+        "PEM line 2 leaked"
+    );
+    assert!(
+        !body_pem.contains("MIIEFAKEKEYLINE3SECRETVALUE"),
+        "PEM line 3 leaked"
+    );
     assert!(body_pem.contains("[REDACTED:private_key]"));
     let pem_json: serde_json::Value = serde_json::from_str(&body_pem).unwrap();
     assert_eq!(pem_json["lines"].as_array().unwrap().len(), 3);
@@ -1652,7 +1745,10 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     assert!(body_start_only.contains("safe_after_key"));
 
     let (st_all_lsn, _, body_all_lsn) = http_get(addr, "/api/lessons").await;
-    assert!(st_all_lsn.contains("200 OK"), "{st_all_lsn}: {body_all_lsn}");
+    assert!(
+        st_all_lsn.contains("200 OK"),
+        "{st_all_lsn}: {body_all_lsn}"
+    );
     assert!(
         body_all_lsn.contains("fix: redact multiline private key in blame"),
         "expected git commit lesson in All projects lessons: {body_all_lsn}"
@@ -1665,7 +1761,11 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     git(&subpkg, &["config", "user.email", "dev@example.com"]);
     git(&subpkg, &["config", "user.name", "Dev"]);
     git(&subpkg, &["config", "commit.gpgsign", "false"]);
-    std::fs::write(subpkg.join("src/nested.rs"), "pub fn nested() -> u8 { 1 }\n").unwrap();
+    std::fs::write(
+        subpkg.join("src/nested.rs"),
+        "pub fn nested() -> u8 { 1 }\n",
+    )
+    .unwrap();
     git(&subpkg, &["add", "src/nested.rs"]);
     git(&subpkg, &["commit", "-m", "init subpkg"]);
     let subpkg_enc = pct_encode(&subpkg.display().to_string());
@@ -1682,7 +1782,16 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
     // 8. Corrupt git notes report InvalidSignature instead of Unsigned
     git(
         &repo_dir,
-        &["notes", "--ref", GIT_NOTES_REF, "add", "-f", "-m", "{not-valid-json", &base_sha],
+        &[
+            "notes",
+            "--ref",
+            GIT_NOTES_REF,
+            "add",
+            "-f",
+            "-m",
+            "{not-valid-json",
+            &base_sha,
+        ],
     );
     assert_eq!(
         inspect_commit_note_signature(&repo_dir, &base_sha, &[]),

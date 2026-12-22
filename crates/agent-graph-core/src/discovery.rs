@@ -177,7 +177,10 @@ impl HostEnv {
         if trimmed == "~" {
             return self.home.clone();
         }
-        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
             return self.home.join(rest);
         }
         PathBuf::from(trimmed)
@@ -469,12 +472,10 @@ fn windows_msix_claude_roots(local_appdata: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    n.get(..7)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude_"))
-                })
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude_"))
+            })
         {
             found.push(p.join("LocalCache").join("Roaming").join("Claude"));
         }
@@ -494,9 +495,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
     match agent {
         AGENT_CLAUDE => {
             for path in env.env_paths("CLAUDE_CONFIG_DIR") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CLAUDE_CONFIG_DIR");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "CLAUDE_CONFIG_DIR",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".claude"), RootSource::HomeDotDir, "~/.claude");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".claude"),
+                RootSource::HomeDotDir,
+                "~/.claude",
+            );
             match p {
                 HostPlatform::Linux | HostPlatform::MacOs => {
                     push_unique(
@@ -522,9 +537,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_CODEX => {
             for path in env.env_paths("CODEX_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CODEX_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "CODEX_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".codex"), RootSource::HomeDotDir, "~/.codex");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".codex"),
+                RootSource::HomeDotDir,
+                "~/.codex",
+            );
             match p {
                 HostPlatform::Linux | HostPlatform::MacOs => {
                     push_unique(
@@ -566,12 +595,33 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_ANTIGRAVITY => {
             for path in env.env_paths("ANTIGRAVITY_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ANTIGRAVITY_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "ANTIGRAVITY_HOME",
+                );
             }
             for path in env.env_paths("GEMINI_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "GEMINI_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "GEMINI_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".gemini"), RootSource::HomeDotDir, "~/.gemini");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".gemini"),
+                RootSource::HomeDotDir,
+                "~/.gemini",
+            );
             match p {
                 HostPlatform::MacOs => {
                     let app_sup = env.macos_app_support();
@@ -632,11 +682,32 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_GEMINI_CLI => {
             for path in env.env_paths("GEMINI_CLI_HOME") {
-                push_unique(&mut out, &mut seen, p, path.join("tmp"), RootSource::EnvVar, "GEMINI_CLI_HOME/tmp");
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "GEMINI_CLI_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path.join("tmp"),
+                    RootSource::EnvVar,
+                    "GEMINI_CLI_HOME/tmp",
+                );
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "GEMINI_CLI_HOME",
+                );
             }
             for path in env.env_paths("GEMINI_HOME") {
-                push_unique(&mut out, &mut seen, p, path.join("tmp"), RootSource::EnvVar, "GEMINI_HOME/tmp");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path.join("tmp"),
+                    RootSource::EnvVar,
+                    "GEMINI_HOME/tmp",
+                );
             }
             push_unique(
                 &mut out,
@@ -697,7 +768,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_CLAUDE_DESKTOP => {
             for path in env.env_paths("CLAUDE_DESKTOP_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CLAUDE_DESKTOP_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "CLAUDE_DESKTOP_HOME",
+                );
             }
             match p {
                 HostPlatform::Windows => {
@@ -766,9 +844,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_CURSOR => {
             for path in env.env_paths("CURSOR_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CURSOR_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "CURSOR_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".cursor"), RootSource::HomeDotDir, "~/.cursor");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".cursor"),
+                RootSource::HomeDotDir,
+                "~/.cursor",
+            );
             match p {
                 HostPlatform::Windows => {
                     push_unique(
@@ -832,9 +924,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_COPILOT => {
             for path in env.env_paths("COPILOT_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "COPILOT_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "COPILOT_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".copilot"), RootSource::HomeDotDir, "~/.copilot");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".copilot"),
+                RootSource::HomeDotDir,
+                "~/.copilot",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -902,10 +1008,24 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_OPENCODE => {
             for path in env.env_paths("OPENCODE_DATA_DIR") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "OPENCODE_DATA_DIR");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "OPENCODE_DATA_DIR",
+                );
             }
             for path in env.env_paths("OPENCODE_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "OPENCODE_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "OPENCODE_HOME",
+                );
             }
             match p {
                 HostPlatform::Windows => {
@@ -990,9 +1110,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_HERMES => {
             for path in env.env_paths("HERMES_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "HERMES_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "HERMES_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".hermes"), RootSource::HomeDotDir, "~/.hermes");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".hermes"),
+                RootSource::HomeDotDir,
+                "~/.hermes",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -1044,9 +1178,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_GROK => {
             for path in env.env_paths("GROK_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "GROK_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "GROK_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".grok"), RootSource::HomeDotDir, "~/.grok");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".grok"),
+                RootSource::HomeDotDir,
+                "~/.grok",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -1098,7 +1246,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_MUSE => {
             for path in env.env_paths("MUSE_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "MUSE_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "MUSE_HOME",
+                );
             }
             match p {
                 HostPlatform::Windows => {
@@ -1126,7 +1281,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                         RootSource::XdgData,
                         "~/.local/share/muse",
                     );
-                    push_unique(&mut out, &mut seen, p, home.join(".muse"), RootSource::HomeDotDir, "~/.muse");
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        home.join(".muse"),
+                        RootSource::HomeDotDir,
+                        "~/.muse",
+                    );
                 }
                 HostPlatform::MacOs => {
                     push_unique(
@@ -1145,7 +1307,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                         RootSource::MacOsAppSupport,
                         "Library/Application Support/muse",
                     );
-                    push_unique(&mut out, &mut seen, p, home.join(".muse"), RootSource::HomeDotDir, "~/.muse");
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        home.join(".muse"),
+                        RootSource::HomeDotDir,
+                        "~/.muse",
+                    );
                 }
                 HostPlatform::Linux => {
                     push_unique(
@@ -1156,18 +1325,46 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                         RootSource::XdgData,
                         "XDG_DATA_HOME/muse",
                     );
-                    push_unique(&mut out, &mut seen, p, home.join(".muse"), RootSource::HomeDotDir, "~/.muse");
+                    push_unique(
+                        &mut out,
+                        &mut seen,
+                        p,
+                        home.join(".muse"),
+                        RootSource::HomeDotDir,
+                        "~/.muse",
+                    );
                 }
             }
         }
         AGENT_DROID => {
             for path in env.env_paths("FACTORY_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "FACTORY_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "FACTORY_HOME",
+                );
             }
             for path in env.env_paths("DROID_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "DROID_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "DROID_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".factory"), RootSource::HomeDotDir, "~/.factory");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".factory"),
+                RootSource::HomeDotDir,
+                "~/.factory",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -1219,9 +1416,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_QWEN => {
             for path in env.env_paths("QWEN_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "QWEN_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "QWEN_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".qwen"), RootSource::HomeDotDir, "~/.qwen");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".qwen"),
+                RootSource::HomeDotDir,
+                "~/.qwen",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -1273,9 +1484,23 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_JUNIE => {
             for path in env.env_paths("JUNIE_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "JUNIE_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "JUNIE_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".junie"), RootSource::HomeDotDir, "~/.junie");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".junie"),
+                RootSource::HomeDotDir,
+                "~/.junie",
+            );
             match p {
                 HostPlatform::Linux => {
                     push_unique(
@@ -1327,7 +1552,9 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                         &mut out,
                         &mut seen,
                         p,
-                        env.windows_roaming_appdata().join("JetBrains").join("Junie"),
+                        env.windows_roaming_appdata()
+                            .join("JetBrains")
+                            .join("Junie"),
                         RootSource::JetBrainsConfig,
                         "%APPDATA%/JetBrains/Junie",
                     );
@@ -1374,7 +1601,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_VSCODE_COPILOT => {
             for path in env.env_paths("VSCODE_COPILOT_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "VSCODE_COPILOT_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "VSCODE_COPILOT_HOME",
+                );
             }
             for path in env.env_paths("VSCODE_USER_DIR") {
                 push_unique(
@@ -1404,7 +1638,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                 HostPlatform::MacOs => RootSource::MacOsAppSupport,
                 HostPlatform::Windows => RootSource::WindowsRoamingAppData,
             };
-            push_unique(&mut out, &mut seen, p, base.join("workspaceStorage"), src, "Code/User/workspaceStorage");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                base.join("workspaceStorage"),
+                src,
+                "Code/User/workspaceStorage",
+            );
             push_unique(
                 &mut out,
                 &mut seen,
@@ -1424,23 +1665,60 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_CLINE => {
             for path in env.env_paths("CLINE_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "CLINE_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "CLINE_HOME",
+                );
             }
             for path in env.env_paths("ROO_CODE_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ROO_CODE_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "ROO_CODE_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".cline"), RootSource::HomeDotDir, "~/.cline");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".cline"),
+                RootSource::HomeDotDir,
+                "~/.cline",
+            );
             let gs_base = match p {
-                HostPlatform::Linux => env.xdg_config_home().join("Code").join("User").join("globalStorage"),
-                HostPlatform::MacOs => env.macos_app_support().join("Code").join("User").join("globalStorage"),
-                HostPlatform::Windows => env.windows_roaming_appdata().join("Code").join("User").join("globalStorage"),
+                HostPlatform::Linux => env
+                    .xdg_config_home()
+                    .join("Code")
+                    .join("User")
+                    .join("globalStorage"),
+                HostPlatform::MacOs => env
+                    .macos_app_support()
+                    .join("Code")
+                    .join("User")
+                    .join("globalStorage"),
+                HostPlatform::Windows => env
+                    .windows_roaming_appdata()
+                    .join("Code")
+                    .join("User")
+                    .join("globalStorage"),
             };
             let src = match p {
                 HostPlatform::Linux => RootSource::XdgConfig,
                 HostPlatform::MacOs => RootSource::MacOsAppSupport,
                 HostPlatform::Windows => RootSource::WindowsRoamingAppData,
             };
-            for ext in ["saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code"] {
+            for ext in [
+                "saoudrizwan.claude-dev",
+                "rooveterinaryinc.roo-cline",
+                "kilocode.kilo-code",
+            ] {
                 push_unique(
                     &mut out,
                     &mut seen,
@@ -1453,7 +1731,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_WINDSURF => {
             for path in env.env_paths("WINDSURF_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "WINDSURF_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "WINDSURF_HOME",
+                );
             }
             for path in env.env_paths("CODEIUM_HOME") {
                 push_unique(
@@ -1508,12 +1793,33 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_AIDER => {
             for path in env.env_paths("AIDER_CHAT_HISTORY_FILE") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "AIDER_CHAT_HISTORY_FILE");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "AIDER_CHAT_HISTORY_FILE",
+                );
             }
             for path in env.env_paths("AIDER_HOME") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "AIDER_HOME");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "AIDER_HOME",
+                );
             }
-            push_unique(&mut out, &mut seen, p, home.join(".aider"), RootSource::HomeDotDir, "~/.aider");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".aider"),
+                RootSource::HomeDotDir,
+                "~/.aider",
+            );
             push_unique(
                 &mut out,
                 &mut seen,
@@ -1525,7 +1831,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
         }
         AGENT_ZED => {
             for path in env.env_paths("ZED_DATA_DIR") {
-                push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ZED_DATA_DIR");
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    p,
+                    path,
+                    RootSource::EnvVar,
+                    "ZED_DATA_DIR",
+                );
             }
             for path in env.env_paths("ZED_HOME") {
                 push_unique(&mut out, &mut seen, p, path, RootSource::EnvVar, "ZED_HOME");
@@ -1562,7 +1875,14 @@ pub fn candidate_roots(agent: &str, env: &HostEnv) -> Vec<CandidateRoot> {
                     );
                 }
             }
-            push_unique(&mut out, &mut seen, p, home.join(".zed").join("threads"), RootSource::HomeDotDir, "~/.zed/threads");
+            push_unique(
+                &mut out,
+                &mut seen,
+                p,
+                home.join(".zed").join("threads"),
+                RootSource::HomeDotDir,
+                "~/.zed/threads",
+            );
         }
         other => {
             push_unique(
