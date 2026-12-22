@@ -6,7 +6,7 @@ description: "What each agent-graph exit status means, for scripts and scheduler
 | Code | Meaning |
 |---:|---|
 | `0` | The command succeeded. |
-| `1` | The command failed. The reason is on stderr as `error: ...`. This also covers a check that ran and failed: `doctor` with a failing check, `selftest` with a failing case, or `extract --report` with no database. |
+| `1` | The command failed, with the reason on stderr as `error: ...`. Or a check ran and failed: `doctor` with a failing check or `selftest` with a failing case, which print their results to stdout, or `extract --report` with no database. |
 | `2` | The command line was invalid (an unknown flag or a missing argument), or a check said no: `verify-pr` found a policy violation, or `resume` was given a session it can't resume. |
 | `3` | `extract` or `refresh` refused a full rebuild because it would erase sessions whose transcripts are no longer on disk. The database is untouched. |
 
@@ -26,4 +26,4 @@ A scheduler should treat 3 as "needs a person", not as a transient failure to re
 
 ## `resume`
 
-`agent-graph resume <session>` runs the agent's own resume command and exits with that command's status.
+`agent-graph resume --session-id <session>` runs the agent's own resume command and exits with that command's status.
