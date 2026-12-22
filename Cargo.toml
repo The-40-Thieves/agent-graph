@@ -39,5 +39,5 @@ tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net", "time"] }
-walkdir = "2"
+walkdir = "3"
 zstd = "0.14"
