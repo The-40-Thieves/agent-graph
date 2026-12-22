@@ -86,23 +86,22 @@ fn duckdb_incremental_and_full_swap_succeed_under_transient_readonly_contention(
 
     // Hold a ReadOnly handle briefly on a background thread while load_incremental runs.
     let db_for_reader = db_path.clone();
-    let reader_ready = Arc::new(AtomicBool::new(false));
-    let reader_ready_c = Arc::clone(&reader_ready);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let reader_handle = std::thread::spawn(move || {
         let cfg = Config::default().access_mode(AccessMode::ReadOnly).unwrap();
         let ro = Connection::open_with_flags(&db_for_reader, cfg).unwrap();
-        reader_ready_c.store(true, Ordering::Release);
+        ready_tx.send(()).unwrap();
         let cnt: i64 = ro
             .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 1);
+        // The contention under test: a reader that leaves on its own while the load retries.
+        // This hold is the scenario, not synchronization; the channel above orders the threads.
         std::thread::sleep(Duration::from_millis(180));
         drop(ro);
     });
 
-    while !reader_ready.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    ready_rx.recv().unwrap();
 
     let stale = BTreeSet::from(["sess-2".to_string()]);
     let inc_counts = load_incremental(
@@ -149,6 +148,35 @@ fn duckdb_incremental_and_full_swap_succeed_under_transient_readonly_contention(
     }
 }
 
+/// Read one HTTP request: headers, then as many body bytes as Content-Length says. Closing
+/// a socket with request bytes still unread makes Windows reset the connection.
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let len = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if data.len() >= end + 4 + len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 #[test]
 fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch() {
     let tmp = tempdir().unwrap();
@@ -176,15 +204,14 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
     let max_seen_batch_c = Arc::clone(&max_seen_batch);
     let stop_c = Arc::clone(&stop);
 
-    listener.set_nonblocking(true).unwrap();
     let server_thread = std::thread::spawn(move || {
-        while !stop_c.load(Ordering::Acquire) {
+        loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let raw = read_http_request(&mut stream);
                     let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
                     let req_json: serde_json::Value =
                         serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
@@ -219,9 +246,6 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
                         resp_body
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
@@ -274,6 +298,8 @@ fn local_http_embedder_batches_retries_503_sorts_indices_and_tracks_model_switch
     assert_eq!(stats3.embeddings_reused, 0);
 
     stop.store(true, Ordering::Release);
+    // Wake the blocking accept so the server sees the stop flag.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     server_thread.join().unwrap();
 }
 

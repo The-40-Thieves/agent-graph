@@ -80,8 +80,7 @@ fn prune_keeps_within_the_entry_cap_and_keeps_the_newest() {
                 .unwrap()
                 .id,
         );
-        // Stamps are second-resolution at worst; ids carry the order either way.
-        std::thread::sleep(Duration::from_millis(20));
+        // Stamps are second-resolution; within a second the id's sequence carries the order.
     }
     let removed = prune_quarantine(out.path(), 2, u64::MAX, LONG_AGO).unwrap();
     assert_eq!(removed, 3);
@@ -105,7 +104,6 @@ fn prune_respects_the_byte_cap_but_never_removes_the_last_entry() {
         let p = src_dir.path().join(format!("f{i}.jsonl"));
         fs::write(&p, vec![b'x' + i as u8; 1000]).unwrap();
         quarantine_file(out.path(), &p, "input", "malformed").unwrap();
-        std::thread::sleep(Duration::from_millis(20));
     }
     prune_quarantine(out.path(), usize::MAX, 1, LONG_AGO).unwrap();
     assert_eq!(list_quarantine(out.path()).unwrap().len(), 1);
