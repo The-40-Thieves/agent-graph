@@ -1,4 +1,9 @@
 //! Core transcript extraction, path provenance, manifest planning, and DuckDB storage.
+//!
+//! This crate is internal to agent-graph and has no stable API. It is not
+//! published, and any release may change or remove any item. Semantic versioning
+//! covers the `agent-graph` CLI, the `agent-graph-mcp` tools and the on-disk store,
+//! not this crate. Depend on the binaries, not on this library.
 
 pub mod adapters;
 pub mod analytics;

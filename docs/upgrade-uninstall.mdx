@@ -1,0 +1,62 @@
+---
+title: "Upgrade and uninstall"
+description: "Move to a new release safely, or remove agent-graph and its data."
+---
+
+## Upgrade
+
+Upgrade with the tool you installed with:
+
+```bash
+brew upgrade agent-graph                    # Homebrew
+scoop update agent-graph                    # Scoop
+cargo binstall --git https://github.com/The-40-Thieves/agent-graph agent-graph agent-graph-mcp
+```
+
+For a manual install, download the new archive from [GitHub Releases](https://github.com/The-40-Thieves/agent-graph/releases), check it against `SHA256SUMS.txt`, and replace both binaries.
+
+Then run one refresh:
+
+```bash
+agent-graph refresh
+```
+
+You don't need a migration step. A release that changes the schema, or what extraction derives from a transcript, makes the next extract a full rebuild, which says so in its first line. The rebuild reads transcripts missing on disk back from the mirror, so it keeps sessions whose files are gone. Before swapping in the new database, it keeps the old one next to it. If it can't keep every session, it stops with exit code 3 instead (see [exit codes](/exit-codes)).
+
+Check the [changelog](https://github.com/The-40-Thieves/agent-graph/blob/main/CHANGELOG.md) for anything that needs your attention.
+
+### `agent-graph migrate`
+
+`migrate` upgrades a schema v1 database in place to v2, keeping the rows of transcripts that are no longer on disk. It first copies the database (with its WAL) to `agentgraph.pre-v2-<time>.duckdb` and the manifest to `manifest.pre-v2-<time>.json`. You need it only for a database from before v2. A normal upgrade doesn't use it.
+
+## Uninstall
+
+1. Remove the hooks and the scheduled refresh. This touches only what agent-graph installed:
+
+   ```bash
+   agent-graph hooks uninstall
+   ```
+
+   If you registered the Windows task with `refresh.ps1`, also run `.\refresh.ps1 -Unregister`. Remove any git hooks with `agent-graph git-hooks uninstall --repo <path>` in each repository where you installed them.
+
+2. Remove `agent-graph-mcp` from your MCP clients' configuration.
+
+3. Remove the binaries: `brew uninstall agent-graph`, `scoop uninstall agent-graph`, `cargo uninstall agent-graph agent-graph-mcp`, or delete the files you copied.
+
+4. Delete the data. Everything agent-graph stored is in one directory: `~/.agent-graph`, or wherever `AGENT_GRAPH_OUT` and `--out` pointed. The directory holds:
+
+   - `agentgraph.duckdb`, the database;
+   - `mirror/`, raw copies of your transcripts, which can contain credentials;
+   - `indexes/`, for search;
+   - `quarantine/`;
+   - the manifest, annotations, settings and signing key.
+
+   Deleting it is permanent. Your agents' own transcripts are not touched.
+
+   ```bash
+   rm -rf ~/.agent-graph
+   ```
+
+   ```powershell
+   Remove-Item -Recurse -Force "$HOME\.agent-graph"
+   ```

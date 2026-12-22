@@ -26,7 +26,7 @@ Prebuilt release archives (`agent-graph` + `agent-graph-mcp`), checksums (`SHA25
 
 Cargo workspace with three crates:
 
-- `agent-graph-core` (`crates/agent-graph-core`): schema (`v1`/`v2`/`v3`), 20 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
+- `agent-graph-core` (`crates/agent-graph-core`, internal, with no stable API): schema (`v1`/`v2`/`v3`), 20 harness adapters, path/tool/provenance derivations, tiered redaction, DuckDB `2.0.1` (`bundled`) + SQLite (`rusqlite` bundled) storage readers, and incremental manifest planning
 - `agent-graph` (`crates/agent-graph`): CLI binary (`discover`, `extract`, `migrate`, `report`, `status`, `storage`, `forget`, `mirror`, `quarantine`, `stats`, `sync-pull`, `ducklake-sync`, `session-slice`)
 - `agent-graph-mcp` (`crates/agent-graph-mcp`): standalone `rmcp` stdio MCP server (`18` root-isolated tools with token budgets and trust tiers: `describe_surface`, `graph_status`, `list_projects`, `list_sessions`, `get_session`, `card_sessions`, `card_touches`, `file_history`, `pack`, `search`, `get_analytics`, `get_memory`, `brief`, `lessons`, `blame`, `verify_pr`, `handoff`, and `discover`)
 
@@ -66,9 +66,11 @@ Useful `extract` flags:
 --agents codex          # subset
 --limit 20              # first N files per agent, for a quick check
 --root codex=D:/codex   # override a store location
---quiet                 # skip the trailing stats report
+--quiet / -q            # errors only, and skip the trailing stats report (global; -v / -vv add detail)
 --report                # re-print stats from an existing database
 ```
+
+Reference: [every command and flag](docs/cli-reference.mdx) (generated from `--help`) · [environment variables](docs/environment.mdx) · [exit codes](docs/exit-codes.mdx) · [upgrade and uninstall](docs/upgrade-uninstall.mdx) · [changelog](CHANGELOG.md) · [security](SECURITY.md) · [contributing](CONTRIBUTING.md)
 
 ### Keeping project facts current
 
@@ -351,12 +353,23 @@ file's own mode, and a new one is created 0600.
 
 Nothing watches the filesystem. `--incremental` re-parses only the transcripts
 whose size or mtime moved, and a scheduled task runs it often enough that the
-difference does not matter.
+difference does not matter. Set that up on any platform with:
+
+```bash
+agent-graph hooks install            # Claude Code hooks + an hourly OS scheduler entry
+agent-graph hooks status
+agent-graph hooks uninstall
+```
+
+`refresh` stores the default (redacted) text, so a graph built with `--text none`
+is rebuilt with text on its first refresh. To keep one metadata-only, schedule
+`agent-graph extract --text none --incremental` yourself instead.
+On Windows, `refresh.ps1` is an older alternative that registers the same hourly
+task by hand:
 
 ```powershell
 .\refresh.ps1                        # one incremental pass, logged
 .\refresh.ps1 -Register              # every hour while signed in
-.\refresh.ps1 -Register -IntervalMinutes 5
 .\refresh.ps1 -Status                # state, last result, recent log lines
 .\refresh.ps1 -Unregister
 ```
