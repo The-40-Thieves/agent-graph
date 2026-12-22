@@ -256,21 +256,64 @@ pub(crate) fn save_mirror_and_release(
     Ok(())
 }
 
-/// The redaction and text modes for this run: the flags when given, else the ops config.
-/// Refuses flag combinations that contradict each other.
+/// The modes an existing graph was built with, read from its manifest. A mode the manifest
+/// does not record in a form this build understands (such as the `legacy-unverified`
+/// redaction mode of an old manifest) comes back as `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PriorModes {
+    pub(crate) redaction: Option<RedactionMode>,
+    pub(crate) text: Option<TextMode>,
+}
+
+impl PriorModes {
+    /// The modes of the graph in `out_dir`, or `None` when there is no database or no
+    /// readable manifest, so this run builds a new graph.
+    pub(crate) fn of_existing_graph(db_path: &Path, manifest_path: &Path) -> Option<Self> {
+        if !db_path.exists() {
+            return None;
+        }
+        let m = load_manifest(manifest_path)?;
+        Some(Self {
+            redaction: RedactionMode::parse(&m.redaction_mode).ok(),
+            text: TextMode::parse(&m.text_mode).ok(),
+        })
+    }
+}
+
+/// The redaction and text modes for this run.
+///
+/// An explicit `--text` or `--redaction` decides the mode. With neither flag, an existing
+/// graph keeps the modes it was built with, so a scheduled `refresh` never stores text that a
+/// `--text none` build left out, and never redacts what a `--redaction off` build kept.
+/// A new graph, or a mode the old manifest does not record, falls back to the ops config's
+/// redaction mode and redacted text. Refuses flag combinations that contradict each other.
 pub(crate) fn resolve_text_and_redaction(
     args: &ExtractArgs,
     configured: RedactionMode,
+    prior: Option<PriorModes>,
 ) -> anyhow::Result<(RedactionMode, TextMode)> {
+    let inherit = if args.text.is_none() && args.redaction.is_none() {
+        prior.unwrap_or_default()
+    } else {
+        PriorModes::default()
+    };
     let redaction_mode = match args.redaction.as_deref() {
         Some(raw) => RedactionMode::parse(raw).map_err(anyhow::Error::msg)?,
         None if args.text.as_deref() == Some("raw") => RedactionMode::Off,
-        None => configured,
+        None => match inherit.redaction {
+            Some(mode) => mode,
+            // Raw text is unredacted by definition, whatever an old manifest left unrecorded.
+            None if inherit.text == Some(TextMode::Raw) => RedactionMode::Off,
+            None => configured,
+        },
     };
     let text_mode = match args.text.as_deref() {
         Some(raw) => TextMode::parse(raw).map_err(anyhow::Error::msg)?,
-        None if redaction_mode == RedactionMode::Off => TextMode::Raw,
-        None => TextMode::TieredRedacted,
+        None => match inherit.text {
+            Some(mode) => mode,
+            None if redaction_mode == RedactionMode::Off => TextMode::Raw,
+            None => TextMode::TieredRedacted,
+        },
     };
     if args.redaction.is_some()
         && redaction_mode == RedactionMode::Off
@@ -561,7 +604,16 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
     }
 
     let ops_cfg = load_ops_config(&out_dir)?;
-    let (redaction_mode, text_mode) = resolve_text_and_redaction(&args, ops_cfg.redaction_mode)?;
+    let prior_modes = PriorModes::of_existing_graph(&db_path, &manifest_path);
+    let (redaction_mode, text_mode) =
+        resolve_text_and_redaction(&args, ops_cfg.redaction_mode, prior_modes)?;
+    if args.text.is_none() && args.redaction.is_none() && prior_modes.is_some() {
+        tracing::debug!(
+            "keeping the existing graph's modes: text={}, redaction={}",
+            text_mode.as_manifest_str(),
+            redaction_mode.as_str()
+        );
+    }
 
     let mut excluded_set: BTreeSet<String> = ops_cfg.excluded_agents.into_iter().collect();
     for raw_excl in &args.exclude_agents {
@@ -1546,5 +1598,120 @@ mod tests {
     fn many_failed_lines_warn() {
         assert!(bad_line_spike(10, 100));
         assert!(bad_line_spike(500, 0));
+    }
+
+    mod modes {
+        use super::super::{ExtractArgs, PriorModes, resolve_text_and_redaction, write_manifest};
+        use agent_graph_core::manifest::Manifest;
+        use agent_graph_core::model::TextMode;
+        use agent_graph_core::redact::RedactionMode;
+
+        fn args(text: Option<&str>, redaction: Option<&str>) -> ExtractArgs {
+            ExtractArgs {
+                out: None,
+                incremental: true,
+                allow_history_loss: false,
+                text: text.map(str::to_string),
+                redaction: redaction.map(str::to_string),
+                agents: None,
+                exclude_agents: Vec::new(),
+                limit: None,
+                roots: Vec::new(),
+                quiet: true,
+                report: false,
+                schema_v1: false,
+                no_mirror: false,
+                from_archive: false,
+                source_id: None,
+                machines_config: None,
+                rotation_report: None,
+            }
+        }
+
+        fn prior(redaction: Option<RedactionMode>, text: Option<TextMode>) -> Option<PriorModes> {
+            Some(PriorModes { redaction, text })
+        }
+
+        #[test]
+        fn a_new_graph_uses_the_defaults() {
+            let got =
+                resolve_text_and_redaction(&args(None, None), RedactionMode::Full, None).unwrap();
+            assert_eq!(got, (RedactionMode::Full, TextMode::TieredRedacted));
+        }
+
+        #[test]
+        fn refresh_keeps_a_metadata_only_graph_metadata_only() {
+            let got = resolve_text_and_redaction(
+                &args(None, None),
+                RedactionMode::Full,
+                prior(Some(RedactionMode::Full), Some(TextMode::None)),
+            )
+            .unwrap();
+            assert_eq!(got, (RedactionMode::Full, TextMode::None));
+        }
+
+        #[test]
+        fn refresh_keeps_an_unredacted_graph_unredacted() {
+            let got = resolve_text_and_redaction(
+                &args(None, None),
+                RedactionMode::Full,
+                prior(Some(RedactionMode::Off), Some(TextMode::Raw)),
+            )
+            .unwrap();
+            assert_eq!(got, (RedactionMode::Off, TextMode::Raw));
+        }
+
+        #[test]
+        fn an_explicit_flag_changes_the_mode() {
+            let p = prior(Some(RedactionMode::Full), Some(TextMode::None));
+            let got =
+                resolve_text_and_redaction(&args(Some("redacted"), None), RedactionMode::Full, p)
+                    .unwrap();
+            assert_eq!(got, (RedactionMode::Full, TextMode::TieredRedacted));
+            let got = resolve_text_and_redaction(&args(None, Some("off")), RedactionMode::Full, p)
+                .unwrap();
+            assert_eq!(got, (RedactionMode::Off, TextMode::Raw));
+        }
+
+        #[test]
+        fn an_unrecorded_redaction_mode_falls_back_to_the_ops_config() {
+            let got = resolve_text_and_redaction(
+                &args(None, None),
+                RedactionMode::Off,
+                prior(None, Some(TextMode::TieredRedacted)),
+            )
+            .unwrap();
+            assert_eq!(got, (RedactionMode::Off, TextMode::TieredRedacted));
+            let got = resolve_text_and_redaction(
+                &args(None, None),
+                RedactionMode::Full,
+                prior(None, Some(TextMode::Raw)),
+            )
+            .unwrap();
+            assert_eq!(got, (RedactionMode::Off, TextMode::Raw));
+        }
+
+        #[test]
+        fn prior_modes_come_from_the_manifest_of_an_existing_database() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("agentgraph.duckdb");
+            let manifest = dir.path().join("manifest.json");
+            let m = Manifest {
+                version: agent_graph_core::manifest::MANIFEST_VERSION,
+                text_mode: "none".to_string(),
+                redaction_mode: "legacy-unverified".to_string(),
+                ..Manifest::default()
+            };
+            write_manifest(&manifest, &m).unwrap();
+            assert_eq!(PriorModes::of_existing_graph(&db, &manifest), None);
+            std::fs::write(&db, b"").unwrap();
+            assert_eq!(
+                PriorModes::of_existing_graph(&db, &manifest),
+                Some(PriorModes {
+                    redaction: None,
+                    text: Some(TextMode::None),
+                })
+            );
+        }
     }
 }
