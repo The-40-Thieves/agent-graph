@@ -186,15 +186,12 @@ fn resolve_muse_ancestry(path: &Path, parent_raw: &str) -> (Option<String>, Stri
     let mut cur_parent = Some(parent_raw.to_string());
     let mut seen: HashSet<PathBuf> = HashSet::new();
     while let Some(p) = cur_parent.take() {
-        // A parent whose transcript is missing does not become the root once an ancestor has
-        // been found: the last ancestor with a transcript stays the thread root.
+        // The named parent is the root even when its transcript is missing, so a session and
+        // its children agree: the parent, parsed alone, also takes that missing id as its thread.
+        root.clone_from(&p);
         let Some(file) = find_muse_parent_file(&cur_path, &p) else {
-            if seen.is_empty() {
-                root.clone_from(&p);
-            }
             break;
         };
-        root.clone_from(&p);
         if !seen.insert(file.clone()) || seen.len() > 8 {
             break;
         }
@@ -771,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_grandparent_does_not_replace_the_found_root() {
+    fn a_child_shares_its_parents_thread_when_the_grandparent_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let (parent, child) = fixture(dir.path());
         write(
@@ -781,8 +778,9 @@ mod tests {
                 r#"{"recorded_at":1797508800100000,"stream":{"id":"ms-root"},"sequence":2,"payload_type":"runtime.user_intent.accepted","payload":{"source_session_id":"ms-gone","model_messages":[]}}"#,
             ],
         );
+        let p = parse_muse(&parent, TextMode::Raw).unwrap();
         let c = parse_muse(&child, TextMode::Raw).unwrap();
-        assert_eq!(c.sessions[0].thread_id.as_deref(), Some("muse:ms-root"));
+        assert_eq!(c.sessions[0].thread_id, p.sessions[0].thread_id);
     }
 
     #[test]

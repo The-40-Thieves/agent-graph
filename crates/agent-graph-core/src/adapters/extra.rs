@@ -386,7 +386,8 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
         let mut touch_seen = HashSet::new();
         // Per-message usage replaces the session's totals when every assistant message carries
         // it: those totals are the same tokens summed, so both would count them twice. When
-        // only some do, the session totals stay on the last step, as before.
+        // only some do, the session totals stay on the last step, as before; with no session
+        // totals, the messages that have usage keep it.
         let msg_usage: Vec<Option<TokenUsage>> = msgs
             .iter()
             .map(|m| {
@@ -401,12 +402,14 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
                 .unwrap_or(&m.msg_type)
                 == "assistant"
         };
-        let has_msg_usage = msgs.iter().any(is_assistant)
+        let all_assistants_have_usage = msgs.iter().any(is_assistant)
             && msgs
                 .iter()
                 .zip(&msg_usage)
                 .filter(|(m, _)| is_assistant(m))
                 .all(|(_, u)| u.is_some());
+        let has_msg_usage = all_assistants_have_usage
+            || (s.usage.is_none() && msg_usage.iter().any(Option::is_some));
         let mut last_model: Option<String> = None;
 
         for (idx, m) in msgs.iter().enumerate() {
@@ -2362,6 +2365,35 @@ mod cursor_opencode_tests {
         assert_eq!(emit.steps[0].usage, None);
         let last = emit.steps[1].usage.unwrap();
         assert_eq!((last.input_tokens, last.output_tokens), (Some(30), Some(9)));
+    }
+
+    #[test]
+    fn opencode_partial_message_tokens_without_session_totals_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_d', '/w/r', 'p/m', 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_d', 'assistant', 1, 1,
+              '{"role":"assistant","tokens":{"input":10,"output":3}}');
+            INSERT INTO session_message VALUES ('m2', 'ses_d', 'assistant', 2, 2, '{"role":"assistant"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        let first = emit.steps[0].usage.unwrap();
+        assert_eq!(
+            (first.input_tokens, first.output_tokens),
+            (Some(10), Some(3))
+        );
+        assert_eq!(emit.steps[1].usage, None);
     }
 
     #[test]
