@@ -206,9 +206,9 @@ fn rx() -> &'static PathRegexes {
                 ),
                 (
                     "write",
-                    // A redirect follows the start, whitespace or a file descriptor (`2>`), so
-                    // the `>` closing an HTML tag such as `<b>` is not taken for one.
-                    Regex::new(r"(?:^|[\s\d])>>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
+                    // HTML tags are blanked out before this runs (see `shell_op`), so the `>`
+                    // closing `<b>` is not taken for a redirect, while `echo hi>out.txt` is.
+                    Regex::new(r">>?\s*(?P<p>[^\s|;&><]+)").expect("shell write 2"),
                 ),
                 (
                     "edit",
@@ -383,8 +383,16 @@ fn trim_trailing_words(text: &str) -> String {
 }
 
 fn shell_op(command: &str) -> &'static str {
+    static HTML_TAG: OnceLock<Regex> = OnceLock::new();
+    let tag = HTML_TAG
+        .get_or_init(|| Regex::new(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>").expect("html tag"));
+    let command = if command.contains('<') {
+        tag.replace_all(command, " ")
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    };
     for (op, pattern) in &rx().shell_ops {
-        if pattern.is_match(command) {
+        if pattern.is_match(&command) {
             return op;
         }
     }
@@ -741,6 +749,9 @@ mod tests {
         );
         assert_eq!(shell_op("echo hi > out.txt"), "write");
         assert_eq!(shell_op("make 2>build.log"), "write");
+        assert_eq!(shell_op("echo hi>out.txt"), "write");
+        assert_eq!(shell_op("cat src/lib.rs>copy.rs"), "write");
+        assert_eq!(shell_op("printf x>>src/a.rs"), "write");
     }
 
     #[test]

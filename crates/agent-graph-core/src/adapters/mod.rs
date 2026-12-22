@@ -981,7 +981,7 @@ pub fn add_structured_arg_touches(
         "target_file",
     ] {
         if let Some(p) = obj.get(key).and_then(Value::as_str) {
-            if dir_scoped && !last_segment_has_ext(p) {
+            if dir_scoped && !looks_like_a_file(p) {
                 continue;
             }
             add_touch(
@@ -1000,14 +1000,47 @@ pub fn add_structured_arg_touches(
     }
 }
 
-/// Whether the last segment of `p` has a file extension (`lib.rs`, not `tests` or `.github`).
-fn last_segment_has_ext(p: &str) -> bool {
-    let last = p
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("");
-    last.rfind('.').is_some_and(|i| i > 0 && i + 1 < last.len())
+/// Whether `p` names a file rather than a directory: its last segment has an extension
+/// (`lib.rs`), is a dotfile (`.env`, not a well-known dot directory such as `.github`), or is a
+/// common extensionless file name (`Makefile`, `Dockerfile`). A trailing slash means a directory.
+fn looks_like_a_file(p: &str) -> bool {
+    if p.ends_with(['/', '\\']) {
+        return false;
+    }
+    let last = p.rsplit(['/', '\\']).next().unwrap_or("");
+    if let Some(rest) = last.strip_prefix('.') {
+        const DOT_DIRS: &[&str] = &[
+            "git", "github", "gitlab", "vscode", "idea", "cargo", "config", "cache", "venv",
+            "claude", "cursor",
+        ];
+        return !rest.is_empty() && rest != "." && !DOT_DIRS.contains(&rest);
+    }
+    if last.rfind('.').is_some_and(|i| i > 0 && i + 1 < last.len()) {
+        return true;
+    }
+    const NAMED_FILES: &[&str] = &[
+        "Makefile",
+        "makefile",
+        "GNUmakefile",
+        "Dockerfile",
+        "Containerfile",
+        "Justfile",
+        "justfile",
+        "Rakefile",
+        "Gemfile",
+        "Procfile",
+        "Vagrantfile",
+        "Brewfile",
+        "Jenkinsfile",
+        "Pipfile",
+        "LICENSE",
+        "README",
+        "CODEOWNERS",
+        "CHANGELOG",
+        "NOTICE",
+        "AUTHORS",
+    ];
+    NAMED_FILES.contains(&last)
 }
 
 /// Sort paths using platform-native ordering matching Python's `sorted(Path)` on Windows/POSIX.
@@ -1187,6 +1220,21 @@ mod touch_tests {
             &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
         );
         assert!(emit.file_touches.is_empty());
+        for dir in [".github", "src/", "."] {
+            let args = serde_json::json!({"path": dir});
+            add_structured_arg_touches(
+                &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+            );
+        }
+        assert!(emit.file_touches.is_empty());
+        for file in ["Makefile", ".env", "docker/Dockerfile"] {
+            let args = serde_json::json!({"path": file});
+            add_structured_arg_touches(
+                &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
+            );
+        }
+        assert_eq!(emit.file_touches.len(), 3);
+        emit.file_touches.clear();
         let args = serde_json::json!({"path": "src/lib.rs", "absolute_path": "/repo/README.md"});
         add_structured_arg_touches(
             &args, "search", None, None, "s", "a", None, &mut emit, &mut seen,
