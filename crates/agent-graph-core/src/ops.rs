@@ -40,14 +40,14 @@ use std::time::{Duration, SystemTime};
 /// interval (the scheduler default) plus 30 minutes for the run itself, so only a
 /// missed or failed refresh is flagged.
 pub const DEFAULT_STALE_THRESHOLD_SECS: u64 = 90 * 60;
+/// The default before the hourly refresh (15 minutes). `save_ops_config` used to
+/// write the default into `ops.json` with every other setting, so a saved 900 is
+/// almost always that old default rather than a choice, and is read as unset.
+const LEGACY_DEFAULT_STALE_THRESHOLD_SECS: u64 = 900;
 pub const STALE_REFRESH_COOLDOWN_SECS: u64 = 60;
 
 fn utc_now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
-}
-
-fn default_stale_threshold_secs() -> u64 {
-    DEFAULT_STALE_THRESHOLD_SECS
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
@@ -74,8 +74,14 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()>
 pub struct OpsConfig {
     #[serde(default)]
     pub excluded_agents: Vec<String>,
-    #[serde(default = "default_stale_threshold_secs")]
-    pub stale_threshold_secs: u64,
+    /// A threshold set with `config set-stale-threshold`. `None` means the
+    /// default, and is not written, so a later change to the default applies.
+    #[serde(
+        default,
+        rename = "stale_threshold_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stale_threshold_override: Option<u64>,
     #[serde(default)]
     pub redaction_mode: RedactionMode,
     #[serde(default)]
@@ -86,10 +92,26 @@ impl Default for OpsConfig {
     fn default() -> Self {
         Self {
             excluded_agents: Vec::new(),
-            stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
+            stale_threshold_override: None,
             redaction_mode: RedactionMode::Full,
             updated_at: String::new(),
         }
+    }
+}
+
+impl OpsConfig {
+    /// The age in seconds past which `status` calls the graph stale.
+    #[must_use]
+    pub fn stale_threshold_secs(&self) -> u64 {
+        self.stale_threshold_override
+            .unwrap_or(DEFAULT_STALE_THRESHOLD_SECS)
+    }
+}
+
+/// Drop a stored threshold that is really the default: 0, or the old 900.
+fn normalize_stale_threshold(value: &mut Option<u64>) {
+    if matches!(*value, Some(0 | LEGACY_DEFAULT_STALE_THRESHOLD_SECS)) {
+        *value = None;
     }
 }
 
@@ -108,18 +130,14 @@ pub fn load_ops_config(out_dir: &Path) -> anyhow::Result<OpsConfig> {
     let mut cfg: OpsConfig = serde_json::from_str(&text)
         .with_context(|| format!("parsing ops config {}", path.display()))?;
     normalize_excluded(&mut cfg.excluded_agents);
-    if cfg.stale_threshold_secs == 0 {
-        cfg.stale_threshold_secs = DEFAULT_STALE_THRESHOLD_SECS;
-    }
+    normalize_stale_threshold(&mut cfg.stale_threshold_override);
     Ok(cfg)
 }
 
 pub fn save_ops_config(out_dir: &Path, cfg: &OpsConfig) -> anyhow::Result<()> {
     let mut normalized = cfg.clone();
     normalize_excluded(&mut normalized.excluded_agents);
-    if normalized.stale_threshold_secs == 0 {
-        normalized.stale_threshold_secs = DEFAULT_STALE_THRESHOLD_SECS;
-    }
+    normalize_stale_threshold(&mut normalized.stale_threshold_override);
     normalized.updated_at = utc_now_rfc3339();
     atomic_write_json(&ops_config_path(out_dir), &normalized)
 }
@@ -270,8 +288,9 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
 
     let built_at = manifest.as_ref().map(|m| m.built_at.clone());
     let age_secs = built_at.as_deref().and_then(manifest_age_secs);
-    let stale =
-        !db_exists || !manifest_exists || age_secs.is_none_or(|age| age > cfg.stale_threshold_secs);
+    let stale = !db_exists
+        || !manifest_exists
+        || age_secs.is_none_or(|age| age > cfg.stale_threshold_secs());
 
     let mut warnings = Vec::new();
     let (counts, schema_version, has_prov, db_meta_redaction_mode) = if db_exists {
@@ -368,7 +387,7 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
         warnings.push(format!(
             "archive is stale (age {}s > threshold {}s)",
             age_secs.map_or_else(|| "unknown".to_string(), |s| s.to_string()),
-            cfg.stale_threshold_secs
+            cfg.stale_threshold_secs()
         ));
     }
 
@@ -403,7 +422,7 @@ pub fn compute_health(out_dir: &Path) -> anyhow::Result<HealthReport> {
         manifest_exists,
         built_at,
         age_secs,
-        stale_threshold_secs: cfg.stale_threshold_secs,
+        stale_threshold_secs: cfg.stale_threshold_secs(),
         stale,
         schema_version,
         has_provenance: has_prov,

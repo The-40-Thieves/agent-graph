@@ -413,7 +413,7 @@ pub(crate) fn run_config_cmd(args: ConfigArgs) -> anyhow::Result<ExitCode> {
             }
             let out_dir = out.unwrap_or_else(default_out_dir);
             let mut cfg = load_ops_config(&out_dir)?;
-            cfg.stale_threshold_secs = secs;
+            cfg.stale_threshold_override = Some(secs);
             save_ops_config(&out_dir, &cfg)?;
             println!("stale_threshold_secs set to {secs}s");
         }

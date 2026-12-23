@@ -433,7 +433,7 @@ pub(crate) fn run_cli_search(args: SearchCliArgs) -> anyhow::Result<ExitCode> {
     if args.stale_refresh {
         let threshold = args.stale_max_age_secs.unwrap_or_else(|| {
             load_ops_config(&out_dir)
-                .map_or(DEFAULT_STALE_THRESHOLD_SECS, |c| c.stale_threshold_secs)
+                .map_or(DEFAULT_STALE_THRESHOLD_SECS, |c| c.stale_threshold_secs())
         });
         let outcome = maybe_spawn_stale_refresh(&out_dir, threshold, None);
         if outcome.spawned && !args.json {
