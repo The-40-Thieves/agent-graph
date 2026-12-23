@@ -565,11 +565,9 @@ pub(crate) fn fill_from_mirror(
                         size: snap.size,
                         mtime_ns: snap.mtime_ns,
                         sessions: sess_ids,
-                        dep_token: on_disk
-                            .then(|| {
-                                freshness_token_for_agent(&snap.agent, Path::new(&snap.source_path))
-                            })
-                            .flatten(),
+                        // A snapshot was parsed, not the live file, and the live dependency state may be
+                        // newer than it; no token makes the next live extract read the file again.
+                        dep_token: None,
                         pruned: if on_disk { None } else { Some(true) },
                         pruned_at: if on_disk { None } else { Some(pruned_at) },
                     },
@@ -1463,14 +1461,9 @@ pub(crate) fn run_extract_from_archive(
                             size: snap.size,
                             mtime_ns: snap.mtime_ns,
                             sessions: sess_ids,
-                            dep_token: on_disk
-                                .then(|| {
-                                    freshness_token_for_agent(
-                                        &snap.agent,
-                                        Path::new(&snap.source_path),
-                                    )
-                                })
-                                .flatten(),
+                            // A snapshot was parsed, not the live file, and the live dependency state may be
+                            // newer than it; no token makes the next live extract read the file again.
+                            dep_token: None,
                             pruned: if on_disk { None } else { Some(true) },
                             pruned_at: if on_disk { None } else { Some(now.clone()) },
                         },

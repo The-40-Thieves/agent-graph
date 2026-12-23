@@ -380,7 +380,17 @@ fn a_state_db_rename_alone_re_reads_the_codex_rollout() {
     let dir = root.join("sessions/2026/11/01");
     std::fs::create_dir_all(&dir).unwrap();
     let rollout = dir.join(format!("rollout-2026-11-01T00-00-00-{uuid}.jsonl"));
-    std::fs::write(&rollout, make_codex_fixture("a", "src/a.rs", 2)).unwrap();
+    // The header, the file name and the state row all carry the same thread id, as Codex
+    // writes them, so the parse picks the row up.
+    let body = make_codex_fixture("a", "src/a.rs", 2).replace("thread-a", uuid);
+    std::fs::write(&rollout, body).unwrap();
+    let title = || {
+        parse_agent_file("codex", &rollout, TextMode::CompatPreview)
+            .unwrap()
+            .sessions[0]
+            .title
+            .clone()
+    };
     let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
     db.execute_batch(
         "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, git_branch TEXT);",
@@ -432,6 +442,7 @@ fn a_state_db_rename_alone_re_reads_the_codex_rollout() {
         )
     };
 
+    assert_eq!(title().as_deref(), Some("first title"));
     let man = record();
     assert!(man.files.values().all(|e| e.dep_token.is_some()));
     let p = plan(&man);
@@ -446,4 +457,5 @@ fn a_state_db_rename_alone_re_reads_the_codex_rollout() {
         (1, 0),
         "the rollout file did not change, but its title in the state DB did"
     );
+    assert_eq!(title().as_deref(), Some("renamed"));
 }
