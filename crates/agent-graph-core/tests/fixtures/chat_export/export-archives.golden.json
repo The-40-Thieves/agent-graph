@@ -54,7 +54,8 @@
         "ts": "2026-11-25T09:46:50",
         "text_len": 64,
         "text": "Two unwraps in load() in src/config.rs; return a Result instead.",
-        "usage": null
+        "usage": null,
+        "model": "gpt-5"
       },
       {
         "step_id": "<step-5>",

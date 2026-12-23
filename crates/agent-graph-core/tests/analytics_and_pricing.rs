@@ -902,52 +902,32 @@ fn incremental_replace_clears_stale_session_model_when_replaced_without_model() 
     assert_eq!(src.as_deref(), Some("unpriced"));
 }
 
-#[test]
-fn a_steps_own_model_prices_it_before_the_sessions_model() {
-    let tmp = tempdir().unwrap();
+fn mixed_model_emit(
+    agent: &str,
+    session_model: &str,
+    steps: &[(Option<&str>, TokenUsage)],
+) -> Emit {
     let ts = NaiveDate::from_ymd_opt(2026, 12, 22)
         .unwrap()
         .and_hms_opt(12, 0, 0)
         .unwrap();
-    let million = TokenUsage {
-        input_tokens: Some(1_000_000),
-        output_tokens: Some(1_000_000),
-        cache_write_tokens: None,
-        cache_read_tokens: Some(0),
-        ..Default::default()
-    };
-    let step = |seq: i64, model: Option<&str>| StepRow {
-        model: model.map(ToString::to_string),
-        step_id: format!("oc-mixed:{seq}"),
-        session_id: "oc-mixed".to_string(),
-        agent: "opencode".to_string(),
-        seq,
-        prev_step_id: None,
-        native_id: None,
-        replay: false,
-        role: "assistant".to_string(),
-        kind: "opencode/assistant".to_string(),
-        ts: Some(ts),
-        text_len: 0,
-        text: None,
-        usage: Some(million),
-    };
-    let emit = Emit {
+    let sid = format!("{agent}-mixed");
+    Emit {
         sessions: vec![SessionRow {
-            session_id: "oc-mixed".to_string(),
+            session_id: sid.clone(),
             thread_id: None,
-            agent: "opencode".to_string(),
-            source_path: "/tmp/opencode.db".to_string(),
+            agent: agent.to_string(),
+            source_path: "/tmp/mixed.db".to_string(),
             title: None,
             started_at: Some(ts),
             ended_at: Some(ts),
             project: Some("/tmp/demo".to_string()),
             project_key: Some(path_key("/tmp/demo")),
             git_branch: None,
-            model: Some("gpt-5.1-codex-mini".to_string()),
+            model: Some(session_model.to_string()),
             parent_session_id: None,
             is_subagent: false,
-            n_steps: 2,
+            n_steps: steps.len() as i64,
             n_tool_calls: 0,
             cli_version: None,
             source_pruned: false,
@@ -955,26 +935,144 @@ fn a_steps_own_model_prices_it_before_the_sessions_model() {
             source_kind: None,
             workspace_original: None,
         }],
-        steps: vec![step(0, None), step(1, Some("ollama/qwen3-coder"))],
+        steps: steps
+            .iter()
+            .enumerate()
+            .map(|(i, (model, usage))| StepRow {
+                model: model.map(ToString::to_string),
+                step_id: format!("{sid}:{i}"),
+                session_id: sid.clone(),
+                agent: agent.to_string(),
+                seq: i as i64,
+                prev_step_id: None,
+                native_id: None,
+                replay: false,
+                role: "assistant".to_string(),
+                kind: format!("{agent}/assistant"),
+                ts: Some(ts),
+                text_len: 0,
+                text: None,
+                usage: Some(*usage),
+            })
+            .collect(),
         ..Default::default()
-    };
-    let db_path = tmp.path().join("mixed.duckdb");
-    load_full(&db_path, &[emit], false).unwrap();
+    }
+}
 
-    let con = Connection::open(&db_path).unwrap();
-    let mut stmt = con
-        .prepare("SELECT model, cost_source, cost_usd FROM steps ORDER BY seq")
-        .unwrap();
-    let rows: Vec<(Option<String>, Option<String>, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
+fn million_each() -> TokenUsage {
+    TokenUsage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(1_000_000),
+        cache_write_tokens: None,
+        cache_read_tokens: Some(0),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_steps_own_model_prices_it_before_the_sessions_model() {
+    let tmp = tempdir().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    // The session's model is priced; the third step's own model is not, so a path that
+    // fell back to the session's model would price it.
+    let emit = mixed_model_emit(
+        "opencode",
+        "gpt-5.1-codex-mini",
+        &[
+            (None, million_each()),
+            (Some("ollama/qwen3-coder"), million_each()),
+            (Some("future-unlisted-model"), million_each()),
+        ],
+    );
+
+    // stamp_emit, the write-time pricer.
+    let mut stamped = emit.clone();
+    PricingCatalog::load_for_out_dir(Some(&out_dir)).stamp_emit(&mut stamped, &Default::default());
+    let sources: Vec<Option<CostSource>> = stamped
+        .steps
+        .iter()
+        .map(|s| s.usage.as_ref().unwrap().cost_source)
         .collect();
-    // The first step falls back to the session's model; the second is priced at its own.
+    assert_eq!(sources[0], Some(CostSource::FamilyFallback));
+    assert_eq!(sources[1], Some(CostSource::LocalZeroRated));
+    assert_eq!(sources[2], Some(CostSource::Unpriced));
+
+    let db_path = out_dir.join("agentgraph.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+    let read_steps = || -> Vec<(Option<String>, Option<String>, Option<f64>)> {
+        let con = Connection::open(&db_path).unwrap();
+        let mut stmt = con
+            .prepare("SELECT model, cost_source, cost_usd FROM steps ORDER BY seq")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let rows = read_steps();
+    // The first step falls back to the session's model; the others are priced at their own.
     assert_eq!(rows[0].0, None);
     assert_eq!(rows[0].1.as_deref(), Some("family_fallback"));
     assert!((rows[0].2.unwrap() - 7.50).abs() < 1e-6);
     assert_eq!(rows[1].0.as_deref(), Some("ollama/qwen3-coder"));
     assert_eq!(rows[1].1.as_deref(), Some("local_zero_rated"));
     assert_eq!(rows[1].2, Some(0.0));
+    assert_eq!(rows[2].0.as_deref(), Some("future-unlisted-model"));
+    assert_eq!(rows[2].1.as_deref(), Some("unpriced"));
+    assert_eq!(rows[2].2, None);
+
+    // The analytics rollup names the step's own model as the unpriced one.
+    let report = query_full_analytics(&db_path, &AnalyticsQuery::default()).unwrap();
+    let unpriced: Vec<&str> = report
+        .cost_summary
+        .unpriced_models
+        .iter()
+        .map(|m| m.model.as_str())
+        .collect();
+    assert_eq!(unpriced, ["future-unlisted-model"]);
+
+    // Backfill prices it from the step's model once an override exists, not from the
+    // session's model (which would give 7.50).
+    std::fs::write(
+        default_pricing_overrides_path(&out_dir),
+        serde_json::json!({
+            "future-unlisted-model": { "input_per_1m": 1.0, "output_per_1m": 2.0 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bf = backfill_step_costs(&db_path, Some(&out_dir)).unwrap();
+    assert_eq!(bf.updated_steps, 1);
+    let rows = read_steps();
+    assert!((rows[2].2.unwrap() - 3.0).abs() < 1e-6);
+    assert!((rows[0].2.unwrap() - 7.50).abs() < 1e-6);
+}
+
+#[test]
+fn a_steps_own_model_sets_its_cache_rule_in_the_rollup() {
+    let tmp = tempdir().unwrap();
+    // A Claude session whose step ran on a GPT model: GPT input already includes the
+    // cached tokens, so the step counts 1000 prompt tokens, not 1000 + 800.
+    let usage = TokenUsage {
+        input_tokens: Some(1_000),
+        output_tokens: Some(0),
+        cache_write_tokens: None,
+        cache_read_tokens: Some(800),
+        ..Default::default()
+    };
+    let emit = mixed_model_emit(
+        "opencode",
+        "anthropic/claude-sonnet-4-5",
+        &[(Some("openai/gpt-5"), usage)],
+    );
+    let db_path = tmp.path().join("cache.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+    let report = query_full_analytics(&db_path, &AnalyticsQuery::default()).unwrap();
+    let card = report
+        .scorecard
+        .iter()
+        .find(|c| c.agent == "opencode")
+        .unwrap();
+    assert_eq!(card.total_tokens.as_value(), Some(&1_000));
 }

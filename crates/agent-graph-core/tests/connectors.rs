@@ -441,6 +441,14 @@ fn test_extra_connectors_and_chat_exports_with_invariants() {
     .unwrap();
     let exports = extract_all("chat_export", &exp_dir);
     assert_eq!(exports.len(), 3);
+    // Each ChatGPT step keeps the model its message recorded.
+    let cgpt_models: Vec<Option<&str>> = exports
+        .iter()
+        .flat_map(|e| &e.steps)
+        .filter(|s| s.kind.starts_with("chatgpt/"))
+        .map(|s| s.model.as_deref())
+        .collect();
+    assert_eq!(cgpt_models, [None, Some("gpt-5")]);
     for ex in &exports {
         for ft in &ex.file_touches {
             assert_eq!(ft.collection_method, "prose");
