@@ -1203,21 +1203,6 @@ fn cache_ratio_from_totals(
     }
 }
 
-fn compute_cache_ratio(
-    agent: &str,
-    model: Option<&str>,
-    input_tok: i64,
-    cache_write_tok: i64,
-    cache_read_tok: i64,
-) -> MetricValue<f64> {
-    let denom = normalized_prompt_tokens(agent, model, input_tok, cache_write_tok, cache_read_tok);
-    cache_ratio_from_totals(
-        cache_read_tok > 0 || cache_write_tok > 0,
-        denom,
-        cache_read_tok,
-    )
-}
-
 /// Run comprehensive analytics over DuckDB, bounded & cleanly handling missing metrics with `n/a`.
 pub fn query_full_analytics(
     db_path: &Path,
@@ -1424,6 +1409,8 @@ pub fn query_full_analytics(
         input: i64,
         cw: i64,
         cr: i64,
+        /// Prompt tokens normalized step by step, each at its own model's cache rule.
+        prompt_denom: i64,
         cost: f64,
         priced_steps: i64,
         unpriced_steps: i64,
@@ -1518,6 +1505,7 @@ pub fn query_full_analytics(
             sc.input += inp;
             sc.cw += cw;
             sc.cr += cr;
+            sc.prompt_denom += step_prompt_denom;
 
             if step_tok_sum > 0 {
                 let src_label = cost_src.clone().unwrap_or_else(|| "unpriced".to_string());
@@ -1689,7 +1677,7 @@ pub fn query_full_analytics(
         .into_iter()
         .map(|(sid, sc)| {
             let model = session_models.get(&sid).and_then(|o| o.clone());
-            let ratio = compute_cache_ratio(&sc.agent, model.as_deref(), sc.input, sc.cw, sc.cr);
+            let ratio = cache_ratio_from_totals(sc.cr > 0 || sc.cw > 0, sc.prompt_denom, sc.cr);
             let cost_metric = if sc.priced_steps > 0 {
                 MetricValue::val(sc.cost)
             } else if sc.unpriced_steps > 0 {

@@ -1075,4 +1075,10 @@ fn a_steps_own_model_sets_its_cache_rule_in_the_rollup() {
         .find(|c| c.agent == "opencode")
         .unwrap();
     assert_eq!(card.total_tokens.as_value(), Some(&1_000));
+    // The session's own cache ratio uses the step's rule too: 800 / 1000, not 800 / 1800.
+    let ratio = *report.cache_hit.top_sessions[0]
+        .cache_hit_ratio
+        .as_value()
+        .unwrap();
+    assert!((ratio - 0.8).abs() < 1e-9, "session cache ratio {ratio}");
 }
