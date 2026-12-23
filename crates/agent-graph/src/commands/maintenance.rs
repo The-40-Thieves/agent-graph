@@ -375,7 +375,19 @@ pub(crate) fn run_config_cmd(args: ConfigArgs) -> anyhow::Result<ExitCode> {
         ConfigCommands::Show(out) => {
             let out_dir = out.out.unwrap_or_else(default_out_dir);
             let cfg: OpsConfig = load_ops_config(&out_dir)?;
-            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            // ops.json leaves the threshold out unless it was set; show the one in force.
+            let mut shown = serde_json::to_value(&cfg)?;
+            if let Some(obj) = shown.as_object_mut() {
+                obj.insert(
+                    "stale_threshold_secs".to_string(),
+                    serde_json::json!(cfg.stale_threshold_secs()),
+                );
+                obj.insert(
+                    "stale_threshold_is_default".to_string(),
+                    serde_json::json!(cfg.stale_threshold_override.is_none()),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&shown)?);
         }
         ConfigCommands::ExcludeAgent {
             agent,

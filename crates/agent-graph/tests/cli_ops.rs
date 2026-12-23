@@ -1673,3 +1673,34 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+#[test]
+fn config_show_prints_the_stale_threshold_in_force() {
+    let tmp = tempdir().unwrap();
+    let out = tmp.path().to_str().unwrap();
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let show = || {
+        let o = Command::new(bin)
+            .args(["config", "show", "--out", out])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+
+    let default = show();
+    assert_eq!(
+        default["stale_threshold_secs"],
+        agent_graph_core::ops::DEFAULT_STALE_THRESHOLD_SECS
+    );
+    assert_eq!(default["stale_threshold_is_default"], true);
+
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "1200", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let chosen = show();
+    assert_eq!(chosen["stale_threshold_secs"], 1200);
+    assert_eq!(chosen["stale_threshold_is_default"], false);
+}
