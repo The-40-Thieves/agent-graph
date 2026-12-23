@@ -2,7 +2,7 @@
 
 use super::{
     AGENT_MUSE, add_structured_arg_touches, add_touch, looks_failed_text, read_jsonl_records,
-    resolve_relative, sort_paths, strip_transcript_ext, value_to_opt_str,
+    resolve_relative, sort_paths, stable_digest, strip_transcript_ext, value_to_opt_str,
 };
 use crate::model::{
     Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
@@ -175,6 +175,32 @@ fn find_muse_parent_file(path: &Path, parent_raw: &str) -> Option<PathBuf> {
         }
     }
     subagents_owner
+}
+
+/// The size and mtime of every `session.jsonl` in a folder enclosing `path`, as a digest.
+/// A child takes its thread root and project from those parents, so a parent that changes
+/// or arrives late must re-read the child. Only the parent files are stat'ed; none is read.
+#[must_use]
+pub fn muse_freshness_token(path: &Path) -> Option<u64> {
+    let own_dir = path.parent()?;
+    let is_root_file = strip_transcript_ext(path) == "session";
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for anc in own_dir.ancestors().take(16) {
+        if is_root_file && anc == own_dir {
+            continue;
+        }
+        let cand = anc.join("session.jsonl");
+        if cand == path {
+            continue;
+        }
+        if let Some((size, mtime_ns)) = crate::manifest::stat_entry(&cand) {
+            parts.push(format!("{}\0{size}\0{mtime_ns}", cand.display()).into_bytes());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(stable_digest(parts.iter().map(Vec::as_slice)))
 }
 
 /// Follow parent links from a subagent transcript: returns the first workspace found up the
@@ -739,6 +765,29 @@ mod tests {
             ],
         );
         (parent, child)
+    }
+
+    #[test]
+    fn a_parent_that_changes_or_arrives_late_changes_the_childs_freshness_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent, child) = fixture(dir.path());
+        assert_eq!(muse_freshness_token(&parent), None, "a root has no parent");
+        let before = muse_freshness_token(&child);
+        assert!(before.is_some());
+
+        let mut text = std::fs::read_to_string(&parent).unwrap();
+        text.push_str("{}\n");
+        std::fs::write(&parent, text).unwrap();
+        let changed = muse_freshness_token(&child);
+        assert_ne!(changed, before, "a changed parent must re-read the child");
+
+        std::fs::remove_file(&parent).unwrap();
+        assert_eq!(muse_freshness_token(&child), None);
+        std::fs::write(&parent, "{}\n").unwrap();
+        assert!(
+            muse_freshness_token(&child).is_some(),
+            "a parent that arrives late must re-read the child"
+        );
     }
 
     #[test]

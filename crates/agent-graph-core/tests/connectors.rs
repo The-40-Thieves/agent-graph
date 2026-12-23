@@ -523,6 +523,7 @@ fn test_sqlite_wal_freshness_and_mirror_backup() {
     files.insert(
         manifest_key(&db_path),
         FileEntry {
+            dep_token: None,
             agent: AGENT_HERMES.to_string(),
             size: before_stat.0,
             mtime_ns: before_stat.1,
@@ -721,6 +722,7 @@ fn test_droid_sidecar_freshness_and_mirror_roundtrip() {
     files.insert(
         manifest_key(&jsonl),
         FileEntry {
+            dep_token: None,
             agent: AGENT_DROID.to_string(),
             size: before_stat.0,
             mtime_ns: before_stat.1,
