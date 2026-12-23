@@ -1592,8 +1592,10 @@ fn ensure_ducklake_tables(con: &Connection, schema: &str) -> anyhow::Result<()> 
             cache_write_tokens BIGINT,
             cache_read_tokens BIGINT,
             cost_usd DOUBLE,
-            cost_source VARCHAR
+            cost_source VARCHAR,
+            model VARCHAR
         );
+        ALTER TABLE lake.{schema}.steps ADD COLUMN IF NOT EXISTS model VARCHAR;
         CREATE TABLE IF NOT EXISTS lake.{schema}.tool_calls (
             call_id VARCHAR,
             native_call_id VARCHAR,
@@ -1772,6 +1774,14 @@ pub fn sync_ducklake_push(
         "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::DOUBLE, NULL::VARCHAR"
             .to_string()
     };
+    // `model` comes last: lakes made before it existed get it appended by
+    // ALTER TABLE, so the positional INSERT lines up either way.
+    let step_model = if step_cols.contains("model") {
+        "st.model"
+    } else {
+        "NULL::VARCHAR"
+    };
+    let step_extra = format!("{step_extra}, {step_model}");
 
     let candidate_where = match source_id_filter {
         Some(sid) if has_prov => format!(

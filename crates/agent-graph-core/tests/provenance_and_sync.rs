@@ -1422,3 +1422,181 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
             .contains("invalid ducklake SQL schema identifier")
     );
 }
+
+/// A session on `claude-opus-4-1` whose second step ran on `openai/gpt-5`.
+fn mixed_model_lake_emit() -> Emit {
+    let at = ts(2026, 12, 22, 12);
+    let step = |seq: i64, model: Option<&str>| StepRow {
+        model: model.map(ToString::to_string),
+        step_id: format!("dl-mixed:{seq}"),
+        session_id: "dl-mixed".to_string(),
+        agent: "claude_code".to_string(),
+        seq,
+        prev_step_id: None,
+        native_id: None,
+        replay: false,
+        role: "assistant".to_string(),
+        kind: "assistant".to_string(),
+        ts: Some(at),
+        text_len: 2,
+        text: Some("ok".to_string()),
+        usage: Some(TokenUsage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(0),
+            cache_write_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: None,
+            cost_source: None,
+        }),
+    };
+    Emit {
+        sessions: vec![SessionRow {
+            session_id: "dl-mixed".to_string(),
+            thread_id: None,
+            agent: "claude_code".to_string(),
+            source_path: "mixed.jsonl".to_string(),
+            title: None,
+            started_at: Some(at),
+            ended_at: Some(at),
+            project: Some("/workspace/repo".to_string()),
+            project_key: Some("/workspace/repo".to_string()),
+            git_branch: None,
+            model: Some("claude-opus-4-1".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 2,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: Some("node-a".to_string()),
+            source_kind: Some("local".to_string()),
+            workspace_original: Some("/workspace/repo".to_string()),
+        }],
+        steps: vec![step(0, None), step(1, Some("openai/gpt-5"))],
+        ..Default::default()
+    }
+}
+
+fn local_lake(tmp: &TempDir) -> DuckLakeConfig {
+    let path = |name: &str| tmp.path().join(name).to_string_lossy().replace('\\', "/");
+    std::fs::create_dir_all(tmp.path().join("lake-data")).unwrap();
+    DuckLakeConfig {
+        catalog_uri: path("catalog.ducklake"),
+        data_path: format!("{}/", path("lake-data")),
+        schema: Some("team_lake".to_string()),
+        read_only: false,
+    }
+}
+
+fn step_models(db: &std::path::Path) -> Vec<(String, Option<String>)> {
+    let con = Connection::open_with_flags(
+        db,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
+    let mut stmt = con
+        .prepare("SELECT step_id, model FROM steps WHERE session_id = 'dl-mixed' ORDER BY seq")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Price `db`'s steps with the default catalog and return each step's cost.
+fn step_costs(db: &std::path::Path, out_dir: &std::path::Path) -> Vec<f64> {
+    agent_graph_core::analytics::backfill_step_costs(db, Some(out_dir)).unwrap();
+    let con = Connection::open_with_flags(
+        db,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
+    let mut stmt = con
+        .prepare("SELECT cost_usd FROM steps WHERE session_id = 'dl-mixed' ORDER BY seq")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, Option<f64>>(0))
+        .unwrap()
+        .map(|c| c.unwrap().expect("step left unpriced"))
+        .collect()
+}
+
+fn expected_models() -> Vec<(String, Option<String>)> {
+    vec![
+        ("dl-mixed:0".to_string(), None),
+        ("dl-mixed:1".to_string(), Some("openai/gpt-5".to_string())),
+    ]
+}
+
+// These two run a real DuckLake round trip against a local catalog. DuckDB
+// downloads the ducklake extension on first use, so they are opt-in. Run them
+// in a release build: on Windows the downloaded (release) extension aborts a
+// debug build of the bundled DuckDB as it loads.
+// `cargo test --release -p agent-graph-core --test provenance_and_sync -- --ignored ducklake`.
+#[test]
+#[ignore = "downloads the DuckDB ducklake extension"]
+fn ducklake_round_trip_keeps_each_steps_own_model() {
+    let tmp = TempDir::new().unwrap();
+    let lake = local_lake(&tmp);
+    let prov = ProvenanceConfig {
+        local_source_id: Some("node-a".to_string()),
+        ..Default::default()
+    };
+
+    let node_a = tmp.path().join("node-a.duckdb");
+    load_full(&node_a, &[mixed_model_lake_emit()], false).unwrap();
+    let pushed = sync_ducklake_push(&node_a, &lake, None, false).unwrap();
+    assert_eq!(pushed.steps_synced, 2);
+
+    let node_b = tmp.path().join("node-b.duckdb");
+    let pulled = sync_ducklake_pull(&node_b, &lake, &prov, None, false).unwrap();
+    assert_eq!(pulled.steps_synced, 2);
+    assert_eq!(step_models(&node_b), expected_models());
+
+    // The pulled steps price as they do on the machine that pushed them: the
+    // NULL step at the session's model, the other at its own.
+    let prices = tmp.path().join("prices");
+    std::fs::create_dir_all(&prices).unwrap();
+    let local = step_costs(&node_a, &prices);
+    let pulled = step_costs(&node_b, &prices);
+    assert_eq!(local, pulled);
+    assert!(
+        (pulled[0] - pulled[1]).abs() > 1e-9,
+        "the gpt-5 step was priced at the session's model: {pulled:?}"
+    );
+}
+
+#[test]
+#[ignore = "downloads the DuckDB ducklake extension"]
+fn ducklake_push_adds_the_model_column_to_an_older_lake() {
+    let tmp = TempDir::new().unwrap();
+    let lake = local_lake(&tmp);
+
+    // A lake whose steps table predates the model column.
+    {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(&format!(
+            "INSTALL ducklake; LOAD ducklake;
+             ATTACH 'ducklake:{}' AS lake (DATA_PATH '{}');
+             CREATE SCHEMA lake.team_lake;
+             CREATE TABLE lake.team_lake.steps (
+                 step_id VARCHAR, session_id VARCHAR, agent VARCHAR, seq BIGINT,
+                 prev_step_id VARCHAR, native_id VARCHAR, replay BOOLEAN, role VARCHAR,
+                 kind VARCHAR, ts TIMESTAMP, text_len BIGINT, text VARCHAR,
+                 input_tokens BIGINT, output_tokens BIGINT, cache_write_tokens BIGINT,
+                 cache_read_tokens BIGINT, cost_usd DOUBLE, cost_source VARCHAR
+             );
+             DETACH lake;",
+            lake.catalog_uri, lake.data_path
+        ))
+        .unwrap();
+    }
+
+    let node_a = tmp.path().join("node-a.duckdb");
+    load_full(&node_a, &[mixed_model_lake_emit()], false).unwrap();
+    sync_ducklake_push(&node_a, &lake, None, false).unwrap();
+
+    let node_b = tmp.path().join("node-b.duckdb");
+    let prov = ProvenanceConfig::default();
+    sync_ducklake_pull(&node_b, &lake, &prov, None, false).unwrap();
+    assert_eq!(step_models(&node_b), expected_models());
+}
