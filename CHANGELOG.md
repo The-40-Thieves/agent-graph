@@ -21,7 +21,7 @@ All notable changes to agent-graph are recorded here. The format follows [Keep a
 
 ### Changed
 
-- `status` now calls the graph stale after 90 minutes instead of 15, to match the hourly refresh, so it only reports a missed or failed refresh. `search --stale-refresh` uses the same default. An explicit `config set-stale-threshold` still wins. `ops.json` now stores the threshold only when it was set, and a stored 900 (the old default, which earlier builds saved with every other setting) is read as unset; to keep 15 minutes, set 899 or 901.
+- `status` now calls the graph stale after 90 minutes instead of 15, to match the hourly refresh, so it only reports a missed or failed refresh. `search --stale-refresh` uses the same default. An explicit `config set-stale-threshold` still wins. `ops.json` now stores the threshold only when it was set. In a file written by an earlier build, a stored 900 is the old default, which those builds saved with every other setting, so it is read as unset; run `config set-stale-threshold 900` again to keep 15 minutes.
 - `--quiet` is now a global flag; `extract --quiet` and `refresh --quiet` still work.
 - `agent-graph hooks install` is the documented way to schedule refreshes. `refresh.ps1` remains as a Windows-only alternative.
 

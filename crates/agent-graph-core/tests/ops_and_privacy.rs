@@ -927,3 +927,20 @@ fn a_saved_old_default_threshold_is_read_as_the_new_default() {
     save_ops_config(out, &chosen).unwrap();
     assert_eq!(load_ops_config(out).unwrap().stale_threshold_secs(), 1_200);
 }
+
+#[test]
+fn a_900_threshold_set_on_this_build_is_kept() {
+    use agent_graph_core::ops::{OpsConfig, load_ops_config, save_ops_config};
+    let tmp = tempdir().unwrap();
+    let out = tmp.path();
+    let chosen = OpsConfig {
+        stale_threshold_override: Some(900),
+        ..OpsConfig::default()
+    };
+    save_ops_config(out, &chosen).unwrap();
+    let loaded = load_ops_config(out).unwrap();
+    assert_eq!(loaded.stale_threshold_secs(), 900);
+    // And it survives another save, such as `config set-redaction`.
+    save_ops_config(out, &loaded).unwrap();
+    assert_eq!(load_ops_config(out).unwrap().stale_threshold_secs(), 900);
+}

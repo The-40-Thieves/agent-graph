@@ -1703,4 +1703,12 @@ fn config_show_prints_the_stale_threshold_in_force() {
     let chosen = show();
     assert_eq!(chosen["stale_threshold_secs"], 1200);
     assert_eq!(chosen["stale_threshold_is_default"], false);
+
+    // 900 was the old default, but chosen on this build it is kept.
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "900", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    assert_eq!(show()["stale_threshold_secs"], 900);
 }

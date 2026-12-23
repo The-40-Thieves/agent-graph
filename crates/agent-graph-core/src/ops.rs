@@ -40,10 +40,12 @@ use std::time::{Duration, SystemTime};
 /// interval (the scheduler default) plus 30 minutes for the run itself, so only a
 /// missed or failed refresh is flagged.
 pub const DEFAULT_STALE_THRESHOLD_SECS: u64 = 90 * 60;
-/// The default before the hourly refresh (15 minutes). `save_ops_config` used to
-/// write the default into `ops.json` with every other setting, so a saved 900 is
-/// almost always that old default rather than a choice, and is read as unset.
+/// The default before the hourly refresh (15 minutes). Builds before
+/// [`OPS_CONFIG_VERSION`] 1 wrote the default into `ops.json` with every other
+/// setting, so in a file they wrote a 900 is that default, not a choice.
 const LEGACY_DEFAULT_STALE_THRESHOLD_SECS: u64 = 900;
+/// Written to `ops.json` on save. 1: the stale threshold is stored only when set.
+pub const OPS_CONFIG_VERSION: u32 = 1;
 pub const STALE_REFRESH_COOLDOWN_SECS: u64 = 60;
 
 fn utc_now_rfc3339() -> String {
@@ -72,6 +74,9 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()>
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpsConfig {
+    /// [`OPS_CONFIG_VERSION`] of the build that wrote the file; 0 when older.
+    #[serde(default)]
+    pub version: u32,
     #[serde(default)]
     pub excluded_agents: Vec<String>,
     /// A threshold set with `config set-stale-threshold`. `None` means the
@@ -91,6 +96,7 @@ pub struct OpsConfig {
 impl Default for OpsConfig {
     fn default() -> Self {
         Self {
+            version: OPS_CONFIG_VERSION,
             excluded_agents: Vec::new(),
             stale_threshold_override: None,
             redaction_mode: RedactionMode::Full,
@@ -108,10 +114,13 @@ impl OpsConfig {
     }
 }
 
-/// Drop a stored threshold that is really the default: 0, or the old 900.
-fn normalize_stale_threshold(value: &mut Option<u64>) {
-    if matches!(*value, Some(0 | LEGACY_DEFAULT_STALE_THRESHOLD_SECS)) {
-        *value = None;
+/// Drop a stored threshold that is really the default: 0, or a 900 in a file
+/// written before thresholds were stored only when set.
+fn normalize_stale_threshold(cfg: &mut OpsConfig) {
+    let legacy_default = cfg.version < 1
+        && cfg.stale_threshold_override == Some(LEGACY_DEFAULT_STALE_THRESHOLD_SECS);
+    if legacy_default || cfg.stale_threshold_override == Some(0) {
+        cfg.stale_threshold_override = None;
     }
 }
 
@@ -130,14 +139,15 @@ pub fn load_ops_config(out_dir: &Path) -> anyhow::Result<OpsConfig> {
     let mut cfg: OpsConfig = serde_json::from_str(&text)
         .with_context(|| format!("parsing ops config {}", path.display()))?;
     normalize_excluded(&mut cfg.excluded_agents);
-    normalize_stale_threshold(&mut cfg.stale_threshold_override);
+    normalize_stale_threshold(&mut cfg);
     Ok(cfg)
 }
 
 pub fn save_ops_config(out_dir: &Path, cfg: &OpsConfig) -> anyhow::Result<()> {
     let mut normalized = cfg.clone();
     normalize_excluded(&mut normalized.excluded_agents);
-    normalize_stale_threshold(&mut normalized.stale_threshold_override);
+    normalize_stale_threshold(&mut normalized);
+    normalized.version = OPS_CONFIG_VERSION;
     normalized.updated_at = utc_now_rfc3339();
     atomic_write_json(&ops_config_path(out_dir), &normalized)
 }
