@@ -571,6 +571,7 @@ pub fn codex_freshness_token(path: &Path) -> Option<u64> {
 fn codex_header_thread_ids(path: &Path) -> Vec<String> {
     use std::io::BufRead as _;
     const HEADER_LINES: usize = 16;
+    const HEADER_LINE_CAP: usize = 1024 * 1024;
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -583,8 +584,24 @@ fn codex_header_thread_ids(path: &Path) -> Vec<String> {
         } else {
             Box::new(std::io::BufReader::new(file))
         };
+    let mut reader = reader;
     let mut ids = Vec::new();
-    for line in reader.split(b'\n').take(HEADER_LINES).map_while(Result::ok) {
+    let mut line = Vec::new();
+    for _ in 0..HEADER_LINES {
+        line.clear();
+        let limit = u64::try_from(HEADER_LINE_CAP).unwrap_or(u64::MAX) + 1;
+        match std::io::Read::take(&mut reader, limit).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A line past the cap is large tool output, not a header: pass over it unkept,
+        // as the parser does with lines past `MAX_LINE`.
+        if line.len() > HEADER_LINE_CAP && line.last() != Some(&b'\n') {
+            if !super::skip_rest_of_line(&mut reader).unwrap_or(false) {
+                break;
+            }
+            continue;
+        }
         let Ok(rec) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
@@ -1744,6 +1761,19 @@ mod tests {
                 .as_deref(),
             Some("renamed")
         );
+    }
+
+    #[test]
+    fn an_oversized_early_line_is_skipped_and_the_header_after_it_still_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        let big = format!(
+            "{{\"type\":\"response_item\",\"pad\":\"{}\"}}",
+            "x".repeat(2 * 1024 * 1024)
+        );
+        let meta = r#"{"type":"session_meta","payload":{"id":"after-big"}}"#;
+        std::fs::write(&path, format!("{big}\n{meta}\n")).unwrap();
+        assert_eq!(codex_header_thread_ids(&path), ["after-big"]);
     }
 
     #[test]
