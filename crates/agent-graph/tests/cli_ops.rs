@@ -1673,3 +1673,67 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+#[test]
+fn config_show_prints_the_stale_threshold_in_force() {
+    let tmp = tempdir().unwrap();
+    let out = tmp.path().to_str().unwrap();
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    let show = || {
+        let o = Command::new(bin)
+            .args(["config", "show", "--out", out])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+
+    let default = show();
+    assert_eq!(
+        default["stale_threshold_secs"],
+        agent_graph_core::ops::DEFAULT_STALE_THRESHOLD_SECS
+    );
+    assert_eq!(default["stale_threshold_is_default"], true);
+
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "1200", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let chosen = show();
+    assert_eq!(chosen["stale_threshold_secs"], 1200);
+    assert_eq!(chosen["stale_threshold_is_default"], false);
+
+    // 900 was the old default, but chosen on this build it is kept.
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "900", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    assert_eq!(show()["stale_threshold_secs"], 900);
+}
+
+#[test]
+fn set_stale_threshold_900_on_an_older_config_file_is_kept() {
+    let tmp = tempdir().unwrap();
+    let out = tmp.path().to_str().unwrap();
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    // An ops.json from a build before version 1, with the old default saved in it.
+    std::fs::write(
+        tmp.path().join("ops.json"),
+        r#"{"excluded_agents":[],"stale_threshold_secs":900,"redaction_mode":"full","updated_at":""}"#,
+    )
+    .unwrap();
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "900", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let o = Command::new(bin)
+        .args(["config", "show", "--out", out])
+        .output()
+        .unwrap();
+    let shown: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(shown["stale_threshold_secs"], 900);
+    assert_eq!(shown["stale_threshold_is_default"], false);
+}

@@ -877,3 +877,70 @@ fn refresh_index_without_embedder_preserves_cached_embeddings() {
     assert_eq!(second.embedded_docs, 1);
     assert_eq!(second.embedder_model, "mock-embed-v1");
 }
+
+#[test]
+fn the_default_stale_threshold_outlasts_one_scheduled_refresh_interval() {
+    // `status` should not report a graph as stale between two scheduled refreshes:
+    // only once a refresh is missed or fails.
+    let interval_secs =
+        u64::from(agent_graph_core::hooks_install::HooksInstallOptions::default().interval_minutes)
+            * 60;
+    let threshold = agent_graph_core::ops::DEFAULT_STALE_THRESHOLD_SECS;
+    assert!(
+        threshold > interval_secs,
+        "{threshold}s <= {interval_secs}s"
+    );
+    assert!(
+        threshold < 2 * interval_secs,
+        "one missed refresh must still be flagged"
+    );
+}
+
+#[test]
+fn a_saved_old_default_threshold_is_read_as_the_new_default() {
+    use agent_graph_core::ops::{
+        DEFAULT_STALE_THRESHOLD_SECS, OpsConfig, load_ops_config, ops_config_path, save_ops_config,
+    };
+    let tmp = tempdir().unwrap();
+    let out = tmp.path();
+
+    // `config set-redaction` on an older build wrote the old default with it.
+    std::fs::write(
+        ops_config_path(out),
+        r#"{"excluded_agents":[],"stale_threshold_secs":900,"redaction_mode":"off","updated_at":""}"#,
+    )
+    .unwrap();
+    let cfg = load_ops_config(out).unwrap();
+    assert_eq!(cfg.stale_threshold_override, None);
+    assert_eq!(cfg.stale_threshold_secs(), DEFAULT_STALE_THRESHOLD_SECS);
+
+    // Saving a config with no override leaves the key out, so the default can move.
+    save_ops_config(out, &cfg).unwrap();
+    let saved = std::fs::read_to_string(ops_config_path(out)).unwrap();
+    assert!(!saved.contains("stale_threshold_secs"), "{saved}");
+
+    // A threshold someone chose survives a save and a load.
+    let chosen = OpsConfig {
+        stale_threshold_override: Some(1_200),
+        ..cfg
+    };
+    save_ops_config(out, &chosen).unwrap();
+    assert_eq!(load_ops_config(out).unwrap().stale_threshold_secs(), 1_200);
+}
+
+#[test]
+fn a_900_threshold_set_on_this_build_is_kept() {
+    use agent_graph_core::ops::{OpsConfig, load_ops_config, save_ops_config};
+    let tmp = tempdir().unwrap();
+    let out = tmp.path();
+    let chosen = OpsConfig {
+        stale_threshold_override: Some(900),
+        ..OpsConfig::default()
+    };
+    save_ops_config(out, &chosen).unwrap();
+    let loaded = load_ops_config(out).unwrap();
+    assert_eq!(loaded.stale_threshold_secs(), 900);
+    // And it survives another save, such as `config set-redaction`.
+    save_ops_config(out, &loaded).unwrap();
+    assert_eq!(load_ops_config(out).unwrap().stale_threshold_secs(), 900);
+}
