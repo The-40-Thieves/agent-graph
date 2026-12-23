@@ -22,6 +22,10 @@ pub struct FileEntry {
     pub size: u64,
     pub mtime_ns: i128,
     pub sessions: Vec<String>,
+    /// [`freshness_token_for_agent`] when the file was parsed: state outside the file that
+    /// its parse read. Absent for adapters that read nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_token: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pruned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +248,12 @@ pub fn stat_entry_for_agent(agent: &str, path: &Path) -> Option<(u64, i128)> {
     stat_entry_with_deps(path, &deps)
 }
 
+/// The adapter's [`crate::adapters::Adapter::freshness_token`] for `path`.
+#[must_use]
+pub fn freshness_token_for_agent(agent: &str, path: &Path) -> Option<u64> {
+    crate::adapters::adapter(agent).and_then(|a| a.freshness_token(path))
+}
+
 fn list_files_for_agent_with_env(
     agent: &str,
     roots: &BTreeMap<String, PathBuf>,
@@ -364,6 +374,7 @@ pub fn build_plan_with_env(
             if let Some(entry) = prior
                 && entry.size == size
                 && entry.mtime_ns == mtime_ns
+                && entry.dep_token == freshness_token_for_agent(&agent, &path)
             {
                 plan.unchanged += 1;
                 continue;
@@ -648,6 +659,7 @@ mod tests {
     #[test]
     fn file_entry_round_trips_negative_mtime_ns() {
         let entry = FileEntry {
+            dep_token: None,
             agent: "codex".to_string(),
             size: 42,
             mtime_ns: -9_876_543_210,
@@ -669,6 +681,7 @@ mod tests {
         let empty = tmp.join("ag-empty.jsonl");
         let mirrored = tmp.join("ag-mirrored.jsonl");
         let entry = |agent: &str, sessions: &[&str]| FileEntry {
+            dep_token: None,
             agent: agent.to_string(),
             size: 1,
             mtime_ns: 1,
@@ -729,6 +742,7 @@ mod tests {
         let files = BTreeMap::from([(
             manifest_key(&gone),
             FileEntry {
+                dep_token: None,
                 agent: "claude_code".to_string(),
                 size: 1,
                 mtime_ns: 1,

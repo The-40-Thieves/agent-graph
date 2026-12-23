@@ -1,7 +1,7 @@
 use agent_graph_core::adapters::parse_agent_file;
 use agent_graph_core::manifest::{
-    FileEntry, Manifest, build_plan, history_at_risk, load_manifest, manifest_key, merge_files,
-    stat_entry, write_manifest,
+    FileEntry, Manifest, build_plan, freshness_token_for_agent, history_at_risk, load_manifest,
+    manifest_key, merge_files, stat_entry, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mirror::{
     GapState, capture_file, compute_gaps, load_mirror_index, materialize_snapshot,
@@ -109,6 +109,7 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
         files1.insert(
             manifest_key(p),
             FileEntry {
+                dep_token: None,
                 agent: "codex".to_string(),
                 size: sz,
                 mtime_ns: mt,
@@ -170,6 +171,7 @@ fn incremental_keeps_pruned_history_and_migrates_v1_to_v2() {
         parsed2.insert(
             manifest_key(p),
             FileEntry {
+                dep_token: None,
                 agent: "codex".to_string(),
                 size: sz,
                 mtime_ns: mt,
@@ -368,4 +370,92 @@ fn archive_rebuild_after_source_delete_matches_original_db_via_except() {
         diffs.is_empty(),
         "archive rebuild differed from orig: {diffs:?}"
     );
+}
+
+#[test]
+fn a_state_db_rename_alone_re_reads_the_codex_rollout() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("codex");
+    let uuid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let dir = root.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rollout = dir.join(format!("rollout-2026-11-01T00-00-00-{uuid}.jsonl"));
+    // The header, the file name and the state row all carry the same thread id, as Codex
+    // writes them, so the parse picks the row up.
+    let body = make_codex_fixture("a", "src/a.rs", 2).replace("thread-a", uuid);
+    std::fs::write(&rollout, body).unwrap();
+    let title = || {
+        parse_agent_file("codex", &rollout, TextMode::CompatPreview)
+            .unwrap()
+            .sessions[0]
+            .title
+            .clone()
+    };
+    let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, git_branch TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, '', 'first title', 'main')",
+        [uuid],
+    )
+    .unwrap();
+
+    let agents = vec!["codex".to_string()];
+    let roots = BTreeMap::from([("codex".to_string(), root.clone())]);
+    let fp = "fp".to_string();
+    let record = || {
+        let (size, mtime_ns) = stat_entry_for_agent("codex", &rollout).unwrap();
+        Manifest {
+            version: 1,
+            text_mode: "compat-preview".to_string(),
+            schema_fingerprint: fp.clone(),
+            derivation_version: DERIVATION_VERSION,
+            built_at: "2026-12-22T00:00:00Z".to_string(),
+            files: BTreeMap::from([(
+                manifest_key(&rollout),
+                FileEntry {
+                    agent: "codex".to_string(),
+                    size,
+                    mtime_ns,
+                    sessions: vec!["s".to_string()],
+                    dep_token: freshness_token_for_agent("codex", &rollout),
+                    pruned: None,
+                    pruned_at: None,
+                },
+            )]),
+            ..Default::default()
+        }
+    };
+    let plan = |man: &Manifest| {
+        build_plan(
+            &agents,
+            &roots,
+            true,
+            true,
+            Some(man),
+            "compat-preview",
+            &fp,
+            DERIVATION_VERSION,
+            None,
+        )
+    };
+
+    assert_eq!(title().as_deref(), Some("first title"));
+    let man = record();
+    assert!(man.files.values().all(|e| e.dep_token.is_some()));
+    let p = plan(&man);
+    assert_eq!((p.changed, p.unchanged), (0, 1));
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    db.execute("UPDATE threads SET title = 'renamed' WHERE id = ?1", [uuid])
+        .unwrap();
+    let p = plan(&man);
+    assert_eq!(
+        (p.changed, p.unchanged),
+        (1, 0),
+        "the rollout file did not change, but its title in the state DB did"
+    );
+    assert_eq!(title().as_deref(), Some("renamed"));
 }
