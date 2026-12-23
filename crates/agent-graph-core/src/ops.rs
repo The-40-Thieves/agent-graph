@@ -114,12 +114,20 @@ impl OpsConfig {
     }
 }
 
-/// Drop a stored threshold that is really the default: 0, or a 900 in a file
-/// written before thresholds were stored only when set.
+/// Bring a config read from disk up to [`OPS_CONFIG_VERSION`]. In a file written
+/// before thresholds were stored only when set, a 900 is the old default. Only
+/// loading migrates, so a 900 set after the load is kept when it is saved.
+fn migrate_ops_config(cfg: &mut OpsConfig) {
+    if cfg.version < 1 && cfg.stale_threshold_override == Some(LEGACY_DEFAULT_STALE_THRESHOLD_SECS)
+    {
+        cfg.stale_threshold_override = None;
+    }
+    cfg.version = OPS_CONFIG_VERSION;
+}
+
+/// A stored threshold of 0 means the default.
 fn normalize_stale_threshold(cfg: &mut OpsConfig) {
-    let legacy_default = cfg.version < 1
-        && cfg.stale_threshold_override == Some(LEGACY_DEFAULT_STALE_THRESHOLD_SECS);
-    if legacy_default || cfg.stale_threshold_override == Some(0) {
+    if cfg.stale_threshold_override == Some(0) {
         cfg.stale_threshold_override = None;
     }
 }
@@ -139,6 +147,7 @@ pub fn load_ops_config(out_dir: &Path) -> anyhow::Result<OpsConfig> {
     let mut cfg: OpsConfig = serde_json::from_str(&text)
         .with_context(|| format!("parsing ops config {}", path.display()))?;
     normalize_excluded(&mut cfg.excluded_agents);
+    migrate_ops_config(&mut cfg);
     normalize_stale_threshold(&mut cfg);
     Ok(cfg)
 }

@@ -1712,3 +1712,28 @@ fn config_show_prints_the_stale_threshold_in_force() {
     assert!(set.success());
     assert_eq!(show()["stale_threshold_secs"], 900);
 }
+
+#[test]
+fn set_stale_threshold_900_on_an_older_config_file_is_kept() {
+    let tmp = tempdir().unwrap();
+    let out = tmp.path().to_str().unwrap();
+    let bin = env!("CARGO_BIN_EXE_agent-graph");
+    // An ops.json from a build before version 1, with the old default saved in it.
+    std::fs::write(
+        tmp.path().join("ops.json"),
+        r#"{"excluded_agents":[],"stale_threshold_secs":900,"redaction_mode":"full","updated_at":""}"#,
+    )
+    .unwrap();
+    let set = Command::new(bin)
+        .args(["config", "set-stale-threshold", "900", "--out", out])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let o = Command::new(bin)
+        .args(["config", "show", "--out", out])
+        .output()
+        .unwrap();
+    let shown: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(shown["stale_threshold_secs"], 900);
+    assert_eq!(shown["stale_threshold_is_default"], false);
+}
