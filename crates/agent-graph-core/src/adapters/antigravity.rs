@@ -531,6 +531,7 @@ pub fn parse_antigravity(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         );
 
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: agent.to_string(),

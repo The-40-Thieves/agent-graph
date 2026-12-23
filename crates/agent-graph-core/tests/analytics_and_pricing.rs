@@ -204,6 +204,7 @@ fn layered_pricing_resolves_all_five_layers_and_stamps_duckdb() {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-p1".to_string(),
                 session_id: "s-price-1".to_string(),
                 agent: AGENT_CODEX.to_string(),
@@ -219,6 +220,7 @@ fn layered_pricing_resolves_all_five_layers_and_stamps_duckdb() {
                 usage: Some(codex_usage),
             },
             StepRow {
+                model: None,
                 step_id: "st-p2".to_string(),
                 session_id: "s-unpriced".to_string(),
                 agent: AGENT_HERMES.to_string(),
@@ -395,6 +397,7 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-c1".to_string(),
                 session_id: "s-claude-main".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -410,6 +413,7 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-c2".to_string(),
                 session_id: "s-claude-main".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -431,6 +435,7 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "st-ag1".to_string(),
                 session_id: "s-antigrav".to_string(),
                 agent: AGENT_ANTIGRAVITY.to_string(),
@@ -446,6 +451,7 @@ fn scorecard_reports_na_with_reasons_and_digest_and_mcp_analytics() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-denied-1".to_string(),
                 session_id: "s-denied".to_string(),
                 agent: AGENT_CODEX.to_string(),
@@ -711,6 +717,7 @@ fn codex_mini_fallback_rate_precedes_gpt5_and_normalized_cache_avoids_double_cou
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "cx-s1".to_string(),
                 session_id: "cx-norm".to_string(),
                 agent: AGENT_CODEX.to_string(),
@@ -732,6 +739,7 @@ fn codex_mini_fallback_rate_precedes_gpt5_and_normalized_cache_avoids_double_cou
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "cl-s1".to_string(),
                 session_id: "cl-norm".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -804,6 +812,7 @@ fn incremental_replace_clears_stale_session_model_when_replaced_without_model() 
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "s-mod:0".to_string(),
             session_id: "s-mod".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -850,6 +859,7 @@ fn incremental_replace_clears_stale_session_model_when_replaced_without_model() 
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "s-mod:0".to_string(),
             session_id: "s-mod".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -890,4 +900,81 @@ fn incremental_replace_clears_stale_session_model_when_replaced_without_model() 
         )
         .unwrap();
     assert_eq!(src.as_deref(), Some("unpriced"));
+}
+
+#[test]
+fn a_steps_own_model_prices_it_before_the_sessions_model() {
+    let tmp = tempdir().unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 12, 22)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let million = TokenUsage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(1_000_000),
+        cache_write_tokens: None,
+        cache_read_tokens: Some(0),
+        ..Default::default()
+    };
+    let step = |seq: i64, model: Option<&str>| StepRow {
+        model: model.map(ToString::to_string),
+        step_id: format!("oc-mixed:{seq}"),
+        session_id: "oc-mixed".to_string(),
+        agent: "opencode".to_string(),
+        seq,
+        prev_step_id: None,
+        native_id: None,
+        replay: false,
+        role: "assistant".to_string(),
+        kind: "opencode/assistant".to_string(),
+        ts: Some(ts),
+        text_len: 0,
+        text: None,
+        usage: Some(million),
+    };
+    let emit = Emit {
+        sessions: vec![SessionRow {
+            session_id: "oc-mixed".to_string(),
+            thread_id: None,
+            agent: "opencode".to_string(),
+            source_path: "/tmp/opencode.db".to_string(),
+            title: None,
+            started_at: Some(ts),
+            ended_at: Some(ts),
+            project: Some("/tmp/demo".to_string()),
+            project_key: Some(path_key("/tmp/demo")),
+            git_branch: None,
+            model: Some("gpt-5.1-codex-mini".to_string()),
+            parent_session_id: None,
+            is_subagent: false,
+            n_steps: 2,
+            n_tool_calls: 0,
+            cli_version: None,
+            source_pruned: false,
+            source_id: None,
+            source_kind: None,
+            workspace_original: None,
+        }],
+        steps: vec![step(0, None), step(1, Some("ollama/qwen3-coder"))],
+        ..Default::default()
+    };
+    let db_path = tmp.path().join("mixed.duckdb");
+    load_full(&db_path, &[emit], false).unwrap();
+
+    let con = Connection::open(&db_path).unwrap();
+    let mut stmt = con
+        .prepare("SELECT model, cost_source, cost_usd FROM steps ORDER BY seq")
+        .unwrap();
+    let rows: Vec<(Option<String>, Option<String>, Option<f64>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // The first step falls back to the session's model; the second is priced at its own.
+    assert_eq!(rows[0].0, None);
+    assert_eq!(rows[0].1.as_deref(), Some("family_fallback"));
+    assert!((rows[0].2.unwrap() - 7.50).abs() < 1e-6);
+    assert_eq!(rows[1].0.as_deref(), Some("ollama/qwen3-coder"));
+    assert_eq!(rows[1].1.as_deref(), Some("local_zero_rated"));
+    assert_eq!(rows[1].2, Some(0.0));
 }

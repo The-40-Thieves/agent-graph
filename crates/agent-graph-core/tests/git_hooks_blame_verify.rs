@@ -87,6 +87,7 @@ fn build_session_edit_emit(
         }],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: format!("st-{session_id}-user"),
                 session_id: session_id.to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -102,6 +103,7 @@ fn build_session_edit_emit(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: format!("st-{session_id}-asst"),
                 session_id: session_id.to_string(),
                 agent: AGENT_CLAUDE.to_string(),

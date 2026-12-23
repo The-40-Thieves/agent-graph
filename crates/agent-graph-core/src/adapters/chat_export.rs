@@ -161,6 +161,7 @@ fn parse_chatgpt_conv(
             &mut emit,
         );
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: AGENT_CHAT_EXPORT.to_string(),
@@ -265,6 +266,7 @@ fn parse_claude_ai_conv(
                 &mut emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_CHAT_EXPORT.to_string(),
@@ -406,6 +408,7 @@ fn parse_takeout_activities(
                 &mut emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_CHAT_EXPORT.to_string(),

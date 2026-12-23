@@ -186,6 +186,7 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-p0".to_string(),
                 session_id: "ui-parent".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -201,6 +202,7 @@ async fn local_ui_serves_assets_reader_analytics_and_file_graph_with_csp_and_red
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-p1".to_string(),
                 session_id: "ui-parent".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -519,6 +521,7 @@ async fn post_merge_graphify_regressions_exact_file_commit_match_and_redacted_ta
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-e1".to_string(),
             session_id: "ui-exact-sess".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -730,6 +733,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         };
         let text_len = text_str.len() as i64;
         steps.push(StepRow {
+            model: None,
             step_id: format!("st-dl-{seq}"),
             session_id: "ui-dl-sess".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -1052,6 +1056,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         }],
         steps: (1..=2_i64)
             .map(|seq| StepRow {
+                model: None,
                 step_id: format!("st-other-{seq}"),
                 session_id: "ui-other-sess".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -1073,6 +1078,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
         .map(|seq| {
             let text_str = format!("step body #{seq}");
             StepRow {
+                model: None,
                 step_id: format!("st-dl-{seq}"),
                 session_id: "ui-dl-sess".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -1162,6 +1168,7 @@ async fn web_ui_deeplink_around_seq_and_live_sse() {
     // Same/greater-row full rebuild alters db_generation -> triggers reset=true
     let rebuilt_steps: Vec<StepRow> = (1..=14_i64)
         .map(|seq| StepRow {
+            model: None,
             step_id: format!("st-rebuilt-{seq}"),
             session_id: "ui-dl-sess".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -1339,6 +1346,7 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
         }],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-v1".to_string(),
                 session_id: "ui-views-sess".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -1354,6 +1362,7 @@ async fn web_ui_lessons_skills_blame_and_ed25519_badges() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-v2".to_string(),
                 session_id: "ui-views-sess".to_string(),
                 agent: AGENT_CLAUDE.to_string(),

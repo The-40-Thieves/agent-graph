@@ -758,9 +758,15 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
         "NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::BIGINT, NULL::DOUBLE, NULL::VARCHAR"
             .to_string()
     };
+    let model_expr = if step_cols.contains("model") {
+        "model"
+    } else {
+        "NULL::VARCHAR"
+    };
     let step_sql = format!(
         "SELECT step_id, session_id, agent, seq, prev_step_id, native_id, \
-                coalesce(replay, FALSE), role, kind, ts, coalesce(text_len, 0)::BIGINT, text, {tok_expr} \
+                coalesce(replay, FALSE), role, kind, ts, coalesce(text_len, 0)::BIGINT, text, {tok_expr}, \
+                {model_expr} \
          FROM steps"
     );
     {
@@ -796,6 +802,7 @@ fn read_remote_emit(remote_db: &Path) -> anyhow::Result<Emit> {
                 None
             };
             emit.steps.push(StepRow {
+                model: r.get(18)?,
                 step_id: r.get(0)?,
                 session_id: r.get(1)?,
                 agent: r.get(2)?,

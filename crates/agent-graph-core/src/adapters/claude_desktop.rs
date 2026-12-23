@@ -151,6 +151,7 @@ pub fn parse_claude_desktop(path: &Path, text_mode: TextMode) -> std::io::Result
     let n_steps = i64::from(!summary_text.is_empty());
     if n_steps > 0 {
         emit.steps.push(StepRow {
+            model: None,
             step_id: format!("{session_id}:0"),
             session_id: session_id.clone(),
             agent: AGENT_CLAUDE_DESKTOP.to_string(),

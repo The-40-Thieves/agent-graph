@@ -52,6 +52,7 @@ fn seed(dir: &Path) -> PathBuf {
     let emit = Emit {
         sessions: vec![session("s-h", "claude"), session("s-e", "codex")],
         steps: vec![StepRow {
+            model: None,
             step_id: "s-h-st0".to_string(),
             session_id: "s-h".to_string(),
             agent: "claude".to_string(),

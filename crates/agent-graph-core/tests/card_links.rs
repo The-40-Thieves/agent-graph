@@ -49,6 +49,7 @@ fn session(id: &str, project: &str) -> SessionRow {
 
 fn user_step(session_id: &str, seq: i64, text: &str, at: i64) -> StepRow {
     StepRow {
+        model: None,
         step_id: format!("{session_id}-st{seq}"),
         session_id: session_id.to_string(),
         agent: "claude".to_string(),

@@ -197,6 +197,7 @@ fn seed_workspace_and_db(
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-0".to_string(),
                 session_id: "sess-a-main".to_string(),
                 agent: "claude".to_string(),
@@ -218,6 +219,7 @@ fn seed_workspace_and_db(
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "st-1".to_string(),
                 session_id: "sess-a-main".to_string(),
                 agent: "claude".to_string(),
@@ -233,6 +235,7 @@ fn seed_workspace_and_db(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-2".to_string(),
                 session_id: "sess-a-main".to_string(),
                 agent: "claude".to_string(),
@@ -254,6 +257,7 @@ fn seed_workspace_and_db(
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "st-5".to_string(),
                 session_id: "sess-a-main".to_string(),
                 agent: "claude".to_string(),
@@ -269,6 +273,7 @@ fn seed_workspace_and_db(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-10".to_string(),
                 session_id: "sess-a-main".to_string(),
                 agent: "claude".to_string(),
@@ -284,6 +289,7 @@ fn seed_workspace_and_db(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-s2-0".to_string(),
                 session_id: "sess-a-older".to_string(),
                 agent: "codex".to_string(),
@@ -305,6 +311,7 @@ fn seed_workspace_and_db(
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "st-s4-0".to_string(),
                 session_id: "sess-b-repo2".to_string(),
                 agent: "claude".to_string(),
@@ -326,6 +333,7 @@ fn seed_workspace_and_db(
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "st-s5-0".to_string(),
                 session_id: "sess-cross-leak".to_string(),
                 agent: "claude".to_string(),
@@ -1001,6 +1009,7 @@ fn test_large_session_windowing_memory_redaction_and_project_limit() {
     let mut steps = Vec::with_capacity(20_050);
     for seq in 0..20_050i64 {
         steps.push(StepRow {
+            model: None,
             step_id: format!("huge-{seq}"),
             session_id: "sess-huge".to_string(),
             agent: "claude".to_string(),
@@ -1270,6 +1279,7 @@ fn test_mcp_search_redacts_raw_secret_before_highlighting() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "sess-raw-secret:0".to_string(),
             session_id: "sess-raw-secret".to_string(),
             agent: "codex".to_string(),
@@ -1324,6 +1334,7 @@ fn test_mcp_search_scopes_roots_and_paginates_past_500_hits() {
     // 550 newer matching steps in unauthorized repo2
     for i in 0..550i64 {
         steps.push(StepRow {
+            model: None,
             step_id: format!("sess-b-repo2:{i}"),
             session_id: "sess-b-repo2".to_string(),
             agent: "claude".to_string(),
@@ -1342,6 +1353,7 @@ fn test_mcp_search_scopes_roots_and_paginates_past_500_hits() {
     // 520 older matching steps in authorized repo_a
     for i in 0..520i64 {
         steps.push(StepRow {
+            model: None,
             step_id: format!("sess-a-many:{i}"),
             session_id: "sess-a-many".to_string(),
             agent: "codex".to_string(),
@@ -1497,6 +1509,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
             {
                 let txt = "cargo test failed: missing feature".to_string();
                 StepRow {
+                    model: None,
                     step_id: "st-al-0".to_string(),
                     session_id: "sess-a-lesson".to_string(),
                     agent: "claude_code".to_string(),
@@ -1518,6 +1531,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
                     synthetic_secret()
                 );
                 StepRow {
+                    model: None,
                     step_id: "st-al-1".to_string(),
                     session_id: "sess-a-lesson".to_string(),
                     agent: "claude_code".to_string(),
@@ -1536,6 +1550,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
             {
                 let txt = "repo2 secret build error".to_string();
                 StepRow {
+                    model: None,
                     step_id: "st-bl-0".to_string(),
                     session_id: "sess-b-lesson".to_string(),
                     agent: "claude_code".to_string(),
@@ -1554,6 +1569,7 @@ fn test_mcp_brief_and_lessons_lifecycle_isolation() {
             {
                 let txt = "Fixed repo2 classified issue".to_string();
                 StepRow {
+                    model: None,
                     step_id: "st-bl-1".to_string(),
                     session_id: "sess-b-lesson".to_string(),
                     agent: "claude_code".to_string(),
@@ -2298,6 +2314,7 @@ fn test_mcp_subdirectory_git_isolation_handoff_lessons_and_brief_fields() {
             {
                 let txt = "Inspect public/lib.rs".to_string();
                 StepRow {
+                    model: None,
                     step_id: "st-pub-0".to_string(),
                     session_id: "sess-public".to_string(),
                     agent: "claude_code".to_string(),
@@ -2316,6 +2333,7 @@ fn test_mcp_subdirectory_git_isolation_handoff_lessons_and_brief_fields() {
             {
                 let txt = "Updated public module cleanly.".to_string();
                 StepRow {
+                    model: None,
                     step_id: "st-pub-1".to_string(),
                     session_id: "sess-public".to_string(),
                     agent: "claude_code".to_string(),

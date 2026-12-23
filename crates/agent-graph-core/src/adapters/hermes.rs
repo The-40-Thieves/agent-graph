@@ -411,6 +411,7 @@ pub fn parse_hermes(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             };
 
             sub.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_HERMES.to_string(),

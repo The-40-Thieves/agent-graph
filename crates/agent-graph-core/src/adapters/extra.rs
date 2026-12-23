@@ -457,12 +457,16 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             } else {
                 None
             };
-            if role == "assistant"
-                && let Some(model) = opencode_msg_model(&m.data)
-            {
-                last_model = Some(model);
+            let step_model = if role == "assistant" {
+                opencode_msg_model(&m.data)
+            } else {
+                None
+            };
+            if let Some(model) = &step_model {
+                last_model = Some(model.clone());
             }
             sub.steps.push(StepRow {
+                model: step_model,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_OPENCODE.to_string(),
@@ -568,6 +572,7 @@ pub fn parse_opencode(path: &Path, text_mode: TextMode) -> std::io::Result<Emit>
             let (stored, len) =
                 apply_text_policy(Some(title), text_mode, "system", false, &mut sub);
             sub.steps.push(StepRow {
+                model: None,
                 step_id,
                 session_id: session_id.clone(),
                 agent: AGENT_OPENCODE.to_string(),
@@ -793,6 +798,7 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
                 emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_COPILOT.to_string(),
@@ -879,6 +885,7 @@ pub fn parse_copilot(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> 
             &mut emit,
         );
         emit.steps.push(StepRow {
+            model: None,
             step_id: format!("{session_id}:0"),
             session_id: session_id.clone(),
             agent: AGENT_COPILOT.to_string(),
@@ -1035,6 +1042,7 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                     cost_source: None,
                 });
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_GEMINI_CLI.to_string(),
@@ -1257,6 +1265,7 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
         let txt = super::read_capped_to_string(path, super::MAX_SESSION_FILE_BYTES)?;
         let (stored, len) = apply_text_policy(Some(&txt), text_mode, "assistant", false, &mut emit);
         emit.steps.push(StepRow {
+            model: None,
             step_id: format!("{session_id}:0"),
             session_id: session_id.clone(),
             agent: agent.to_string(),
@@ -1312,6 +1321,7 @@ fn parse_generic_jsonl(agent: &str, path: &Path, text_mode: TextMode) -> std::io
                 emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: agent.to_string(),
@@ -1517,6 +1527,7 @@ impl CursorRun {
             emit,
         );
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: self.session_id.clone(),
             agent: AGENT_CURSOR.to_string(),
@@ -2043,6 +2054,7 @@ pub fn parse_qwen(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             emit,
         );
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: AGENT_QWEN.to_string(),
@@ -2424,6 +2436,37 @@ mod cursor_opencode_tests {
         assert_eq!(u.input_tokens, Some(1200));
         assert_eq!(u.output_tokens, Some(100));
         assert_eq!(u.cache_read_tokens, Some(800));
+    }
+
+    #[test]
+    fn opencode_assistant_steps_carry_their_own_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (id text PRIMARY KEY, directory text, model text,
+              time_created integer);
+            CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text,
+              seq integer, time_created integer, data text);
+            INSERT INTO session_v2 VALUES ('ses_m', '/w/r', NULL, 1);
+            INSERT INTO session_message VALUES ('m1', 'ses_m', 'user', 1, 1, '{"role":"user"}');
+            INSERT INTO session_message VALUES ('m2', 'ses_m', 'assistant', 2, 2,
+              '{"role":"assistant","modelID":"claude-x","providerID":"anthropic"}');
+            INSERT INTO session_message VALUES ('m3', 'ses_m', 'assistant', 3, 3,
+              '{"role":"assistant","modelID":"gpt-y","providerID":"openai"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let emit = parse_opencode(&db, TextMode::Raw).unwrap();
+        let models: Vec<Option<&str>> = emit.steps.iter().map(|s| s.model.as_deref()).collect();
+        assert_eq!(
+            models,
+            [None, Some("anthropic/claude-x"), Some("openai/gpt-y")]
+        );
+        assert_eq!(emit.sessions[0].model.as_deref(), Some("openai/gpt-y"));
     }
 
     #[test]

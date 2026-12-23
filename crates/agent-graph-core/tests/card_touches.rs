@@ -53,6 +53,7 @@ fn session(id: &str, project: &str) -> SessionRow {
 fn header_step(session_id: &str, board: &str) -> StepRow {
     let text = format!("caravanserai-card: C-1\ncaravanserai-board: {board}\n\nPick up the card.");
     StepRow {
+        model: None,
         step_id: format!("{session_id}-st0"),
         session_id: session_id.to_string(),
         agent: "claude".to_string(),

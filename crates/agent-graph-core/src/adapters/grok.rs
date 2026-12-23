@@ -231,6 +231,7 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_GROK.to_string(),
@@ -341,6 +342,7 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         emit,
                     );
                     emit.steps.push(StepRow {
+                        model: None,
                         step_id: step_id.clone(),
                         session_id: session_id.clone(),
                         agent: AGENT_GROK.to_string(),
@@ -450,6 +452,7 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     let (stored, len) =
                         apply_text_policy(Some(&summary), text_mode, "event", false, emit);
                     emit.steps.push(StepRow {
+                        model: None,
                         step_id: step_id.clone(),
                         session_id: session_id.clone(),
                         agent: AGENT_GROK.to_string(),
@@ -505,6 +508,7 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_GROK.to_string(),
@@ -543,6 +547,7 @@ pub fn parse_grok(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         let step_id = format!("{session_id}:0");
         let (stored, len) = apply_text_policy(Some(title), text_mode, "system", false, &mut emit);
         emit.steps.push(StepRow {
+            model: None,
             step_id,
             session_id: session_id.clone(),
             agent: AGENT_GROK.to_string(),
