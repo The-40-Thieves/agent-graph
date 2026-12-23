@@ -1022,13 +1022,17 @@ pub fn parse_gemini_cli(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
                 &mut emit,
             );
             // Gemini CLI records the API's `usageMetadata` as is: `input` is
-            // `promptTokenCount`, which includes `cached`, and `output` is
-            // `candidatesTokenCount`, which leaves out the billed `thoughts`.
+            // `promptTokenCount`, which includes `cached`, `tool` is the separately counted
+            // and billed `toolUsePromptTokenCount`, and `output` is `candidatesTokenCount`,
+            // which leaves out the billed `thoughts`.
             let usage = m
                 .get("tokens")
                 .and_then(Value::as_object)
                 .map(|u| TokenUsage {
-                    input_tokens: u.get("input").and_then(Value::as_i64),
+                    input_tokens: sum_present(
+                        u.get("input").and_then(Value::as_i64),
+                        u.get("tool").and_then(Value::as_i64),
+                    ),
                     output_tokens: match (
                         u.get("output").and_then(Value::as_i64),
                         u.get("thoughts").and_then(Value::as_i64),
@@ -1820,17 +1824,28 @@ pub fn parse_cursor(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
     Ok(emit)
 }
 
+/// The sum of two optional counts: `None` only when both are missing.
+fn sum_present(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+    }
+}
+
 /// Token counts from a Gemini-style `usageMetadata`, as the provider reports them: input
-/// includes cached tokens, as Codex's does, and output includes thinking tokens.
+/// includes cached tokens, as Codex's does, plus the tool-use prompt tokens (URL context,
+/// code execution) that the API counts outside `promptTokenCount` and bills as input, and
+/// output includes thinking tokens.
 fn gemini_usage(val: Option<&Value>) -> Option<TokenUsage> {
     let u = val.and_then(Value::as_object)?;
-    let input = u.get("promptTokenCount").and_then(Value::as_i64);
-    let candidates = u.get("candidatesTokenCount").and_then(Value::as_i64);
-    let thoughts = u.get("thoughtsTokenCount").and_then(Value::as_i64);
-    let output = match (candidates, thoughts) {
-        (None, None) => None,
-        (c, t) => Some(c.unwrap_or(0).saturating_add(t.unwrap_or(0))),
-    };
+    let input = sum_present(
+        u.get("promptTokenCount").and_then(Value::as_i64),
+        u.get("toolUsePromptTokenCount").and_then(Value::as_i64),
+    );
+    let output = sum_present(
+        u.get("candidatesTokenCount").and_then(Value::as_i64),
+        u.get("thoughtsTokenCount").and_then(Value::as_i64),
+    );
     let cache_read = u.get("cachedContentTokenCount").and_then(Value::as_i64);
     if input.is_none() && output.is_none() && cache_read.is_none() {
         return None;
@@ -2436,6 +2451,36 @@ mod cursor_opencode_tests {
         assert_eq!(u.input_tokens, Some(1200));
         assert_eq!(u.output_tokens, Some(100));
         assert_eq!(u.cache_read_tokens, Some(800));
+    }
+
+    #[test]
+    fn gemini_tool_use_prompt_tokens_count_as_input() {
+        // Google's URL-context example: total = prompt + tool-use + thoughts + candidates.
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("hash").join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let file = chats.join("session-1.json");
+        std::fs::write(
+            &file,
+            r#"{"sessionId":"s1","startTime":"2026-12-22T10:00:00Z","messages":[
+              {"id":"u1","type":"user","timestamp":"2026-12-22T10:00:00Z","content":"read this url"},
+              {"id":"g1","type":"gemini","timestamp":"2026-12-22T10:00:05Z","content":"done",
+               "tokens":{"input":27,"output":45,"cached":0,"thoughts":31,"tool":10309,"total":10412}}]}"#,
+        )
+        .unwrap();
+        let emit = parse_gemini_cli(&file, TextMode::Raw).unwrap();
+        let u = emit.steps.iter().find_map(|s| s.usage).unwrap();
+        assert_eq!(u.input_tokens, Some(10_336));
+        assert_eq!(u.output_tokens, Some(76));
+
+        let meta = serde_json::json!({"promptTokenCount": 27, "toolUsePromptTokenCount": 10309,
+            "thoughtsTokenCount": 31, "candidatesTokenCount": 45, "totalTokenCount": 10412});
+        let u = gemini_usage(Some(&meta)).unwrap();
+        assert_eq!(u.input_tokens, Some(10_336));
+        assert_eq!(u.output_tokens, Some(76));
+        // A response with only tool-use tokens still has usage.
+        let u = gemini_usage(Some(&serde_json::json!({"toolUsePromptTokenCount": 5}))).unwrap();
+        assert_eq!(u.input_tokens, Some(5));
     }
 
     #[test]

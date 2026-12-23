@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 ///    antigravity, zed, aider and cline (THE-2090).
 /// 6: Gemini CLI output tokens include the `thoughts` tokens it records separately.
 /// 7: steps record their own model where the transcript has one per message (OpenCode).
-pub const DERIVATION_VERSION: i64 = 7;
+/// 8: Gemini-style input tokens include the tool-use prompt tokens the API bills as input.
+pub const DERIVATION_VERSION: i64 = 8;
 
 /// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
 pub const SCHEMA_VERSION_PARITY: u32 = 1;
