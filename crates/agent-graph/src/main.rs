@@ -43,9 +43,9 @@ use agent_graph_core::mirror::{
     quarantine_file, save_mirror_index_and_release, verify_all,
 };
 use agent_graph_core::ops::{
-    CheckSeverity, OpsConfig, apply_repair_plan, compute_health, exclude_agent, include_agent,
-    load_ops_config, maybe_spawn_stale_refresh, run_doctor, run_selftest, save_ops_config,
-    validate_agent_name, write_repair_plan,
+    CheckSeverity, DEFAULT_STALE_THRESHOLD_SECS, OpsConfig, apply_repair_plan, compute_health,
+    exclude_agent, include_agent, load_ops_config, maybe_spawn_stale_refresh, run_doctor,
+    run_selftest, save_ops_config, validate_agent_name, write_repair_plan,
 };
 use agent_graph_core::paths::{normalize_path, path_key, take_path_extraction_gaps};
 use agent_graph_core::provenance::{

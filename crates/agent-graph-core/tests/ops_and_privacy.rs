@@ -877,3 +877,21 @@ fn refresh_index_without_embedder_preserves_cached_embeddings() {
     assert_eq!(second.embedded_docs, 1);
     assert_eq!(second.embedder_model, "mock-embed-v1");
 }
+
+#[test]
+fn the_default_stale_threshold_outlasts_one_scheduled_refresh_interval() {
+    // `status` should not report a graph as stale between two scheduled refreshes:
+    // only once a refresh is missed or fails.
+    let interval_secs =
+        u64::from(agent_graph_core::hooks_install::HooksInstallOptions::default().interval_minutes)
+            * 60;
+    let threshold = agent_graph_core::ops::DEFAULT_STALE_THRESHOLD_SECS;
+    assert!(
+        threshold > interval_secs,
+        "{threshold}s <= {interval_secs}s"
+    );
+    assert!(
+        threshold < 2 * interval_secs,
+        "one missed refresh must still be flagged"
+    );
+}

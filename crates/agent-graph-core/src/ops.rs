@@ -36,7 +36,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-pub const DEFAULT_STALE_THRESHOLD_SECS: u64 = 900;
+/// How old the graph may get before `status` calls it stale: one hourly refresh
+/// interval (the scheduler default) plus 30 minutes for the run itself, so only a
+/// missed or failed refresh is flagged.
+pub const DEFAULT_STALE_THRESHOLD_SECS: u64 = 90 * 60;
 pub const STALE_REFRESH_COOLDOWN_SECS: u64 = 60;
 
 fn utc_now_rfc3339() -> String {

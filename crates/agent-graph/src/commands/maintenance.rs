@@ -60,7 +60,7 @@ pub(crate) enum ConfigCommands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Set stale-threshold duration in seconds (default 900).
+    /// Set stale-threshold duration in seconds (default 5400, for the hourly refresh).
     SetStaleThreshold {
         secs: u64,
         #[arg(long)]
