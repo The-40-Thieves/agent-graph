@@ -30,9 +30,9 @@ use agent_graph_core::inventory::{
     write_plur_candidates,
 };
 use agent_graph_core::manifest::{
-    FileEntry, Manifest, Plan, build_plan_with_options, default_agents, history_at_risk,
-    history_at_risk_for_source, history_at_risk_without_db, load_manifest, manifest_key,
-    merge_files, os_path_key, stat_entry_for_agent, write_manifest,
+    FileEntry, Manifest, Plan, build_plan_with_options, default_agents, freshness_token_for_agent,
+    history_at_risk, history_at_risk_for_source, history_at_risk_without_db, load_manifest,
+    manifest_key, merge_files, os_path_key, stat_entry_for_agent, write_manifest,
 };
 use agent_graph_core::mcp_service::{
     BudgetOptions, CardTouchesRequest, GetSessionRequest, McpService,

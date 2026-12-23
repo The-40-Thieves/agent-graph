@@ -565,6 +565,9 @@ pub(crate) fn fill_from_mirror(
                         size: snap.size,
                         mtime_ns: snap.mtime_ns,
                         sessions: sess_ids,
+                        // A snapshot was parsed, not the live file, and the live dependency state may be
+                        // newer than it; no token makes the next live extract read the file again.
+                        dep_token: None,
                         pruned: if on_disk { None } else { Some(true) },
                         pruned_at: if on_disk { None } else { Some(pruned_at) },
                     },
@@ -889,6 +892,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
 
         for (idx, path) in files.iter().enumerate() {
             let fresh = stat_entry_for_agent(agent, path);
+            let fresh_token = freshness_token_for_agent(agent, path);
             let key = manifest_key(path);
             match parse_agent_file(agent, path, text_mode) {
                 Ok(mut emit) => {
@@ -940,6 +944,7 @@ pub(crate) fn run_extract(args: ExtractArgs) -> anyhow::Result<ExitCode> {
                                 size,
                                 mtime_ns,
                                 sessions: sess_ids,
+                                dep_token: fresh_token,
                                 pruned: None,
                                 pruned_at: None,
                             },
@@ -1456,6 +1461,9 @@ pub(crate) fn run_extract_from_archive(
                             size: snap.size,
                             mtime_ns: snap.mtime_ns,
                             sessions: sess_ids,
+                            // A snapshot was parsed, not the live file, and the live dependency state may be
+                            // newer than it; no token makes the next live extract read the file again.
+                            dep_token: None,
                             pruned: if on_disk { None } else { Some(true) },
                             pruned_at: if on_disk { None } else { Some(now.clone()) },
                         },

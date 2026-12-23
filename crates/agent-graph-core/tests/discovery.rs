@@ -414,6 +414,7 @@ fn offline_auto_detected_root_reports_source_unavailable_without_pruning_across_
         files.insert(
             manifest_key(p),
             FileEntry {
+                dep_token: None,
                 agent: AGENT_CLAUDE.to_string(),
                 size: 3,
                 mtime_ns: 1,
@@ -547,6 +548,7 @@ fn discovery_normalizes_missing_dotdot_missing_configured_root_and_outside_root_
         files.insert(
             manifest_key(p),
             FileEntry {
+                dep_token: None,
                 agent: AGENT_CLAUDE.to_string(),
                 size: 3,
                 mtime_ns: 1,

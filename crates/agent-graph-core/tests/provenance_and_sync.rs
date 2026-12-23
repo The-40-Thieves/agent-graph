@@ -1097,6 +1097,7 @@ fn test_incremental_plan_invalidates_when_provenance_settings_change() {
             size: meta.len(),
             mtime_ns: 0,
             sessions: vec!["s1".to_string()],
+            dep_token: None,
             pruned: None,
             pruned_at: None,
         },
