@@ -127,6 +127,7 @@ fn build_fixture_emit(
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-0".to_string(),
                 session_id: "sess-claude-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -142,6 +143,7 @@ fn build_fixture_emit(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-1".to_string(),
                 session_id: "sess-claude-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -157,6 +159,7 @@ fn build_fixture_emit(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-2".to_string(),
                 session_id: "sess-claude-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -1169,6 +1172,7 @@ fn graphify_regressions_pbkdf2_bounds_annotation_errors_and_metadata_redaction()
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-m1".to_string(),
             session_id: "sess-meta-secret".to_string(),
             agent: AGENT_CLAUDE.to_string(),

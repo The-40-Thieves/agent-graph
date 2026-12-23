@@ -70,6 +70,7 @@ fn explicit_redaction_mode_persists_and_rotation_report_has_zero_raw_secrets() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-priv-1".to_string(),
             session_id: "s-priv-1".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -226,6 +227,7 @@ fn export_and_pack_redaction_is_independent_of_storage_policy() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-raw-1".to_string(),
             session_id: "s-raw-1".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -508,6 +510,7 @@ fn doctor_is_read_only_and_apply_plan_requires_matching_fingerprint() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-doc-1".to_string(),
             session_id: "s-doc-1".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -749,6 +752,7 @@ fn apply_repair_plan_rejects_mismatched_out_dir() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: format!("st-{sid}"),
             session_id: sid.to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -843,6 +847,7 @@ fn refresh_index_without_embedder_preserves_cached_embeddings() {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-emb-1".to_string(),
             session_id: "s-emb-1".to_string(),
             agent: AGENT_CLAUDE.to_string(),

@@ -81,7 +81,8 @@
           "output_tokens": 140,
           "cache_write_tokens": null,
           "cache_read_tokens": null
-        }
+        },
+        "model": "anthropic/claude-sonnet-4-5"
       },
       {
         "step_id": "<step-7>",
@@ -116,7 +117,8 @@
           "output_tokens": 610,
           "cache_write_tokens": 900,
           "cache_read_tokens": 18200
-        }
+        },
+        "model": "anthropic/claude-sonnet-4-5"
       }
     ],
     "tool_calls": [

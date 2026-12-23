@@ -92,6 +92,7 @@ fn session(sid: &str, text: &str) -> Emit {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: format!("{sid}-step-1"),
             session_id: sid.to_string(),
             agent: "codex".to_string(),

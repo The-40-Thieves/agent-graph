@@ -759,6 +759,7 @@ pub fn schema_columns(
         steps.insert("cache_read_tokens", "BIGINT");
         steps.insert("cost_usd", "DOUBLE");
         steps.insert("cost_source", "VARCHAR");
+        steps.insert("model", "VARCHAR");
     }
 
     let tool_calls = BTreeMap::from([
@@ -887,7 +888,7 @@ fn create_tables(con: &Connection, schema_v1: bool) -> anyhow::Result<()> {
     let steps_extra = if schema_v1 {
         ""
     } else {
-        ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT,\n            cost_usd DOUBLE,\n            cost_source VARCHAR"
+        ",\n            input_tokens BIGINT,\n            output_tokens BIGINT,\n            cache_write_tokens BIGINT,\n            cache_read_tokens BIGINT,\n            cost_usd DOUBLE,\n            cost_source VARCHAR,\n            model VARCHAR"
     };
     let touches_extra = if schema_v1 {
         ""
@@ -1170,7 +1171,7 @@ fn append_step_row(
         let (cost_usd, cost_source) = if u.cost_source.is_some() {
             (u.cost_usd, u.cost_source)
         } else {
-            let res = catalog.resolve_cost(session_model, &r.agent, &u);
+            let res = catalog.resolve_cost(r.model.as_deref().or(session_model), &r.agent, &u);
             (res.cost_usd, res.cost_source)
         };
         vals.push(opt_i64_value(u.input_tokens));
@@ -1179,6 +1180,7 @@ fn append_step_row(
         vals.push(opt_i64_value(u.cache_read_tokens));
         vals.push(opt_f64_value(cost_usd));
         vals.push(opt_str_value(cost_source.map(CostSource::as_str)));
+        vals.push(opt_str_value(r.model.as_deref()));
     }
     app.append_row(duckdb::appender_params_from_iter(vals))?;
     Ok(())
@@ -2123,6 +2125,7 @@ pub fn migrate_in_place(db_path: &Path) -> anyhow::Result<TableCounts> {
         ("cache_read_tokens", "BIGINT"),
         ("cost_usd", "DOUBLE"),
         ("cost_source", "VARCHAR"),
+        ("model", "VARCHAR"),
     ] {
         if !step_cols.contains(col) {
             con.execute_batch(&format!("ALTER TABLE steps ADD COLUMN {col} {ty}"))?;

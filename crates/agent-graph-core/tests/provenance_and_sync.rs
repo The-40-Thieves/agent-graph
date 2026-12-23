@@ -184,6 +184,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "pc-st-1".to_string(),
                 session_id: "pc-sess-1".to_string(),
                 agent: "claude".to_string(),
@@ -205,6 +206,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "pc-st-2".to_string(),
                 session_id: "pc-local-only".to_string(),
                 agent: "codex".to_string(),
@@ -301,6 +303,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "remote-st-1".to_string(),
                 session_id: "remote-sess-1".to_string(),
                 agent: "codex".to_string(),
@@ -322,6 +325,7 @@ fn test_cross_machine_path_mapping_additive_sync_and_mcp_source_filters() {
                 }),
             },
             StepRow {
+                model: None,
                 step_id: "remote-st-2".to_string(),
                 session_id: "remote-extra-sess".to_string(),
                 agent: "codex".to_string(),
@@ -845,6 +849,7 @@ fn test_multi_hop_pull_preserves_original_canonical_source_id() {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "c-st-1".to_string(),
                 session_id: "sess-c".to_string(),
                 agent: "claude".to_string(),
@@ -860,6 +865,7 @@ fn test_multi_hop_pull_preserves_original_canonical_source_id() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "b-st-1".to_string(),
                 session_id: "sess-b".to_string(),
                 agent: "codex".to_string(),
@@ -1361,6 +1367,7 @@ fn test_ducklake_config_validation_redaction_and_dry_run_push_pull() {
             },
         ],
         steps: vec![StepRow {
+            model: None,
             step_id: "dl-s1:0".to_string(),
             session_id: "dl-s1".to_string(),
             agent: "claude_code".to_string(),

@@ -116,6 +116,7 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
         }],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-sk-1".to_string(),
                 session_id: "s-sk-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -131,6 +132,7 @@ fn skills_inventory_dedups_shared_attributes_plugins_pins_and_missing_unused() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-sk-2".to_string(),
                 session_id: "s-sk-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -366,6 +368,7 @@ fn memory_inventory_and_search_content_filters_with_redaction_and_session_links(
             },
         ],
         steps: vec![StepRow {
+            model: None,
             step_id: "st-tr-1".to_string(),
             session_id: "sess-instr-edit".to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -702,6 +705,7 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
         }],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-les-1".to_string(),
                 session_id: "sess-les-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -717,6 +721,7 @@ fn lessons_mining_extracts_redacted_candidates_and_writes_plur_jsonl() {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-les-2".to_string(),
                 session_id: "sess-les-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),

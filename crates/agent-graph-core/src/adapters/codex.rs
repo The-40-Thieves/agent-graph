@@ -321,6 +321,7 @@ pub fn parse_codex(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
         };
 
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: agent.to_string(),
@@ -1104,6 +1105,7 @@ fn parse_codex_thread_history(path: &Path, text_mode: TextMode) -> std::io::Resu
                 &mut sub_emit,
             );
             sub_emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_CODEX.to_string(),
@@ -1431,6 +1433,7 @@ fn parse_codex_state_db(path: &Path, text_mode: TextMode) -> std::io::Result<Emi
         let n_steps = i64::from(!body.is_empty());
         if n_steps > 0 {
             out.steps.push(StepRow {
+                model: None,
                 step_id: format!("{session_id}:0"),
                 session_id: session_id.clone(),
                 agent: AGENT_CODEX.to_string(),
@@ -1574,6 +1577,7 @@ fn parse_codex_catalog_db(path: &Path, text_mode: TextMode) -> std::io::Result<E
         let n_steps = i64::from(!body.is_empty());
         if n_steps > 0 {
             out.steps.push(StepRow {
+                model: None,
                 step_id: format!("{session_id}:0"),
                 session_id: session_id.clone(),
                 agent: AGENT_CODEX.to_string(),

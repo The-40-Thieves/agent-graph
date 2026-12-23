@@ -253,6 +253,7 @@ pub fn parse_claude_code(path: &Path, text_mode: TextMode) -> std::io::Result<Em
         let usage = extract_usage(message);
 
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: agent.to_string(),

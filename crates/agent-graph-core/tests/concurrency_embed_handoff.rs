@@ -51,6 +51,7 @@ fn make_simple_emit(sid: &str, text: &str) -> Emit {
             workspace_original: None,
         }],
         steps: vec![StepRow {
+            model: None,
             step_id: format!("st-{sid}-1"),
             session_id: sid.to_string(),
             agent: AGENT_CLAUDE.to_string(),
@@ -335,6 +336,7 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
         }],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-p-1".to_string(),
                 session_id: "sess-pkt-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -350,6 +352,7 @@ fn transfer_packet_mode_generates_redacted_structured_json_and_markdown_handoff_
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-p-2".to_string(),
                 session_id: "sess-pkt-1".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -555,6 +558,7 @@ fn duckdb_writer_lock_serializes_concurrent_incremental_writers_and_handoff_uses
         ]
         .into_iter()
         .map(|(id, seq, role, txt)| StepRow {
+            model: None,
             step_id: id.to_string(),
             session_id: "sess-long-tail".to_string(),
             agent: AGENT_CLAUDE.to_string(),

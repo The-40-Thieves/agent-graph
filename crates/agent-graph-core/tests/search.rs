@@ -176,6 +176,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "s-wal-old:0".to_string(),
                 session_id: "s-wal-old".to_string(),
                 agent: "claude_code".to_string(),
@@ -191,6 +192,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "s-wal-old:1".to_string(),
                 session_id: "s-wal-old".to_string(),
                 agent: "claude_code".to_string(),
@@ -206,6 +208,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "s-wal-new:0".to_string(),
                 session_id: "s-wal-new".to_string(),
                 agent: "codex".to_string(),
@@ -221,6 +224,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "s-wal-new:1".to_string(),
                 session_id: "s-wal-new".to_string(),
                 agent: "codex".to_string(),
@@ -236,6 +240,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "s-oauth:0".to_string(),
                 session_id: "s-oauth".to_string(),
                 agent: "hermes".to_string(),
@@ -251,6 +256,7 @@ fn seed_rich_corpus(tmp: &Path) -> std::path::PathBuf {
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "s-unrelated:0".to_string(),
                 session_id: "s-unrelated".to_string(),
                 agent: "grok".to_string(),

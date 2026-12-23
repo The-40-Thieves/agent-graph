@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 /// 5: per-format gaps in codex, claude_code, chat_export, grok, hermes, muse, cursor, opencode,
 ///    antigravity, zed, aider and cline (THE-2090).
 /// 6: Gemini CLI output tokens include the `thoughts` tokens it records separately.
-pub const DERIVATION_VERSION: i64 = 6;
+/// 7: steps record their own model where the transcript has one per message (OpenCode).
+pub const DERIVATION_VERSION: i64 = 7;
 
 /// Parity schema version matching the Python DuckDB layout (16/12/12/10 columns).
 pub const SCHEMA_VERSION_PARITY: u32 = 1;
@@ -158,6 +159,10 @@ pub struct StepRow {
     pub text_len: i64,
     pub text: Option<String>,
     pub usage: Option<TokenUsage>,
+    /// The model that produced this step, when the transcript records it per message and it
+    /// can differ from the session's model. Costs fall back to the session's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// One row in the `tool_calls` table.

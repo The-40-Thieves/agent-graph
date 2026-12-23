@@ -642,7 +642,10 @@ impl PricingCatalog {
             if u.cost_source.is_some() {
                 continue;
             }
-            let model = session_models.get(&st.session_id).map(String::as_str);
+            let model = st
+                .model
+                .as_deref()
+                .or_else(|| session_models.get(&st.session_id).map(String::as_str));
             let res = self.resolve_cost(model, &st.agent, u);
             u.cost_usd = res.cost_usd;
             u.cost_source = res.cost_source;
@@ -816,7 +819,7 @@ pub fn backfill_step_costs(
 
     {
         let mut stmt = con.prepare(
-            "SELECT st.step_id, st.agent, s.model, \
+            "SELECT st.step_id, st.agent, coalesce(st.model, s.model), \
                     st.input_tokens, st.output_tokens, st.cache_write_tokens, st.cache_read_tokens \
              FROM steps st \
              JOIN sessions s ON s.session_id = st.session_id \
@@ -891,7 +894,11 @@ pub fn backfill_step_costs(
 }
 
 pub(crate) fn ensure_step_cost_columns(con: &Connection) -> anyhow::Result<()> {
-    for (col, ty) in [("cost_usd", "DOUBLE"), ("cost_source", "VARCHAR")] {
+    for (col, ty) in [
+        ("cost_usd", "DOUBLE"),
+        ("cost_source", "VARCHAR"),
+        ("model", "VARCHAR"),
+    ] {
         let count: i64 = con.query_row(
             "SELECT count(*) FROM information_schema.columns WHERE table_name = 'steps' AND column_name = ?",
             [col],
@@ -1056,6 +1063,15 @@ pub struct TokenTotals {
     pub output_tokens: i64,
     pub cache_write_tokens: i64,
     pub cache_read_tokens: i64,
+}
+
+fn con_has_step_model_ro(con: &Connection) -> bool {
+    con.query_row(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'steps' AND column_name = 'model'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|c| c > 0)
 }
 
 fn con_has_step_costs_ro(con: &Connection) -> bool {
@@ -1254,6 +1270,7 @@ pub fn query_full_analytics(
     let v1 = is_schema_v1(db_path)?;
     let has_prov = con_has_provenance(&con)?;
     let has_costs = con_has_step_costs_ro(&con);
+    let has_step_model = con_has_step_model_ro(&con);
 
     let pruned_guard = if v1 || query.include_pruned {
         "TRUE"
@@ -1378,6 +1395,11 @@ pub fn query_full_analytics(
         "coalesce(st.input_tokens, 0)::BIGINT, coalesce(st.output_tokens, 0)::BIGINT, \
          coalesce(st.cache_write_tokens, 0)::BIGINT, coalesce(st.cache_read_tokens, 0)::BIGINT"
     };
+    let step_model_sql = if has_step_model {
+        "coalesce(st.model, s.model)"
+    } else {
+        "s.model"
+    };
     let step_sql = format!(
         "SELECT st.session_id, st.agent, coalesce(st.role, ''), coalesce(st.kind, ''), \
                 {tok_cols_sql}, {cost_cols_sql}, \
@@ -1389,7 +1411,8 @@ pub fn query_full_analytics(
                 coalesce(strftime(st.ts, '%Y-%m-%d'), ''), \
                 extract('dow' FROM st.ts)::BIGINT, \
                 extract('hour' FROM st.ts)::BIGINT, \
-                {src_expr} \
+                {src_expr}, \
+                {step_model_sql} \
          FROM steps st \
          JOIN sessions s ON s.session_id = st.session_id \
          {where_clause}"
@@ -1448,13 +1471,14 @@ pub fn query_full_analytics(
             let dow_duck: Option<i64> = r.get(13)?; // DuckDB Sunday=0 .. Saturday=6
             let hour_utc: Option<i64> = r.get(14)?;
             let source_id: String = r.get(15)?;
+            let row_model: Option<String> = r.get(16)?;
 
             totals.input_tokens += inp;
             totals.output_tokens += outp;
             totals.cache_write_tokens += cw;
             totals.cache_read_tokens += cr;
 
-            let step_model = session_models.get(&sid).and_then(|o| o.as_deref());
+            let step_model = row_model.as_deref();
             let step_tok_sum = normalized_total_tokens(&agent, step_model, inp, outp, cw, cr);
             let step_prompt_denom = normalized_prompt_tokens(&agent, step_model, inp, cw, cr);
 
@@ -1517,9 +1541,8 @@ pub fn query_full_analytics(
                     acc.unpriced_steps += 1;
                     acc.unpriced_tokens += step_tok_sum;
                     sc.unpriced_steps += 1;
-                    let mname = session_models
-                        .get(&sid)
-                        .and_then(|o| o.clone())
+                    let mname = row_model
+                        .clone()
                         .unwrap_or_else(|| format!("<unspecified:{agent}>"));
                     let me = unpriced_model_map.entry(mname).or_insert((0, 0));
                     me.0 += 1;

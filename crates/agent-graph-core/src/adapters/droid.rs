@@ -131,6 +131,7 @@ pub fn parse_droid(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                 emit,
             );
             emit.steps.push(StepRow {
+                model: None,
                 step_id: step_id.clone(),
                 session_id: session_id.clone(),
                 agent: AGENT_DROID.to_string(),
@@ -224,6 +225,7 @@ pub fn parse_droid(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
             emit,
         );
         emit.steps.push(StepRow {
+            model: None,
             step_id: step_id.clone(),
             session_id: session_id.clone(),
             agent: AGENT_DROID.to_string(),

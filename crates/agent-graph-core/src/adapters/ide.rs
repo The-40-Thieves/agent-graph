@@ -257,6 +257,7 @@ fn push_step_with_tool(
     let step_id = format!("{session_id}:{}", *seq);
     let (stored, len) = apply_text_policy(text, text_mode, role, false, emit);
     emit.steps.push(StepRow {
+        model: None,
         step_id: step_id.clone(),
         session_id: session_id.to_string(),
         agent: agent.to_string(),
@@ -1144,6 +1145,7 @@ pub fn parse_cline(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         &mut emit,
                     );
                     emit.steps.push(StepRow {
+                        model: None,
                         step_id: res_step_id.clone(),
                         session_id: session_id.clone(),
                         agent: agent.to_string(),

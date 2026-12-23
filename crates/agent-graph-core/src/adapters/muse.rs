@@ -342,6 +342,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                     emit,
                 );
                 emit.steps.push(StepRow {
+                    model: None,
                     step_id: step_id.clone(),
                     session_id: session_id.clone(),
                     agent: AGENT_MUSE.to_string(),
@@ -401,6 +402,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                             let (stored, len) =
                                 apply_text_policy(Some(prompt), text_mode, "user", false, emit);
                             emit.steps.push(StepRow {
+                                model: None,
                                 step_id: step_id.clone(),
                                 session_id: session_id.clone(),
                                 agent: AGENT_MUSE.to_string(),
@@ -434,6 +436,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                             emit,
                         );
                         emit.steps.push(StepRow {
+                            model: None,
                             step_id: step_id.clone(),
                             session_id: session_id.clone(),
                             agent: AGENT_MUSE.to_string(),
@@ -469,6 +472,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         let (stored, len) =
                             apply_text_policy(None, text_mode, "assistant", false, emit);
                         emit.steps.push(StepRow {
+                            model: None,
                             step_id: step_id.clone(),
                             session_id: session_id.clone(),
                             agent: AGENT_MUSE.to_string(),
@@ -601,6 +605,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                             emit,
                         );
                         emit.steps.push(StepRow {
+                            model: None,
                             step_id: step_id.clone(),
                             session_id: session_id.clone(),
                             agent: AGENT_MUSE.to_string(),
@@ -622,6 +627,7 @@ pub fn parse_muse(path: &Path, text_mode: TextMode) -> std::io::Result<Emit> {
                         let usage = extract_muse_usage(ev.get("usage"));
                         if usage.is_some() {
                             emit.steps.push(StepRow {
+                                model: None,
                                 step_id: step_id.clone(),
                                 session_id: session_id.clone(),
                                 agent: AGENT_MUSE.to_string(),

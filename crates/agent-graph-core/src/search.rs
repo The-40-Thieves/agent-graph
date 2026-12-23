@@ -3779,6 +3779,7 @@ pub fn run_search_eval(
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "eval-fail-trace:0".to_string(),
                 session_id: "eval-fail-trace".to_string(),
                 agent: "claude_code".to_string(),
@@ -3794,6 +3795,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-multiword:0".to_string(),
                 session_id: "eval-multiword".to_string(),
                 agent: "codex".to_string(),
@@ -3809,6 +3811,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-legacy-neg:0".to_string(),
                 session_id: "eval-legacy-neg".to_string(),
                 agent: "hermes".to_string(),
@@ -3824,6 +3827,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-pos-phrase:0".to_string(),
                 session_id: "eval-pos-phrase".to_string(),
                 agent: "claude_code".to_string(),
@@ -3839,6 +3843,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-fuzzy-target:0".to_string(),
                 session_id: "eval-fuzzy-target".to_string(),
                 agent: "grok".to_string(),
@@ -3854,6 +3859,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-skill-hit:0".to_string(),
                 session_id: "eval-skill-hit".to_string(),
                 agent: "claude_code".to_string(),
@@ -3869,6 +3875,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-semantic-auth:0".to_string(),
                 session_id: "eval-semantic-auth".to_string(),
                 agent: "codex".to_string(),
@@ -3884,6 +3891,7 @@ pub fn run_search_eval(
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "eval-file-scoped:0".to_string(),
                 session_id: "eval-file-scoped".to_string(),
                 agent: "muse".to_string(),

@@ -169,6 +169,7 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-feat-1".to_string(),
                 session_id: "sess-feat".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -184,6 +185,7 @@ fn anchor_links_commits_computes_agent_human_attribution_writes_notes_and_upgrad
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-rev-1".to_string(),
                 session_id: "sess-rev".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -568,6 +570,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
         ],
         steps: vec![
             StepRow {
+                model: None,
                 step_id: "st-s1".to_string(),
                 session_id: "sess-basename-only".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -583,6 +586,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-s2".to_string(),
                 session_id: "sess-ab-scoped".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
@@ -598,6 +602,7 @@ fn review_regressions_relative_overlap_file_scoped_lines_truncated_preview_persi
                 usage: None,
             },
             StepRow {
+                model: None,
                 step_id: "st-s3".to_string(),
                 session_id: "sess-truncated-write".to_string(),
                 agent: AGENT_CLAUDE.to_string(),
