@@ -1503,6 +1503,23 @@ fn step_models(db: &std::path::Path) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// Price `db`'s steps with the default catalog and return each step's cost.
+fn step_costs(db: &std::path::Path, out_dir: &std::path::Path) -> Vec<f64> {
+    agent_graph_core::analytics::backfill_step_costs(db, Some(out_dir)).unwrap();
+    let con = Connection::open_with_flags(
+        db,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap();
+    let mut stmt = con
+        .prepare("SELECT cost_usd FROM steps WHERE session_id = 'dl-mixed' ORDER BY seq")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, Option<f64>>(0))
+        .unwrap()
+        .map(|c| c.unwrap().expect("step left unpriced"))
+        .collect()
+}
+
 fn expected_models() -> Vec<(String, Option<String>)> {
     vec![
         ("dl-mixed:0".to_string(), None),
@@ -1534,6 +1551,18 @@ fn ducklake_round_trip_keeps_each_steps_own_model() {
     let pulled = sync_ducklake_pull(&node_b, &lake, &prov, None, false).unwrap();
     assert_eq!(pulled.steps_synced, 2);
     assert_eq!(step_models(&node_b), expected_models());
+
+    // The pulled steps price as they do on the machine that pushed them: the
+    // NULL step at the session's model, the other at its own.
+    let prices = tmp.path().join("prices");
+    std::fs::create_dir_all(&prices).unwrap();
+    let local = step_costs(&node_a, &prices);
+    let pulled = step_costs(&node_b, &prices);
+    assert_eq!(local, pulled);
+    assert!(
+        (pulled[0] - pulled[1]).abs() > 1e-9,
+        "the gpt-5 step was priced at the session's model: {pulled:?}"
+    );
 }
 
 #[test]
