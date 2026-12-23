@@ -3,8 +3,9 @@
 
 use super::{
     AGENT_CODEX, ReadOnlySqlite, add_structured_arg_touches, add_touch, blocks_text, clamp_chars,
-    looks_failed_text, read_jsonl_records, resolve_relative, sort_paths, sql_value_str,
-    sql_value_ts, sqlite_table_columns, strip_transcript_ext, value_to_opt_str,
+    is_sqlite_path, looks_failed_text, read_jsonl_records, resolve_relative, sort_paths,
+    sql_value_str, sql_value_ts, sqlite_table_columns, stable_digest, strip_transcript_ext,
+    value_to_opt_str,
 };
 use crate::model::{
     Emit, SessionRow, StepRow, TextMode, TokenUsage, ToolCallRow, py_json_dumps, take_chars,
@@ -525,6 +526,29 @@ fn codex_root_of_rollout(path: &Path) -> Option<&Path> {
             )
         })
         .and_then(Path::parent)
+}
+
+/// The title and branch the state DBs record for a rollout's thread, as a digest. A rollout
+/// takes them from the shared DB at parse time, so a rename there must re-read it; the DB's
+/// own mtime would instead re-read every rollout each time Codex runs.
+#[must_use]
+pub fn codex_freshness_token(path: &Path) -> Option<u64> {
+    if is_sqlite_path(path) {
+        return None;
+    }
+    let root = codex_root_of_rollout(path)?;
+    let tid = rollout_stem_uuid(&strip_transcript_ext(path))?;
+    let t = lookup_codex_state_thread(Some(root), &tid);
+    if t.title.is_none() && t.git_branch.is_none() {
+        return None;
+    }
+    fn part(v: Option<&str>) -> &[u8] {
+        v.map_or(&[0xff_u8][..], str::as_bytes)
+    }
+    Some(stable_digest([
+        part(t.title.as_deref()),
+        part(t.git_branch.as_deref()),
+    ]))
 }
 
 /// What the state DBs record for one thread that a rollout also carries.
@@ -1610,6 +1634,38 @@ mod tests {
             [uuid, title, branch],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_a_change_to_its_own_state_row_changes_a_rollouts_freshness_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let path = write_rollout(tmp.path(), uuid, None);
+        assert_eq!(codex_freshness_token(&path), None, "no state DB yet");
+
+        write_state_db(tmp.path(), uuid, "first title", "main");
+        let first = codex_freshness_token(&path);
+        assert!(first.is_some());
+
+        let conn = rusqlite::Connection::open(tmp.path().join("state_5.sqlite")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        conn.execute(
+            "INSERT INTO threads VALUES ('other-thread', '', 'unrelated', 'x')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            codex_freshness_token(&path),
+            first,
+            "another thread's row must not re-read this rollout"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        conn.execute("UPDATE threads SET title = 'renamed' WHERE id = ?1", [uuid])
+            .unwrap();
+        let renamed = codex_freshness_token(&path);
+        assert!(renamed.is_some());
+        assert_ne!(renamed, first, "a rename must re-read the rollout");
     }
 
     #[test]

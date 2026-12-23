@@ -173,6 +173,13 @@ pub trait Adapter: Sync {
         let _ = path;
         Vec::new()
     }
+    /// A digest of state outside `path` and its sidecars that its parse reads, such as
+    /// another session's transcript or one row of a shared database. When it changes,
+    /// `path` must be read again even though its own size and mtime did not.
+    fn freshness_token(&self, path: &Path) -> Option<u64> {
+        let _ = path;
+        None
+    }
 }
 
 /// An [`Adapter`] made of the plain functions in each harness module.
@@ -182,6 +189,7 @@ pub struct FnAdapter {
     discover: fn(&Path) -> Vec<PathBuf>,
     parse: fn(&Path, TextMode) -> std::io::Result<Emit>,
     sidecars: fn(&Path) -> Vec<PathBuf>,
+    freshness: fn(&Path) -> Option<u64>,
 }
 
 impl Adapter for FnAdapter {
@@ -200,10 +208,32 @@ impl Adapter for FnAdapter {
     fn sidecars(&self, path: &Path) -> Vec<PathBuf> {
         (self.sidecars)(path)
     }
+    fn freshness_token(&self, path: &Path) -> Option<u64> {
+        (self.freshness)(path)
+    }
 }
 
 fn no_sidecars(_: &Path) -> Vec<PathBuf> {
     Vec::new()
+}
+
+fn no_freshness(_: &Path) -> Option<u64> {
+    None
+}
+
+/// A digest of `parts` that stays the same across builds and Rust versions, so it can be
+/// stored in the manifest.
+pub(crate) fn stable_digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    let out = h.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&out[..8]);
+    u64::from_le_bytes(first)
 }
 
 fn droid_sidecars(path: &Path) -> Vec<PathBuf> {
@@ -240,12 +270,16 @@ macro_rules! fn_adapter {
         fn_adapter!($name, $format, $discover, $parse, no_sidecars)
     };
     ($name:expr, $format:expr, $discover:path, $parse:path, $sidecars:path) => {
+        fn_adapter!($name, $format, $discover, $parse, $sidecars, no_freshness)
+    };
+    ($name:expr, $format:expr, $discover:path, $parse:path, $sidecars:path, $freshness:path) => {
         FnAdapter {
             name: $name,
             format: $format,
             discover: $discover,
             parse: $parse,
             sidecars: $sidecars,
+            freshness: $freshness,
         }
     };
 }
@@ -262,7 +296,9 @@ pub static ADAPTERS: &[FnAdapter] = &[
         AGENT_CODEX,
         "sessions/**/rollout-*.jsonl[.zst], plus state_*.sqlite",
         codex::iter_codex,
-        codex::parse_codex
+        codex::parse_codex,
+        no_sidecars,
+        codex::codex_freshness_token
     ),
     fn_adapter!(
         AGENT_ANTIGRAVITY,
@@ -287,7 +323,9 @@ pub static ADAPTERS: &[FnAdapter] = &[
         AGENT_MUSE,
         "sessions/YYYY/MM/DD/<id>/session.jsonl",
         muse::iter_muse,
-        muse::parse_muse
+        muse::parse_muse,
+        no_sidecars,
+        muse::muse_freshness_token
     ),
     fn_adapter!(
         AGENT_DROID,

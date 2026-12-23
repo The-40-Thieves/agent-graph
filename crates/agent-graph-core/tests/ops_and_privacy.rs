@@ -402,6 +402,7 @@ fn exclude_agent_skips_scans_without_deleting_files_and_supports_keep_or_purge()
     man_files.insert(
         manifest_key(&claude_file),
         FileEntry {
+            dep_token: None,
             agent: AGENT_CLAUDE.to_string(),
             size: 100,
             mtime_ns: 1,
@@ -413,6 +414,7 @@ fn exclude_agent_skips_scans_without_deleting_files_and_supports_keep_or_purge()
     man_files.insert(
         manifest_key(&codex_file),
         FileEntry {
+            dep_token: None,
             agent: AGENT_CODEX.to_string(),
             size: 100,
             mtime_ns: 1,
