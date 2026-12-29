@@ -22,7 +22,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 duckdb = { version = "~1.20001", features = ["bundled"] }
 ed25519-dalek = "3.0"
-fancy-regex = "0.14"
+fancy-regex = "0.22"
 futures-core = "0.3"
 getrandom = "0.4"
 globset = "0.4"
