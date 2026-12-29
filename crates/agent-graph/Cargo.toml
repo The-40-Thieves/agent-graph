@@ -15,7 +15,7 @@ agent-graph-core = { path = "../agent-graph-core" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
